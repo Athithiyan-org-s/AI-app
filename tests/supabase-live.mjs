@@ -51,6 +51,13 @@ try{
  await wait(async()=>{const j=ok(await alice.db.from('generation_jobs').select('status').eq('id',job2).single());if(j.status==='failed')throw Error('Document worker failed');return j.status==='done'});
  assert.equal(ok(await alice.db.from('document_chunks').select('content')).length,1);
  assert.equal(ok(await bob.db.from('document_chunks').select('content')).length,0);
+ const recovery=ok(await admin.auth.admin.generateLink({type:'recovery',email:bob.email}));
+ const recovered=client();
+ ok(await recovered.auth.verifyOtp({type:'recovery',token_hash:recovery.properties.hashed_token}));
+ const newPassword=crypto.randomUUID()+'Aa1!';
+ ok(await recovered.auth.updateUser({password:newPassword}));
+ ok(await recovered.auth.signOut());
+ ok(await bob.db.auth.signInWithPassword({email:bob.email,password:newPassword}));
  ok(await alice.db.auth.signOut());assert.equal(ok(await alice.db.auth.getSession()).session,null);
  console.log('Passed local Auth, two-user isolation, Storage, Realtime, Edge, live Ollama, document indexing and cancellation');
 }finally{

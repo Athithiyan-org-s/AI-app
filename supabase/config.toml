@@ -27,3 +27,7 @@ file_size_limit = "5MiB"
 
 [functions.workspace]
 verify_jwt = false
+
+# Disposable development stack allows repeated verification/recovery fixtures.
+[auth.rate_limit]
+email_sent = 30

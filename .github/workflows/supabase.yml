@@ -26,6 +26,7 @@ jobs:
       - name: Start disposable Supabase and local inference
         run: |
           npx supabase start >"$RUNNER_TEMP/supabase-start.log" 2>&1
+          npx supabase db advisors --type all --level warn --fail-on error
           npx supabase functions serve workspace >"$RUNNER_TEMP/edge.log" 2>&1 &
           docker run -d --name local-ollama -p 127.0.0.1:11434:11434 ollama/ollama
           for attempt in {1..30}; do curl -fsS http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 2; done
