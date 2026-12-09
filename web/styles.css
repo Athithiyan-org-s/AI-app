@@ -173,3 +173,13 @@ dialog::backdrop {background:#10171175}dialog header,dialog label {display:flex;
 .cloud-auth input,.cloud-panel input {background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px}
 .cloud-auth button,.cloud-panel button {background:var(--surface);border:1px solid var(--border);color:var(--text);padding:8px 12px;margin:3px}
 .cloud-panel textarea {width:60%;color:var(--text);background:var(--surface)}
+
+/* Workspace accessibility and reflow fixes. */
+#message {field-sizing:fixed; overflow-y:auto}
+.chat-action {min-width:24px; min-height:34px}
+.sidebar-bottom > div {min-width:0; overflow-wrap:anywhere}
+.avatar {flex-shrink:0}
+.cloud-panel input[type="file"] {max-width:100%}
+.cloud-panel li {overflow-wrap:anywhere}
+.cloud-panel label:has(input[type="file"]) {flex-wrap:wrap}
+.cloud-panel label:has(input[type="file"]) input {width:100%}

@@ -5,9 +5,11 @@ const history = $("history");
 const messages = $("messages");
 const input = $("message");
 
-function status(text, error = false) {
+function status(text, error = false, announcement = text) {
   $("status").textContent = text;
   $("status").classList.toggle("error", error);
+  const live = $("status-announcement");
+  if (live.textContent !== announcement) live.textContent = announcement;
 }
 
 async function api(path, options = {}) {
@@ -46,6 +48,9 @@ async function togglePin(id) {
   history.querySelector('[data-pin="' + id + '"]')?.focus();
 }
 function renderHistory() {
+  const focused = history.contains(document.activeElement) ? document.activeElement : null;
+  const focusedChat = focused?.dataset.chatId;
+  const focusedAction = focused?.dataset.chatAction;
   history.replaceChildren();
   const query = $("search").value.trim().toLowerCase();
   $("topic").textContent = state.chats.find(c => c.id === state.selected)?.title || "New chat";
@@ -73,7 +78,11 @@ function renderHistory() {
     const pin = button(pinned.has(chat.id) ? "★" : "☆", (pinned.has(chat.id) ? "Unpin " : "Pin ") + chat.title, () => togglePin(chat.id), "chat-action");
     pin.dataset.pin = chat.id;
     pin.title = pin.getAttribute("aria-label");
-    for (const el of [name, pin, rename, remove]) el.disabled = state.busy;
+    for (const [el, action] of [[name, "open"], [pin, "pin"], [rename, "rename"], [remove, "delete"]]) {
+      el.dataset.chatId = chat.id;
+      el.dataset.chatAction = action;
+      el.disabled = state.busy;
+    }
     row.append(name, pin, rename, remove);
     history.append(row);
   }
@@ -82,6 +91,11 @@ function renderHistory() {
     empty.className = "empty-history";
     empty.textContent = query ? "No matching chats." : "Your conversations appear here.";
     history.append(empty);
+  }
+  if (focusedChat && focusedAction) {
+    const replacement = Array.from(history.querySelectorAll("button")).find(el =>
+      el.dataset.chatId === focusedChat && el.dataset.chatAction === focusedAction && !el.disabled);
+    (replacement || $("search")).focus({preventScroll:true});
   }
 }
 async function copyText(text) {
@@ -182,6 +196,7 @@ function newChat() {
   messages.replaceChildren();
   $("welcome").hidden = false;
   input.value = "";
+  resizeInput();
   status("");
   renderHistory();
   setSidebar(false);
@@ -223,7 +238,8 @@ function setBusy(value) {
 function setOnline(online) {
   state.online = online;
   const indicator = $("connection");
-  indicator.textContent = online ? (window.workspaceFetch ? "Cloud connected" : "Backend online") : "Backend offline";
+  const label = online ? (window.workspaceFetch ? "Cloud connected" : "Backend online") : "Backend offline";
+  if (indicator.textContent !== label) indicator.textContent = label;
   indicator.className = "connection " + (online ? "online" : "offline");
   updateControls();
 }
@@ -336,7 +352,7 @@ async function runGeneration(message, retry) {
   setBusy(true);
   const start = performance.now();
   let phase = "Preparing response", stats = {}, failure = "", sent = false, attempted = false;
-  const tick = () => status(phase + " · " + Math.floor((performance.now() - start) / 1000) + "s");
+  const tick = () => status(phase + " · " + Math.floor((performance.now() - start) / 1000) + "s", false, phase);
   tick();
   const timer = setInterval(tick, 1000);
   state.controller = new AbortController();
@@ -398,19 +414,30 @@ async function runGeneration(message, retry) {
       status("Completed in " + seconds + "s" + (Number.isFinite(stats.eval_count) ? " · " + stats.eval_count + " tokens" : "") + speed);
     }
     state.controller = null;
+    const restoreFocus = document.activeElement === document.body || $("composer").contains(document.activeElement);
     setBusy(false);
-    input.focus();
+    resizeInput();
+    if (restoreFocus && !$("preferences").open && !document.querySelector("main").inert) input.focus();
   }
+}
+function syncSidebar() {
+  const mobile = matchMedia("(max-width:720px)").matches;
+  const sidebar = $("sidebar");
+  const expanded = mobile ? sidebar.classList.contains("open") : !document.querySelector(".shell").classList.contains("collapsed");
+  const drawerOpen = mobile && expanded;
+  const moveFocus = !expanded && sidebar.contains(document.activeElement);
+  document.querySelector("main").inert = drawerOpen;
+  sidebar.inert = !expanded;
+  $("backdrop").hidden = !drawerOpen;
+  $("open-sidebar").setAttribute("aria-expanded", String(expanded));
+  if (moveFocus) $("open-sidebar").focus();
 }
 function setSidebar(open) {
   const mobile = matchMedia("(max-width:720px)").matches;
-  if (!mobile) return;
-  const wasOpen = $("sidebar").classList.contains("open");
-  document.querySelector("main").inert = open;
-  if (!open && wasOpen) $("open-sidebar").focus();
-  $("sidebar").classList.toggle("open", open);
-  $("backdrop").hidden = !open;
-  $("open-sidebar").setAttribute("aria-expanded", String(open));
+  if (mobile) {
+    $("sidebar").classList.toggle("open", open);
+    syncSidebar();
+  }
 }
 function applyTheme(theme) {
   $("appearance").value = theme;
@@ -427,11 +454,13 @@ $("stop").addEventListener("click", () => state.controller?.abort());
 $("open-sidebar").addEventListener("click", () => {
   document.querySelector(".shell").classList.remove("collapsed");
   setSidebar(true);
+  syncSidebar();
   $("close-sidebar").focus();
 });
 $("close-sidebar").addEventListener("click", () => {
   if (matchMedia("(min-width:721px)").matches) document.querySelector(".shell").classList.add("collapsed");
   setSidebar(false);
+  syncSidebar();
   $("open-sidebar").focus();
 });
 $("backdrop").addEventListener("click", () => setSidebar(false));
@@ -459,9 +488,11 @@ try {
   applyTheme(localStorage.getItem("ai-app-theme") || "system");
 } catch { applyTheme("system"); }
 function resizeInput() {
-  input.rows = Math.min(8, Math.max(2, input.value.split("\n").length));
+  input.style.height = "auto";
+  input.style.height = Math.max(46, Math.min(180, input.scrollHeight)) + "px";
 }
 input.addEventListener("input", resizeInput);
+window.addEventListener("resize", resizeInput, {passive:true});
 $("appearance").onchange = () => applyTheme($("appearance").value);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   if ($("appearance").value === "system") applyTheme("system");
@@ -485,10 +516,10 @@ $("settings").onclick = () => {
   $("preferences").showModal();
 };
 matchMedia("(max-width:720px)").addEventListener("change", () => {
-  document.querySelector("main").inert = false;
   $("sidebar").classList.remove("open");
-  $("backdrop").hidden = true;
+  syncSidebar();
 });
+syncSidebar();
 let attachment = null, fileVersion = 0;
 function clearAttachment() {
   fileVersion++;
@@ -528,5 +559,6 @@ window.addEventListener("workspace-sync", async () => {
   } catch(error){status(error.message,true)}
 });
 updateControls();
+resizeInput();
 checkConnection();
 setInterval(checkConnection, 8000);

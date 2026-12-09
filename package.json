@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Supabase AI chat workspace with a paired local Ollama worker",
   "scripts": {
-    "test": "node --test tests/markdown.test.js tests/database.test.mjs",
+    "test": "node --test tests/markdown.test.js tests/database.test.mjs tests/workspace-ui.test.js",
     "build": "node scripts/build.mjs",
     "db-test": "node --test tests/database.test.mjs"
   },
