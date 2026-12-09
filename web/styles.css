@@ -128,3 +128,43 @@ textarea::placeholder { color:var(--muted); }
   .connection { font-size:10px; }
   #refresh-models { min-width:30px; }
 }
+
+/* Workspace palette and component surfaces */
+:root { --bg:#171b19; --side:#141815; --surface:#222823; --hover:#303932; --border:#465047; --text:#edf0e9; --muted:#b1b9af; --accent:#a9cfb4; --accent-text:#19291f; --shadow:0 8px 30px #0002; --radius:18px; --space:8px; }
+:root[data-theme="light"] { --bg:#fafaf6; --side:#f0f1eb; --surface:#fff; --hover:#e7ece4; --border:#c6cec3; --text:#222c27; --muted:#556359; --accent:#355e48; --accent-text:white; --shadow:0 6px 24px #2634270c; }
+.sidebar { border-right:1px solid var(--border); padding:20px 14px 14px; }
+.brand .mark,.emblem,.assistant-label .mark { background:var(--accent);color:var(--accent-text);border:0; }
+#close-sidebar {margin-left:auto}
+.new-chat {background:var(--accent);color:var(--accent-text);font-weight:600}
+.new-chat:hover {background:var(--accent);filter:brightness(1.1)}
+.settings-link {text-align:left;padding:12px;margin:8px 0}
+.settings-link:hover,.suggestions button:hover {background:var(--hover)}
+.avatar {background:var(--accent);color:var(--accent-text)}
+.product {font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+.product span {margin:0 7px}.product b {color:var(--text)}
+.welcome h1 {font:normal clamp(32px,4.4vw,60px)/1.12 Georgia,serif;letter-spacing:-.055em}
+.emblem {display:grid;place-items:center;width:54px;height:54px;font:42px/1 Georgia,serif;border-radius:17px}
+.composer {border-radius:var(--radius);box-shadow:var(--shadow);background:var(--surface)}
+.composer:focus-within {border-color:var(--accent)}
+textarea {resize:none;field-sizing:content}
+.composer-actions .provider {border:0;padding:0}
+.composer-actions {flex-wrap:wrap}
+.suggestions {margin:16px auto}.suggestions button {min-height:40px}
+.main:has(#welcome[hidden]) .suggestions {display:none}
+.main:has(#welcome:not([hidden])) .transcript {flex:0 0 auto;padding-bottom:0}
+.main:has(#welcome:not([hidden])) .welcome {padding:24px 0 0}
+.main:has(#welcome:not([hidden])) {overflow:auto}
+.main:has(#welcome:not([hidden])) .topbar {margin-bottom:auto}
+.main:has(#welcome:not([hidden])) .composer-region {margin-bottom:auto;padding-bottom:32px}
+:root[data-theme="light"] .connection.online {color:#356649}
+a {color:var(--accent)} a:focus-visible,select:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+#jump {display:block;margin:4px auto;background:var(--surface);border:1px solid var(--border);padding:7px 12px}
+dialog {color:var(--text);background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);width:min(430px,94vw);max-height:85dvh;padding:22px;box-shadow:var(--shadow)}
+dialog::backdrop {background:#10171175}dialog header,dialog label {display:flex;align-items:center;justify-content:space-between;gap:12px}dialog h2 {margin:0;font:32px Georgia,serif}dialog h3 {font-size:14px;margin:20px 0 4px}dialog p {color:var(--muted);font-size:14px;line-height:1.5;margin:0}dialog label {font-size:14px;padding:14px 0;border-bottom:1px solid var(--border)}dialog :is(input,select) {min-width:0;width:48%;padding:8px;color:inherit;background:var(--surface);border:1px solid var(--border);border-radius:8px}
+.message.user {align-items:flex-end;flex-direction:column}.group-title {font-size:12px;color:var(--muted);margin:18px 9px 4px}
+@media(min-width:721px){.shell.collapsed {grid-template-columns:minmax(0,1fr)}.collapsed .sidebar {display:none}.collapsed #open-sidebar {display:inline-block}}
+@media(max-width:480px){.topbar {padding:0 8px}.top-right {gap:0}.composer-actions .provider {font-size:10px}.suggestions {gap:5px}.suggestions button {font-size:12px;padding:7px 10px}.product span,.product b {display:none}.main:has(#welcome:not([hidden])) .composer-region {padding-bottom:12px}}
+@media(prefers-reduced-motion:no-preference){button {transition:background-color .12s ease,color .12s ease}}
+#remove-file {max-width:100%;overflow-wrap:anywhere;background:var(--hover);padding:6px 10px}
+@media(max-width:480px){.composer-actions {gap:4px}.composer-actions .icon {min-width:28px}.model-select {max-width:30vw}.composer-actions .provider {max-width:60px}}
+.equation {max-width:100%;overflow-x:auto}.rich hr {border:0;border-top:1px solid var(--border)}

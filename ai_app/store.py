@@ -50,6 +50,22 @@ class Store:
                        (chat_id, "New chat", stamp, stamp))
         return chat_id
 
+    def fork(self, chat_id, before_id):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            source = db.execute("SELECT title FROM chats JOIN messages ON chats.id=messages.chat_id "
+                                "WHERE chats.id=? AND messages.id=? AND role='user'",
+                                (chat_id, before_id)).fetchone()
+            if source is None:
+                return None
+            target, stamp = uuid.uuid4().hex, now()
+            db.execute("INSERT INTO chats VALUES (?, ?, ?, ?)",
+                       (target, source["title"][:88] + " (revision)", stamp, stamp))
+            db.execute("INSERT INTO messages(chat_id,role,content,created_at) "
+                       "SELECT ?,role,content,created_at FROM messages "
+                       "WHERE chat_id=? AND id<? ORDER BY id", (target, chat_id, before_id))
+            return target
+
     def list(self):
         with self.connection() as db:
             return [dict(r) for r in db.execute(

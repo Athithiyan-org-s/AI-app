@@ -28,18 +28,48 @@ function button(text, label, action, className) {
   el.addEventListener("click", action);
   return el;
 }
+let pinned = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem("ai-app-pins") || "[]");
+  if (Array.isArray(saved)) pinned = new Set(saved.filter(id => typeof id === "string"));
+} catch {}
+function togglePin(id) {
+  if (pinned.has(id)) pinned.delete(id);
+  else pinned.add(id);
+  try { localStorage.setItem("ai-app-pins", JSON.stringify([...pinned])); } catch {}
+  renderHistory();
+  history.querySelector('[data-pin="' + id + '"]')?.focus();
+}
 function renderHistory() {
   history.replaceChildren();
   const query = $("search").value.trim().toLowerCase();
-  for (const chat of state.chats.filter(c => c.title.toLowerCase().includes(query))) {
+  $("topic").textContent = state.chats.find(c => c.id === state.selected)?.title || "New chat";
+  let previousGroup;
+  const day = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const today = day(new Date());
+  const visible = state.chats.filter(c => c.title.toLowerCase().includes(query));
+  visible.sort((a,b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)));
+  for (const chat of visible) {
+    const age = (today - day(new Date(chat.updated_at))) / 86400000;
+    const group = pinned.has(chat.id) ? "Pinned" : age <= 0 ? "Today" : age === 1 ? "Yesterday" : age <= 7 ? "Previous 7 days" : "Older";
+    if (group !== previousGroup) {
+      const heading = document.createElement("h2");
+      heading.className = "group-title";
+      heading.textContent = group;
+      history.append(heading);
+      previousGroup = group;
+    }
     const row = document.createElement("div");
     row.className = "chat-item" + (state.selected === chat.id ? " active" : "");
     const name = button(chat.title, chat.title, () => selectChat(chat.id), "chat-name");
     if (state.selected === chat.id) name.setAttribute("aria-current", "true");
     const rename = button("✎", "Rename " + chat.title, () => renameChat(chat), "chat-action");
     const remove = button("×", "Delete " + chat.title, () => deleteChat(chat), "chat-action");
-    for (const el of [name, rename, remove]) el.disabled = state.busy;
-    row.append(name, rename, remove);
+    const pin = button(pinned.has(chat.id) ? "★" : "☆", (pinned.has(chat.id) ? "Unpin " : "Pin ") + chat.title, () => togglePin(chat.id), "chat-action");
+    pin.dataset.pin = chat.id;
+    pin.title = pin.getAttribute("aria-label");
+    for (const el of [name, pin, rename, remove]) el.disabled = state.busy;
+    row.append(name, pin, rename, remove);
     history.append(row);
   }
   if (!history.children.length) {
@@ -57,6 +87,13 @@ async function refresh() {
   state.chats = (await api("/api/chats")).chats;
   renderHistory();
 }
+let follow = true;
+const transcript = $("transcript");
+transcript.addEventListener("scroll", () => {
+  follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 64;
+  $("jump").hidden = follow;
+}, {passive:true});
+$("jump").onclick = () => { follow = true; scrollEnd(); };
 function scrollEnd() { $("transcript").scrollTop = $("transcript").scrollHeight; }
 function addMessage(role, content, copy = true) {
   $("welcome").hidden = true;
@@ -69,7 +106,7 @@ function addMessage(role, content, copy = true) {
     const icon = document.createElement("span");
     icon.className = "mark";
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent = "✦";
+    icon.textContent = "✳︎";
     label.append(icon, document.createTextNode("AI App"));
     article.append(label);
   }
@@ -83,20 +120,30 @@ function addMessage(role, content, copy = true) {
     article.append(button("Copy", "Copy AI response", () => copyText(content), "copy"));
   }
   messages.append(article);
-  scrollEnd();
   return {article, text};
 }
 function showChat(chat) {
   messages.replaceChildren();
   $("welcome").hidden = Boolean(chat.messages.length);
-  for (const message of chat.messages) addMessage(message.role, message.content);
+  for (const message of chat.messages) {
+    const {article} = addMessage(message.role, message.content);
+    if (message.role === "user") {
+      article.append(button("Edit in new chat", "Edit message in a new conversation", () => {
+        if (state.busy) return;
+        newChat();
+        state.fork = {chat_id:chat.id, before_id:message.id};
+        input.value = message.content;
+        resizeInput();
+      }, "copy"));
+    }
+  }
   if (chat.messages.some(message => message.role === "user")) {
     const last = chat.messages[chat.messages.length - 1];
     messages.append(button(last.role === "assistant" ? "Regenerate" : "Retry response",
       "Regenerate the last AI response", () => runGeneration(null, true), "retry"));
   }
   updateControls();
-  scrollEnd();
+  if (follow) scrollEnd();
 }
 async function selectChat(id) {
   if (state.busy) return;
@@ -104,7 +151,14 @@ async function selectChat(id) {
   try {
     const chat = await api("/api/chats/" + id);
     if (seq !== state.loadId || state.busy) return;
+    if (state.selected !== id) {
+      clearAttachment();
+      input.value = "";
+      resizeInput();
+    }
     state.selected = id;
+    follow = true;
+    state.fork = null;
     showChat(chat);
     renderHistory();
     status("");
@@ -113,8 +167,12 @@ async function selectChat(id) {
 }
 function newChat() {
   if (state.busy) return;
+  clearAttachment();
   state.loadId++;
   state.selected = null;
+  state.fork = null;
+  follow = true;
+  $("jump").hidden = true;
   messages.replaceChildren();
   $("welcome").hidden = false;
   input.value = "";
@@ -141,12 +199,15 @@ async function deleteChat(chat) {
 function updateControls() {
   const unavailable = !state.online || !state.models.length || state.busy || state.modelLoading;
   $("send").disabled = unavailable;
+  $("attach").disabled = state.busy;
+  $("remove-file").disabled = state.busy;
   $("model").disabled = unavailable;
   $("refresh-models").disabled = state.busy || state.modelLoading || !state.online;
   $("new-chat").disabled = state.busy;
   $("stop").hidden = !state.busy;
   input.disabled = state.busy;
-  document.querySelectorAll("[data-prompt], .retry").forEach(el => el.disabled = unavailable);
+  document.querySelectorAll("[data-prompt], .user .copy").forEach(el => el.disabled = state.busy);
+  document.querySelectorAll(".retry").forEach(el => el.disabled = unavailable);
 }
 function setBusy(value) {
   state.busy = value;
@@ -255,7 +316,11 @@ async function readStream(response, onDelta, onStatus, onStats) {
 }
 async function submit(event) {
   event.preventDefault();
-  const message = input.value.trim();
+  let message = input.value.trim();
+  if (attachment) {
+    message = [message, "File: " + attachment.name + "\n" + attachment.text].filter(Boolean).join("\n\n");
+    if (message.length > 12000) { status("The message and file exceed 12,000 characters.", true); return; }
+  }
   if (message) await runGeneration(message, false);
 }
 async function runGeneration(message, retry) {
@@ -271,11 +336,14 @@ async function runGeneration(message, retry) {
   const signal = state.controller.signal;
   try {
     if (!state.selected) {
-      state.selected = (await api("/api/chats", json("POST", {}))).id;
+      state.selected = (await api("/api/chats", json("POST", state.fork ? {fork:state.fork} : {}))).id;
+      state.fork = null;
     }
     if (signal.aborted) throw new Error("Stopped.");
     if (!retry) {
       input.value = "";
+      clearAttachment();
+      resizeInput();
       addMessage("user", message);
     }
     const answer = addMessage("assistant", "", false);
@@ -284,9 +352,17 @@ async function runGeneration(message, retry) {
     if (!retry) payload.message = message;
     attempted = true;
     const response = await fetch(retry ? "/api/retry" : "/api/chat", json("POST", payload, signal));
+    let pending = "", frame = 0;
+    const flush = () => {
+      frame = 0;
+      if (!answer.text.isConnected) return;
+      answer.text.append(document.createTextNode(pending));
+      pending = "";
+      if (follow) scrollEnd();
+    };
     await readStream(response, delta => {
-      answer.text.append(document.createTextNode(delta));
-      scrollEnd();
+      pending += delta;
+      if (!frame) frame = requestAnimationFrame(flush);
     }, text => { phase = text; tick(); }, value => { stats = value || {}; });
   } catch (error) {
     failure = signal.aborted ? "Stopped viewing the response. The model may still be finishing." : error.message;
@@ -320,32 +396,48 @@ async function runGeneration(message, retry) {
   }
 }
 function setSidebar(open) {
+  const mobile = matchMedia("(max-width:720px)").matches;
+  if (!mobile) return;
+  const wasOpen = $("sidebar").classList.contains("open");
+  document.querySelector("main").inert = open;
+  if (!open && wasOpen) $("open-sidebar").focus();
   $("sidebar").classList.toggle("open", open);
   $("backdrop").hidden = !open;
   $("open-sidebar").setAttribute("aria-expanded", String(open));
 }
 function applyTheme(theme) {
+  $("appearance").value = theme;
+  theme = ["light","dark"].includes(theme) ? theme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   document.documentElement.dataset.theme = theme;
-  $("theme").textContent = theme === "dark" ? "☀" : "☾";
+  $("theme").textContent = theme === "dark" ? "☀︎" : "☾";
   $("theme").setAttribute("aria-label", theme === "dark" ? "Switch to light mode" : "Switch to dark mode");
-  try { localStorage.setItem("ai-app-theme", theme); } catch {}
+  try { localStorage.setItem("ai-app-theme", $("appearance").value); } catch {}
 }
 $("new-chat").addEventListener("click", newChat);
 $("search").addEventListener("input", renderHistory);
 $("composer").addEventListener("submit", submit);
 $("stop").addEventListener("click", () => state.controller?.abort());
-$("open-sidebar").addEventListener("click", () => setSidebar(true));
-$("close-sidebar").addEventListener("click", () => setSidebar(false));
+$("open-sidebar").addEventListener("click", () => {
+  document.querySelector(".shell").classList.remove("collapsed");
+  setSidebar(true);
+  $("close-sidebar").focus();
+});
+$("close-sidebar").addEventListener("click", () => {
+  if (matchMedia("(min-width:721px)").matches) document.querySelector(".shell").classList.add("collapsed");
+  setSidebar(false);
+  $("open-sidebar").focus();
+});
 $("backdrop").addEventListener("click", () => setSidebar(false));
-document.addEventListener("keydown", event => { if (event.key === "Escape") setSidebar(false); });
+document.addEventListener("keydown", event => { if (event.key === "Escape" && !$("preferences").open) setSidebar(false); });
 input.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.key === "Enter" && ($("enter-mode").value === "enter" || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     $("composer").requestSubmit();
   }
 });
 document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("click", () => {
   input.value = el.dataset.prompt;
+  resizeInput();
   input.focus();
 }));
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
@@ -357,8 +449,63 @@ $("refresh-models").addEventListener("click", async () => {
   catch (error) { status(error.message, true); }
 });
 try {
-  applyTheme(localStorage.getItem("ai-app-theme") === "light" ? "light" : "dark");
-} catch { applyTheme("dark"); }
+  applyTheme(localStorage.getItem("ai-app-theme") || "system");
+} catch { applyTheme("system"); }
+function resizeInput() {
+  input.rows = Math.min(8, Math.max(2, input.value.split("\n").length));
+}
+input.addEventListener("input", resizeInput);
+$("appearance").onchange = () => applyTheme($("appearance").value);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  if ($("appearance").value === "system") applyTheme("system");
+});
+function updateProfile() {
+  const name = $("display-name").value.trim();
+  $("greeting").textContent = name ? "Hello, " + name + "." : "What can I help with?";
+  $("profile").textContent = name || "My workspace";
+  document.querySelector(".avatar").textContent = Array.from(name)[0]?.toUpperCase() || "A";
+}
+for (const id of ["display-name", "enter-mode"]) {
+  try { $(id).value = localStorage.getItem("ai-app-" + id) ?? $(id).value; } catch {}
+  $(id).addEventListener("input", () => {
+    try { localStorage.setItem("ai-app-" + id, $(id).value); } catch {}
+    updateProfile();
+  });
+}
+updateProfile();
+$("settings").onclick = () => {
+  $("model-summary").textContent = [$("provider").textContent, state.models.join(", ")].filter(Boolean).join(" · ");
+  $("preferences").showModal();
+};
+matchMedia("(max-width:720px)").addEventListener("change", () => {
+  document.querySelector("main").inert = false;
+  $("sidebar").classList.remove("open");
+  $("backdrop").hidden = true;
+});
+let attachment = null, fileVersion = 0;
+function clearAttachment() {
+  fileVersion++;
+  attachment = null;
+  $("file").value = "";
+  $("remove-file").hidden = true;
+  input.required = true;
+}
+$("file").onchange = async () => {
+  const file = $("file").files[0], version = ++fileVersion;
+  if (!file) return;
+  if (file.size > 48000) { clearAttachment(); status("Choose a text file under 48 KB.", true); return; }
+  try {
+    const text = await file.text();
+    if (version !== fileVersion) return;
+    if (!text.trim() || text.includes("\u0000") || text.length > 11900) throw Error("Choose a shorter plain-text file.");
+    attachment = {name:file.name, text};
+    input.required = false;
+    $("remove-file").textContent = file.name + " ×";
+    $("remove-file").hidden = false;
+  } catch (error) { clearAttachment(); status(error.message, true); }
+};
+$("remove-file").onclick = clearAttachment;
+$("attach").onclick = () => $("file").click();
 updateControls();
 checkConnection();
 setInterval(checkConnection, 8000);

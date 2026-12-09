@@ -6,13 +6,38 @@
     if (text !== undefined) node.textContent = text;
     return node;
   };
+  let mathLoader;
+  function equation(node, source, display) {
+    const target = el(display ? "div" : "span", source);
+    target.className = "equation";
+    node.append(target);
+    if (!mathLoader) mathLoader = new Promise((resolve, reject) => {
+      const script = el("script");
+      script.src = "/temml.min.js";
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    mathLoader.then(() => {
+      root.temml.render(source, target, {displayMode:display, trust:false, maxExpand:500, throwOnError:true});
+    }).catch(() => { target.textContent = source; });
+  }
   function inline(node, value) {
-    const pattern = /(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\*[^*\n]+\*|__[^_\n]+__)/g;
+    const pattern = /(`[^`\n]+`|\\\*\\\*[^*\n]+?\\\*\\\*|\*\*[^*\n]+\*\*|\*[^*\n]+\*|__[^_\n]+__|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\\\([\s\S]+?\\\)|\$[^\s$][^$\n]*?\$)/g;
     let offset = 0;
     for (const match of value.matchAll(pattern)) {
       node.append(document.createTextNode(value.slice(offset, match.index)));
       const token = match[0];
-      if (token.startsWith("\x60")) node.append(el("code", token.slice(1, -1)));
+      if (token.startsWith("`")) node.append(el("code", token.slice(1, -1)));
+      else if (token.startsWith("[")) {
+        const split = token.indexOf("](");
+        const link = el("a", token.slice(1, split));
+        link.href = token.slice(split + 2, -1);
+        link.rel = "noreferrer noopener";
+        node.append(link);
+      } else if (token.startsWith("\\(")) equation(node, token.slice(2,-2), false);
+      else if (token.startsWith("$")) equation(node, token.slice(1,-1), false);
+      else if (token.startsWith("\\*\\*")) node.append(el("strong", token.slice(4,-4)));
       else if (token.startsWith("**") || token.startsWith("__")) node.append(el("strong", token.slice(2, -2)));
       else node.append(el("em", token.slice(1, -1)));
       offset = match.index + token.length;
@@ -75,6 +100,17 @@
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
+      if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+        container.append(el("hr")); i++; continue;
+      }
+      if (/^\s*(?:\$\$|\\\[)/.test(line)) {
+        const end = line.trimStart().startsWith("$$") ? "$$" : "\\]";
+        let formula = line.trimStart().slice(2);
+        i++;
+        while (!formula.trimEnd().endsWith(end) && i < lines.length) formula += "\n" + lines[i++];
+        equation(container, formula.trimEnd().endsWith(end) ? formula.trimEnd().slice(0,-2) : formula, true);
+        continue;
+      }
       const fence = line.match(/^\s*\x60{3,}\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
       if (fence) {
         const code = []; i++;
@@ -111,7 +147,7 @@
       }
       const p = el("p"), pieces = [line]; i++;
       while (i < lines.length && lines[i].trim() && !/^\s*(?:\x60{3,}|#{1,6}\s|[-+*]\s|\d+\.\s|>)/.test(lines[i]) &&
-             !(lines[i].includes("|") && divider(lines[i+1]))) pieces.push(lines[i++]);
+             !/^\s*(?:-{3,}$|\*{3,}$|_{3,}$|\$\$|\\\[)/.test(lines[i]) && !(lines[i].includes("|") && divider(lines[i+1]))) pieces.push(lines[i++]);
       inline(p, pieces.join("\n")); container.append(p);
     }
   }

@@ -12,42 +12,50 @@
 <body>
   <div class="shell">
     <aside id="sidebar" class="sidebar" aria-label="Conversations">
-      <div class="brand"><span class="mark" aria-hidden="true">✦</span><strong>AI App</strong><button id="close-sidebar" class="icon mobile" aria-label="Close sidebar">×</button></div>
+      <div class="brand"><span class="mark" aria-hidden="true">✳︎</span><strong>AI App</strong><button id="close-sidebar" class="icon" aria-label="Collapse sidebar">‹</button></div>
       <button id="new-chat" class="new-chat"><span aria-hidden="true">＋</span> New chat</button>
       <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search chats" aria-label="Search chats"></label>
       <div class="side-label">Conversations</div>
       <nav id="history" class="history" aria-label="Chat history"></nav>
-      <div class="sidebar-bottom"><span class="avatar" aria-hidden="true">A</span><div><strong>My workspace</strong><small>Local workspace</small></div></div>
+      <button id="settings" class="settings-link">⚙︎　Settings</button><div class="sidebar-bottom"><span class="avatar" aria-hidden="true">A</span><div><strong id="profile">My workspace</strong><small>Local workspace</small></div></div>
     </aside>
     <button id="backdrop" class="backdrop" aria-label="Close sidebar" hidden></button>
     <main class="main">
       <header class="topbar">
-        <div class="top-left"><button id="open-sidebar" class="icon mobile" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">☰</button><span class="product">AI App</span><label class="sr-only" for="model">AI model</label><select id="model" class="model-select" disabled><option>Loading models…</option></select><button id="refresh-models" class="icon" aria-label="Refresh installed models" title="Refresh installed models">↻</button></div>
+        <div class="top-left"><button id="open-sidebar" class="icon mobile" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">☰</button><span class="product">Workspace <span aria-hidden="true">/</span> <b id="topic">New chat</b></span></div>
         <div class="top-right"><span id="connection" class="connection" role="status">Connecting…</span><button id="theme" class="icon theme" aria-label="Switch color theme" title="Switch color theme">☀</button></div>
       </header>
       <section id="transcript" class="transcript" aria-label="Conversation">
         <div id="welcome" class="welcome">
-          <div class="eyebrow"><span class="spark">✦</span> YOUR AI WORKSPACE</div>
-          <h1>What can I help with?</h1>
-          <p>Think, create, learn and build. Start a conversation.</p>
-          <div class="suggestions">
-            <button data-prompt="Explain a difficult concept in simple terms.">Explain a topic</button>
-            <button data-prompt="Help me write a Python function.">Write code</button>
-            <button data-prompt="Help me brainstorm ideas for a new project.">Brainstorm</button>
-          </div>
+          <div class="emblem" aria-hidden="true">✳︎</div>
+          <h1 id="greeting">What can I help with?</h1>
         </div>
         <div id="messages" class="messages"></div>
       </section>
       <section class="composer-region" aria-label="Message composer">
-        <div id="status" role="status" aria-live="polite"></div>
+        <button id="jump" hidden type="button">↓ Latest response</button><div id="status" role="status" aria-live="polite"></div>
         <form id="composer" class="composer">
           <label class="sr-only" for="message">Message AI App</label>
-          <textarea id="message" placeholder="Ask anything" rows="2" maxlength="12000" required></textarea>
-          <div class="composer-actions"><span id="provider" class="provider">Local AI</span><div class="action-spacer"></div><button id="stop" class="stop" type="button" hidden>■ Stop</button><button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">↑</button></div>
+          <textarea id="message" placeholder="Ask a question or share an idea…" rows="2" maxlength="12000" required></textarea>
+          <button id="remove-file" type="button" title="Remove attachment" hidden></button><input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js" hidden><div class="composer-actions"><button class="icon" type="button" id="attach" aria-label="Attach text file" title="Attach text file">＋</button><label class="sr-only" for="model">AI model</label><select title="AI model" id="model" class="model-select" disabled><option>Loading models…</option></select><button type="button" id="refresh-models" class="icon" aria-label="Refresh installed models" title="Refresh installed models">↻</button><span id="provider" class="provider">Local AI</span><div class="action-spacer"></div><button id="stop" class="stop" type="button" hidden>■ Stop</button><button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">↑</button></div>
         </form>
-        <p class="disclaimer">AI can make mistakes. Verify important information.</p>
+        <div class="suggestions" aria-label="Conversation starters">
+          <button data-prompt="Help me write a Python function that ">⌘　Code</button>
+          <button data-prompt="Help me write a clear first draft of ">✎　Write</button>
+          <button data-prompt="Explain a difficult concept in simple terms.">◎　Learn</button>
+          <button data-prompt="Walk me through this math problem step by step: ">∑　Solve</button>
+        </div><p class="disclaimer">AI can make mistakes. Verify important information.</p>
       </section>
     </main>
   </div>
-</body>
+<dialog id="preferences" aria-labelledby="settings-title">
+    <header><h2 id="settings-title">Settings</h2><form method="dialog"><button class="icon" aria-label="Close settings">×</button></form></header>
+    <h3>General</h3><p>Local workspace · AI App</p>
+    <label>Appearance<select id="appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+    <label>Personalization<input id="display-name" maxlength="40" placeholder="Your name" autocomplete="nickname"></label>
+    <label>Conversation preferences<select id="enter-mode"><option value="enter">Enter to send</option><option value="mod">Ctrl / ⌘ + Enter to send</option></select></label>
+    <h3>AI models</h3><p id="model-summary"></p>
+    <h3>Data and privacy</h3><p>Conversations are stored in this app’s SQLite database. Appearance and profile preferences are saved in this browser.</p>
+    <h3>About</h3><p>AI App connects this workspace to the configured model provider.</p>
+  </dialog></body>
 </html>

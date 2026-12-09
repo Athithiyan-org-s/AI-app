@@ -38,3 +38,11 @@ test("renders tables and lists", () => {
   assert.equal(find(node, "td").length, 2);
   assert.equal(find(node, "li").length, 2);
 });
+test("keeps Tamil, links and escaped emphasis outside code", () => {
+  const root = new Node("div");
+  renderMarkdown(root, "தமிழ் \\*\\*bold\\*\\* [Docs](https://example.com)\n---\n`**literal**`");
+  assert.equal(find(root, "strong")[0].textContent, "bold");
+  assert.equal(find(root, "a")[0].href, "https://example.com");
+  assert.equal(find(root, "hr").length, 1);
+  assert.equal(find(root, "code")[0].textContent, "**literal**");
+});

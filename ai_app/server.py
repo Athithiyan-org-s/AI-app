@@ -101,9 +101,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         store = self.server.store
         if method == "GET":
-            if path in ("/", "/app.js", "/styles.css", "/markdown.js"):
+            if path in ("/", "/app.js", "/styles.css", "/markdown.js", "/temml.min.js"):
                 name, kind = {"/": ("index.html", "text/html"),
                               "/app.js": ("app.js", "text/javascript"),
+                              "/temml.min.js": ("temml.min.js", "text/javascript"),
                               "/markdown.js": ("markdown.js", "text/javascript"),
                               "/styles.css": ("styles.css", "text/css")}[path]
                 data = (WEB / name).read_bytes()
@@ -123,7 +124,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chats":
                 return self.send_json(200, {"chats": store.list()})
         if method == "POST" and path == "/api/chats":
-            self.read_json()
+            fork = self.read_json().get("fork")
+            if fork is not None:
+                if (not isinstance(fork, dict) or not isinstance(fork.get("chat_id"), str)
+                        or type(fork.get("before_id")) is not int):
+                    raise RequestError(400, "Invalid revision.")
+                new_id = store.fork(fork["chat_id"], fork["before_id"])
+                if new_id is None:
+                    raise RequestError(404, "Original message unavailable.")
+                return self.send_json(201, {"id": new_id})
             return self.send_json(201, {"id": store.create()})
         if method == "POST" and path in ("/api/chat", "/api/retry"):
             body = self.read_json()
