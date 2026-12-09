@@ -1,6 +1,18 @@
 # AI App architecture
 
-## Foundation (implemented in this branch)
+## Supabase workspace
+
+The bundled browser client signs in with Supabase Auth. Normal reads use the signed-in user’s JWT and table-level grants. The Edge function verifies the JWT with Auth, forwards it to owner-scoped RPCs and returns short-lived request results. Python serves no cloud HTTP endpoints.
+
+PostgreSQL stores the user turn and its generation job in a single transaction. A provider belongs to one owner and one separately provisioned worker identity. Workers claim rows using `FOR UPDATE SKIP LOCKED`. Each claim has an attempt number, an expiring lease and a random ticket. Every event and completion checks the worker, ticket, state and deadline under a row lock. Cancellation invalidates the ticket. Recovery can repeat local computation after interruption, while fenced completion prevents duplicate persisted replies. The supervisor terminates the inference process on cancellation, lease loss or the five-minute deadline. Workers use the installed model name and save Ollama timing and token counters when supplied.
+
+Realtime notifications wake the browser’s event reader. An attempt-scoped sequence cursor and polling fallback recover missed notifications. Rendering uses the existing Markdown and chat components. A generation result, revision history, usage and final status commit together.
+
+The private bucket uses owner/attachment UUID paths. Only a paired worker with an active document job can download another identity’s object. Documents are bounded at upload and extraction, split into overlapping chunks and indexed with a versioned embedding model. User memory is opt-in. Context retrieval combines PostgreSQL text ranking with cosine similarity over owner-filtered candidates. Document and memory content enters the model as reference text. Workers expose no model-directed tools. This bounds what generated content can do, while instruction-following errors remain possible.
+
+A workspace may reserve 40 files of up to 5 MiB each, 500 memories and 100 projects. Job creation is serialized per owner and capped at 60 per hour. A single conversation permits one active job. The database tests exercise the ownership policies with two owner identities and a third worker identity.
+
+## Legacy offline foundation
 
 Local single-user web application; UI and API share one origin. Python 3.10+ standard library, no npm build or framework dependencies. Use a modular monolith until independent scaling is required.
 

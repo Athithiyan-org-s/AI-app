@@ -11,7 +11,7 @@ function status(text, error = false) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, options);
+  const response = await (window.workspaceFetch || fetch)(path, options);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Request failed.");
   return data;
@@ -33,7 +33,12 @@ try {
   const saved = JSON.parse(localStorage.getItem("ai-app-pins") || "[]");
   if (Array.isArray(saved)) pinned = new Set(saved.filter(id => typeof id === "string"));
 } catch {}
-function togglePin(id) {
+async function togglePin(id) {
+  if (window.workspaceFetch) {
+    try { await api("/api/chats/" + id, json("PATCH",{pinned:!pinned.has(id)})); await refresh(); }
+    catch(error){status(error.message,true)}
+    return;
+  }
   if (pinned.has(id)) pinned.delete(id);
   else pinned.add(id);
   try { localStorage.setItem("ai-app-pins", JSON.stringify([...pinned])); } catch {}
@@ -85,6 +90,7 @@ async function copyText(text) {
 }
 async function refresh() {
   state.chats = (await api("/api/chats")).chats;
+  if (window.workspaceFetch) pinned = new Set(state.chats.filter(c => c.pinned).map(c => c.id));
   renderHistory();
 }
 let follow = true;
@@ -217,7 +223,7 @@ function setBusy(value) {
 function setOnline(online) {
   state.online = online;
   const indicator = $("connection");
-  indicator.textContent = online ? "Backend online" : "Backend offline";
+  indicator.textContent = online ? (window.workspaceFetch ? "Cloud connected" : "Backend online") : "Backend offline";
   indicator.className = "connection " + (online ? "online" : "offline");
   updateControls();
 }
@@ -238,7 +244,7 @@ async function loadModels() {
       option.textContent = "No installed models";
       option.value = "";
       selector.append(option);
-      $("provider").textContent = "No installed models";
+      $("provider").textContent = window.workspaceFetch ? "Worker offline or no models" : "No installed models";
       return;
     }
     for (const model of state.models) {
@@ -248,7 +254,7 @@ async function loadModels() {
     }
     const choice = [saved, previous, state.config?.model].find(m => state.models.includes(m));
     selector.value = choice || state.models[0];
-    $("provider").textContent = state.config?.provider === "demo" ? "Demo · No model" : "Ollama · Local";
+    $("provider").textContent = state.config?.provider === "demo" ? "Demo · No model" : window.workspaceFetch ? "Worker online · Ollama" : "Ollama · Local";
   } catch (error) {
     state.models = [];
     $("model").replaceChildren();
@@ -282,7 +288,7 @@ async function checkConnection() {
   } catch { setOnline(false); }
   finally { clearTimeout(timer); probing = false; }
 }
-async function readStream(response, onDelta, onStatus, onStats) {
+async function readStream(response, onDelta, onStatus, onStats, onReset) {
   if (!response.ok) {
     const data = await response.json();
     throw new Error(data.error || "Request failed.");
@@ -295,6 +301,7 @@ async function readStream(response, onDelta, onStatus, onStats) {
     if (!line.trim()) return;
     const event = JSON.parse(line);
     if (event.type === "delta") onDelta(event.text);
+    else if (event.type === "reset") onReset?.();
     else if (event.type === "status") onStatus(event.text);
     else if (event.type === "stats") onStats(event.stats);
     else if (event.type === "done") done = true;
@@ -351,7 +358,7 @@ async function runGeneration(message, retry) {
     const payload = {chat_id:state.selected, model:$("model").value};
     if (!retry) payload.message = message;
     attempted = true;
-    const response = await fetch(retry ? "/api/retry" : "/api/chat", json("POST", payload, signal));
+    const response = await (window.workspaceFetch || fetch)(retry ? "/api/retry" : "/api/chat", json("POST", payload, signal));
     let pending = "", frame = 0;
     const flush = () => {
       frame = 0;
@@ -363,7 +370,7 @@ async function runGeneration(message, retry) {
     await readStream(response, delta => {
       pending += delta;
       if (!frame) frame = requestAnimationFrame(flush);
-    }, text => { phase = text; tick(); }, value => { stats = value || {}; });
+    }, text => { phase = text; tick(); }, value => { stats = value || {}; }, () => { pending = ""; answer.text.replaceChildren(); });
   } catch (error) {
     failure = signal.aborted ? "Stopped viewing the response. The model may still be finishing." : error.message;
     if (!attempted && !retry) input.value = message;
@@ -506,6 +513,20 @@ $("file").onchange = async () => {
 };
 $("remove-file").onclick = clearAttachment;
 $("attach").onclick = () => $("file").click();
+window.addEventListener("workspace-project", () => { if (!state.busy) { newChat(); refresh().catch(e=>status(e.message,true)); } });
+window.addEventListener("workspace-sync", async () => {
+  if(state.busy)return;
+  const seq=state.loadId, id=state.selected;
+  try {
+    await refresh();
+    if(id && state.selected===id && state.loadId===seq && !state.busy){
+      if(!state.chats.some(c=>c.id===id)){newChat();return}
+      const chat=await api("/api/chats/"+id);
+      if(state.loadId===seq && !state.busy)showChat(chat);
+    }
+    if(!state.busy)await loadModels();
+  } catch(error){status(error.message,true)}
+});
 updateControls();
 checkConnection();
 setInterval(checkConnection, 8000);

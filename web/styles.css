@@ -168,3 +168,8 @@ dialog::backdrop {background:#10171175}dialog header,dialog label {display:flex;
 #remove-file {max-width:100%;overflow-wrap:anywhere;background:var(--hover);padding:6px 10px}
 @media(max-width:480px){.composer-actions {gap:4px}.composer-actions .icon {min-width:28px}.model-select {max-width:30vw}.composer-actions .provider {max-width:60px}}
 .equation {max-width:100%;overflow-x:auto}.rich hr {border:0;border-top:1px solid var(--border)}
+.cloud-auth {width:min(420px,100%);margin:8vh auto;padding:24px}
+.cloud-auth form,.cloud-auth label {display:grid;gap:10px}.cloud-auth form {gap:16px}
+.cloud-auth input,.cloud-panel input {background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px}
+.cloud-auth button,.cloud-panel button {background:var(--surface);border:1px solid var(--border);color:var(--text);padding:8px 12px;margin:3px}
+.cloud-panel textarea {width:60%;color:var(--text);background:var(--surface)}
