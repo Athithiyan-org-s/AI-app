@@ -64,11 +64,11 @@ class Store:
                 "SELECT id, role, content, created_at FROM messages WHERE chat_id=? ORDER BY id",
                 (chat_id,))]}
 
-    def recent(self, chat_id):
+    def recent(self, chat_id, before_id=None):
         with self.connection() as db:
             rows = db.execute(
-                "SELECT role, content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 20",
-                (chat_id,)).fetchall()
+                "SELECT role, content FROM messages WHERE chat_id=? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 20",
+                (chat_id, before_id, before_id)).fetchall()
         selected, budget = [], 32000
         for row in rows:
             content = row["content"]
@@ -89,6 +89,16 @@ class Store:
                                (title, chat_id))
             db.execute("INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
                        (chat_id, role, content, stamp))
+            db.execute("UPDATE chats SET updated_at=? WHERE id=?", (stamp, chat_id))
+
+    def replace_reply(self, chat_id, message_id, content):
+        stamp = now()
+        with self.connection() as db:
+            cursor = db.execute(
+                "UPDATE messages SET content=?, created_at=? WHERE chat_id=? AND id=? AND role='assistant'",
+                (content, stamp, chat_id, message_id))
+            if cursor.rowcount != 1:
+                raise RuntimeError("Reply to replace not found.")
             db.execute("UPDATE chats SET updated_at=? WHERE id=?", (stamp, chat_id))
 
     def rename(self, chat_id, title):

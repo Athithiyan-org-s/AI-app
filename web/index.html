@@ -6,6 +6,7 @@
   <meta name="description" content="Your local AI workspace">
   <title>AI App — Your AI workspace</title>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/markdown.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -21,8 +22,8 @@
     <button id="backdrop" class="backdrop" aria-label="Close sidebar" hidden></button>
     <main class="main">
       <header class="topbar">
-        <div class="top-left"><button id="open-sidebar" class="icon mobile" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">☰</button><span class="product">AI App</span><span id="model" class="model">Loading configuration…</span></div>
-        <button id="theme" class="icon theme" aria-label="Switch color theme" title="Switch color theme">☀</button>
+        <div class="top-left"><button id="open-sidebar" class="icon mobile" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">☰</button><span class="product">AI App</span><label class="sr-only" for="model">AI model</label><select id="model" class="model-select" disabled><option>Loading models…</option></select><button id="refresh-models" class="icon" aria-label="Refresh installed models" title="Refresh installed models">↻</button></div>
+        <div class="top-right"><span id="connection" class="connection" role="status">Connecting…</span><button id="theme" class="icon theme" aria-label="Switch color theme" title="Switch color theme">☀</button></div>
       </header>
       <section id="transcript" class="transcript" aria-label="Conversation">
         <div id="welcome" class="welcome">
@@ -42,7 +43,7 @@
         <form id="composer" class="composer">
           <label class="sr-only" for="message">Message AI App</label>
           <textarea id="message" placeholder="Ask anything" rows="2" maxlength="12000" required></textarea>
-          <div class="composer-actions"><span id="provider" class="provider">Local AI</span><div class="action-spacer"></div><button id="stop" class="stop" type="button" hidden>■ Stop</button><button id="send" class="send" type="submit" aria-label="Send message" title="Send message">↑</button></div>
+          <div class="composer-actions"><span id="provider" class="provider">Local AI</span><div class="action-spacer"></div><button id="stop" class="stop" type="button" hidden>■ Stop</button><button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">↑</button></div>
         </form>
         <p class="disclaimer">AI can make mistakes. Verify important information.</p>
       </section>

@@ -47,3 +47,14 @@ Generation responds with newline-delimited JSON events: delta (text), done, or e
 6. Production: TLS, secret management, dependency and security checks, observability, load tests, backups, CI and deployment. A separate GPU inference host can serve the model behind an authenticated gateway.
 
 Acceptance: test deterministic behavior with demo/fake providers, then run an actual model smoke test, multi-turn context test, latency and cancellation checks on the target hardware. No live GPU/model performance claims are made by the automated suite.
+
+
+## Phase 2 extension
+
+GET /api/models discovers models from the configured trusted provider. POST /api/chat optionally accepts an installed model name; POST /api/retry accepts chat_id and an optional installed model. Retry reuses the final user context, excluding the last assistant message if present, and updates that assistant row only after successful completion. A failed retry leaves the previous response intact. The shared generation lock protects history mutations during inference. The configured model remains the default for legacy API clients.
+
+The stream additionally emits status (text) and stats (numeric provider metrics). Thinking text is ignored; only an activity label is sent. Model discovery uses a bounded response and an 8-second socket timeout. Inference has a configurable 10–1800 second socket timeout (default 180). The browser polls backend configuration and refreshes state on reconnection. This indicator is not an Ollama health probe. Offline recovery does not restart a crashed server.
+
+The Markdown renderer constructs allowlisted elements and text nodes only; HTML, executable code, remote resources, and links are not interpreted. It supports a limited Markdown subset, not full CommonMark, and lightweight syntax highlighting for Python/JavaScript/TypeScript/JSON. Streaming deltas are plain text until saved history is rendered. The Windows startup helper validates installed models. Existing SQLite data is compatible; historical model attribution is not stored. Immediate backend cancellation, durable jobs, authentication, file uploads, long-term memory and production deployment remain future work.
+
+CI runs Python unit and HTTP integration tests and Node syntax/renderer tests; live Ollama inference, actual browser layout, and Windows PowerShell execution must be validated on target hardware.

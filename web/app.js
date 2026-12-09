@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const state = { chats: [], selected: null, busy: false, controller: null, loadId: 0 };
+const state = { chats: [], selected: null, busy: false, controller: null, loadId: 0, online: false, models: [], config: null, modelLoading: false };
 const history = $("history");
 const messages = $("messages");
 const input = $("message");
@@ -49,6 +49,10 @@ function renderHistory() {
     history.append(empty);
   }
 }
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); status("Copied."); }
+  catch { status("Clipboard unavailable. Select the text to copy.", true); }
+}
 async function refresh() {
   state.chats = (await api("/api/chats")).chats;
   renderHistory();
@@ -72,15 +76,11 @@ function addMessage(role, content, copy = true) {
   const text = document.createElement("div");
   text.className = "message-text";
   // Treat all user and model output as text, never as HTML.
-  text.textContent = content;
+  if (role === "assistant" && copy) renderMarkdown(text, content, copyText);
+  else text.textContent = content;
   article.append(text);
   if (role === "assistant" && copy) {
-    article.append(button("Copy", "Copy AI response", async () => {
-      try {
-        await navigator.clipboard.writeText(text.textContent);
-        status("Response copied.");
-      } catch { status("Clipboard unavailable. Select the text to copy.", true); }
-    }, "copy"));
+    article.append(button("Copy", "Copy AI response", () => copyText(content), "copy"));
   }
   messages.append(article);
   scrollEnd();
@@ -90,6 +90,12 @@ function showChat(chat) {
   messages.replaceChildren();
   $("welcome").hidden = Boolean(chat.messages.length);
   for (const message of chat.messages) addMessage(message.role, message.content);
+  if (chat.messages.some(message => message.role === "user")) {
+    const last = chat.messages[chat.messages.length - 1];
+    messages.append(button(last.role === "assistant" ? "Regenerate" : "Retry response",
+      "Regenerate the last AI response", () => runGeneration(null, true), "retry"));
+  }
+  updateControls();
   scrollEnd();
 }
 async function selectChat(id) {
@@ -132,16 +138,90 @@ async function deleteChat(chat) {
     await refresh();
   } catch (error) { status(error.message, true); }
 }
+function updateControls() {
+  const unavailable = !state.online || !state.models.length || state.busy || state.modelLoading;
+  $("send").disabled = unavailable;
+  $("model").disabled = unavailable;
+  $("refresh-models").disabled = state.busy || state.modelLoading || !state.online;
+  $("new-chat").disabled = state.busy;
+  $("stop").hidden = !state.busy;
+  input.disabled = state.busy;
+  document.querySelectorAll("[data-prompt], .retry").forEach(el => el.disabled = unavailable);
+}
 function setBusy(value) {
   state.busy = value;
-  $("send").disabled = value;
-  $("new-chat").disabled = value;
-  $("stop").hidden = !value;
-  input.disabled = value;
-  document.querySelectorAll("[data-prompt]").forEach(el => el.disabled = value);
+  updateControls();
   renderHistory();
 }
-async function readStream(response, onDelta) {
+function setOnline(online) {
+  state.online = online;
+  const indicator = $("connection");
+  indicator.textContent = online ? "Backend online" : "Backend offline";
+  indicator.className = "connection " + (online ? "online" : "offline");
+  updateControls();
+}
+async function loadModels() {
+  if (state.modelLoading) return;
+  state.modelLoading = true;
+  updateControls();
+  try {
+    const previous = $("model").value;
+    let saved = "";
+    try { saved = localStorage.getItem("ai-app-model") || ""; } catch {}
+    const data = await api("/api/models");
+    state.models = data.models;
+    const selector = $("model");
+    selector.replaceChildren();
+    if (!state.models.length) {
+      const option = document.createElement("option");
+      option.textContent = "No installed models";
+      option.value = "";
+      selector.append(option);
+      $("provider").textContent = "No installed models";
+      return;
+    }
+    for (const model of state.models) {
+      const option = document.createElement("option");
+      option.value = model; option.textContent = model;
+      selector.append(option);
+    }
+    const choice = [saved, previous, state.config?.model].find(m => state.models.includes(m));
+    selector.value = choice || state.models[0];
+    $("provider").textContent = state.config?.provider === "demo" ? "Demo · No model" : "Ollama · Local";
+  } catch (error) {
+    state.models = [];
+    $("model").replaceChildren();
+    const option = document.createElement("option");
+    option.textContent = "Models unavailable"; option.value = "";
+    $("model").append(option);
+    $("provider").textContent = "Model discovery failed";
+    throw error;
+  } finally {
+    state.modelLoading = false;
+    updateControls();
+  }
+}
+let probing = false;
+async function checkConnection() {
+  if (probing) return;
+  probing = true;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  const wasOnline = state.online;
+  try {
+    state.config = await api("/api/config", {signal:controller.signal});
+    setOnline(true);
+    if (!wasOnline && !state.busy) {
+      try { await loadModels(); } catch (error) { status(error.message, true); }
+      try {
+        await refresh();
+        if (state.selected) showChat(await api("/api/chats/" + state.selected));
+      } catch (error) { status("History unavailable: " + error.message, true); }
+    }
+  } catch { setOnline(false); }
+  finally { clearTimeout(timer); probing = false; }
+}
+async function readStream(response, onDelta, onStatus, onStats) {
   if (!response.ok) {
     const data = await response.json();
     throw new Error(data.error || "Request failed.");
@@ -154,6 +234,8 @@ async function readStream(response, onDelta) {
     if (!line.trim()) return;
     const event = JSON.parse(line);
     if (event.type === "delta") onDelta(event.text);
+    else if (event.type === "status") onStatus(event.text);
+    else if (event.type === "stats") onStats(event.stats);
     else if (event.type === "done") done = true;
     else if (event.type === "error") throw new Error(event.message || "Generation failed.");
   }
@@ -174,36 +256,64 @@ async function readStream(response, onDelta) {
 async function submit(event) {
   event.preventDefault();
   const message = input.value.trim();
-  if (!message || state.busy) return;
+  if (message) await runGeneration(message, false);
+}
+async function runGeneration(message, retry) {
+  if (state.busy || !state.online || !state.models.length || state.modelLoading || (retry && !state.selected)) return;
   state.loadId++;
   setBusy(true);
-  status("Preparing response…");
+  const start = performance.now();
+  let phase = "Preparing response", stats = {}, failure = "", sent = false, attempted = false;
+  const tick = () => status(phase + " · " + Math.floor((performance.now() - start) / 1000) + "s");
+  tick();
+  const timer = setInterval(tick, 1000);
   state.controller = new AbortController();
   const signal = state.controller.signal;
-  let sent = false;
   try {
     if (!state.selected) {
       state.selected = (await api("/api/chats", json("POST", {}))).id;
     }
-    input.value = "";
-    addMessage("user", message);
+    if (signal.aborted) throw new Error("Stopped.");
+    if (!retry) {
+      input.value = "";
+      addMessage("user", message);
+    }
     const answer = addMessage("assistant", "", false);
     sent = true;
-    const response = await fetch("/api/chat", json("POST", {chat_id:state.selected, message}, signal));
-    status("Generating…");
+    const payload = {chat_id:state.selected, model:$("model").value};
+    if (!retry) payload.message = message;
+    attempted = true;
+    const response = await fetch(retry ? "/api/retry" : "/api/chat", json("POST", payload, signal));
     await readStream(response, delta => {
       answer.text.append(document.createTextNode(delta));
       scrollEnd();
-    });
-    status("");
+    }, text => { phase = text; tick(); }, value => { stats = value || {}; });
   } catch (error) {
-    input.value = message;
-    status(signal.aborted ? "Stopped viewing the response. Completed answers may still be saved." : error.message, !signal.aborted);
+    failure = signal.aborted ? "Stopped viewing the response. The model may still be finishing." : error.message;
+    if (!attempted && !retry) input.value = message;
   } finally {
+    clearInterval(timer);
+    let historyWarning = "";
     try {
-      if (sent && state.selected) showChat(await api("/api/chats/" + state.selected));
+      if (sent && state.selected) {
+        const saved = await api("/api/chats/" + state.selected);
+        // If the rejected request never saved the user turn, restore the draft.
+        if (failure && !retry && (!saved.messages.length || saved.messages[saved.messages.length-1].content !== message) &&
+            !saved.messages.some(m => m.role === "user" && m.content === message)) input.value = message;
+        showChat(saved);
+      }
       await refresh();
-    } catch (error) { status("Could not refresh saved history: " + error.message, true); }
+    } catch (error) {
+      historyWarning = "Saved history could not be refreshed: " + error.message;
+      if (!retry && failure) input.value = message;
+      checkConnection();
+    }
+    if (failure || historyWarning) status([failure, historyWarning].filter(Boolean).join(" · "), !signal.aborted || Boolean(historyWarning));
+    else {
+      const seconds = ((performance.now() - start) / 1000).toFixed(1);
+      const speed = stats.eval_duration > 0 && Number.isFinite(stats.eval_count) ? " · " + (stats.eval_count * 1e9 / stats.eval_duration).toFixed(1) + " tokens/s" : "";
+      status("Completed in " + seconds + "s" + (Number.isFinite(stats.eval_count) ? " · " + stats.eval_count + " tokens" : "") + speed);
+    }
     state.controller = null;
     setBusy(false);
     input.focus();
@@ -239,14 +349,16 @@ document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("cl
   input.focus();
 }));
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+$("model").addEventListener("change", () => {
+  try { localStorage.setItem("ai-app-model", $("model").value); } catch {}
+});
+$("refresh-models").addEventListener("click", async () => {
+  try { await loadModels(); status(state.models.length + " installed model(s) available."); }
+  catch (error) { status(error.message, true); }
+});
 try {
   applyTheme(localStorage.getItem("ai-app-theme") === "light" ? "light" : "dark");
 } catch { applyTheme("dark"); }
-(async () => {
-  try {
-    const cfg = await api("/api/config");
-    $("model").textContent = cfg.model;
-    $("provider").textContent = cfg.provider === "demo" ? "Demo · No model" : "Ollama · Local";
-    await refresh();
-  } catch (error) { status("Could not connect to the chat server: " + error.message, true); }
-})();
+updateControls();
+checkConnection();
+setInterval(checkConnection, 8000);

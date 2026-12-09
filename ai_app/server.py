@@ -1,5 +1,6 @@
 """Local-only HTTP transport and chat orchestration."""
 import json
+import logging
 import os
 import re
 import threading
@@ -22,6 +23,7 @@ class Config:
     base_url: str = "http://127.0.0.1:11434"
     db: str = "data/chat.sqlite3"
     port: int = 8000
+    inference_timeout: int = 180
 
     @classmethod
     def from_env(cls):
@@ -29,7 +31,8 @@ class Config:
                    os.getenv("AI_APP_MODEL", "gpt-oss:20b"),
                    os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
                    os.getenv("AI_APP_DB", "data/chat.sqlite3"),
-                   int(os.getenv("AI_APP_PORT", "8000")))
+                   int(os.getenv("AI_APP_PORT", "8000")),
+                   int(os.getenv("AI_APP_INFERENCE_TIMEOUT", "180")))
 
 
 class RequestError(Exception):
@@ -98,9 +101,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         store = self.server.store
         if method == "GET":
-            if path in ("/", "/app.js", "/styles.css"):
+            if path in ("/", "/app.js", "/styles.css", "/markdown.js"):
                 name, kind = {"/": ("index.html", "text/html"),
                               "/app.js": ("app.js", "text/javascript"),
+                              "/markdown.js": ("markdown.js", "text/javascript"),
                               "/styles.css": ("styles.css", "text/css")}[path]
                 data = (WEB / name).read_bytes()
                 self.headers_for(200, kind + "; charset=utf-8", len(data))
@@ -110,18 +114,29 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = self.server.config
                 return self.send_json(200, {"provider": cfg.provider,
                                             "model": cfg.model if cfg.provider == "ollama" else "Demo"})
+            if path == "/api/models":
+                try:
+                    models = self.server.provider.list_models()
+                except ProviderError as exc:
+                    raise RequestError(503, str(exc)) from exc
+                return self.send_json(200, {"models": models})
             if path == "/api/chats":
                 return self.send_json(200, {"chats": store.list()})
         if method == "POST" and path == "/api/chats":
             self.read_json()
             return self.send_json(201, {"id": store.create()})
-        if method == "POST" and path == "/api/chat":
+        if method == "POST" and path in ("/api/chat", "/api/retry"):
             body = self.read_json()
             chat_id, message = body.get("chat_id"), body.get("message")
-            if (not isinstance(chat_id, str) or not re.fullmatch(r"[0-9a-f]{32}", chat_id)
-                    or not isinstance(message, str) or not 0 < len(message.strip()) <= 12000):
-                raise RequestError(400, "Valid chat ID and 1–12000 character message required.")
-            return self.generate(chat_id, message.strip())
+            retry = path == "/api/retry"
+            model = body.get("model")
+            if not isinstance(chat_id, str) or not re.fullmatch(r"[0-9a-f]{32}", chat_id):
+                raise RequestError(400, "Valid chat ID required.")
+            if not retry and (not isinstance(message, str) or not 0 < len(message.strip()) <= 12000):
+                raise RequestError(400, "Message must contain 1–12000 characters.")
+            if model is not None and (not isinstance(model, str) or not 0 < len(model) <= 256):
+                raise RequestError(400, "Invalid model selection.")
+            return self.generate(chat_id, None if retry else message.strip(), model, retry)
         match = CHAT_PATH.fullmatch(path)
         if match:
             chat_id = match.group(1)
@@ -148,15 +163,30 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.generation.release()
         raise RequestError(404, "Not found.")
 
-    def generate(self, chat_id, message):
+    def generate(self, chat_id, message, model=None, retry=False):
         if not self.server.generation.acquire(blocking=False):
             raise RequestError(409, "A response is still generating. Try again shortly.")
         try:
             store = self.server.store
-            if store.get(chat_id) is None:
+            chat = store.get(chat_id)
+            if chat is None:
                 raise RequestError(404, "Conversation not found.")
-            store.add(chat_id, "user", message)
-            context = [SYSTEM, *store.recent(chat_id)]
+            if model is not None:
+                try:
+                    if model not in self.server.provider.list_models():
+                        raise RequestError(400, "Model is not installed. Refresh the model list.")
+                except ProviderError as exc:
+                    raise RequestError(503, str(exc)) from exc
+            previous_reply = None
+            if retry:
+                history = chat["messages"]
+                if not history or not any(m["role"] == "user" for m in history):
+                    raise RequestError(400, "There is no message to retry.")
+                if history[-1]["role"] == "assistant":
+                    previous_reply = history[-1]["id"]
+            else:
+                store.add(chat_id, "user", message)
+            context = [SYSTEM, *store.recent(chat_id, before_id=previous_reply)]
             self.headers_for(200, "application/x-ndjson; charset=utf-8")
             self.close_connection = True
 
@@ -166,7 +196,10 @@ class Handler(BaseHTTPRequestHandler):
 
             parts, size = [], 0
             try:
-                stream = self.server.provider.stream(context)
+                stream = self.server.provider.stream(
+                    context, model=model,
+                    on_status=lambda text: emit({"type": "status", "text": text}),
+                    on_stats=lambda stats: emit({"type": "stats", "stats": stats}))
                 try:
                     for part in stream:
                         size += len(part)
@@ -179,14 +212,19 @@ class Handler(BaseHTTPRequestHandler):
                 reply = "".join(parts)
                 if not reply.strip():
                     raise ProviderError("The model returned no answer.")
-                store.add(chat_id, "assistant", reply)
+                if previous_reply is not None:
+                    store.replace_reply(chat_id, previous_reply, reply)
+                else:
+                    store.add(chat_id, "assistant", reply)
                 emit({"type": "done"})
             except ProviderError as exc:
+                logging.warning("Provider failure: %s", str(exc))
                 emit({"type": "error", "message": str(exc)})
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 # Browser disconnected; closing the provider stream releases its connection.
                 return
-            except Exception:
+            except Exception as exc:
+                logging.error("Generation failure (%s)", type(exc).__name__)
                 emit({"type": "error", "message": "Generation failed. Please try again."})
         finally:
             self.server.generation.release()
@@ -202,7 +240,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             # A disconnected client must not trigger a second response.
             pass
-        except Exception:
+        except Exception as exc:
+            logging.error("HTTP request failure (%s)", type(exc).__name__)
             try:
                 self.send_json(500, {"error": "Unexpected server error."})
             except OSError:
@@ -224,7 +263,10 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(config):
     if config.provider not in ("ollama", "demo"):
         raise ValueError("AI_APP_PROVIDER must be ollama or demo.")
-    provider = DemoProvider() if config.provider == "demo" else OllamaProvider(config.base_url, config.model)
+    if not 10 <= config.inference_timeout <= 1800:
+        raise ValueError("AI_APP_INFERENCE_TIMEOUT must be 10–1800 seconds.")
+    provider = DemoProvider() if config.provider == "demo" else OllamaProvider(
+        config.base_url, config.model, config.inference_timeout)
     store = Store(config.db)
     server = ThreadingHTTPServer(("127.0.0.1", config.port), Handler)
     server.config = config
