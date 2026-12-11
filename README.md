@@ -1,39 +1,74 @@
 # AI App
 
-The cloud workspace uses Supabase Auth, PostgreSQL, Storage, Edge Functions and Realtime. A paired Python worker makes outbound requests and runs Ollama on your computer. The original SQLite workspace remains available for offline use and migration.
+The cloud workspace uses Supabase Auth, PostgreSQL, Storage, Edge Functions and Realtime. The `workspace` Edge Function connects directly to an authenticated Ollama HTTPS endpoint (for example, behind an HTTPS tunnel) with no required Python worker process. The legacy Python worker (`ai_app.cloud_worker`) and the original offline SQLite workspace remain available as optional fallbacks.
 
 ## Start an isolated development workspace
 
-Use Node 22+, Python 3.10+, Docker and Ollama. In a checkout of `feat/supabase-backend`, run:
+Use Node 22+, Python 3.10+ (for serving `dist/` or optional fallback) and Docker.
+
+1. Configure backend-only Ollama secrets in `supabase/functions/.env` (gitignored; never commit credentials):
+
+    OLLAMA_BASE_URL=https://repeal-sandbag-synthesis.ngrok-free.dev
+    OLLAMA_BASIC_AUTH_USER=thinkframe
+    OLLAMA_BASIC_AUTH_PASSWORD=<backend secret password>
+    OLLAMA_CHAT_MODEL=tfm-8b:latest
+    OLLAMA_EMBED_MODEL=nomic-embed-text:latest
+    OLLAMA_EMBED_DIMENSIONS=768
+    OLLAMA_NUM_GPU=15
+    OLLAMA_NUM_CTX=2048
+    OLLAMA_NUM_BATCH=128
+    OLLAMA_KEEP_ALIVE=-1
+    OLLAMA_MAX_CONCURRENT=1
+    OLLAMA_INFERENCE_TIMEOUT_MS=130000
+
+2. Start Supabase and serve the Edge Function:
 
     npm ci
     npx supabase start
-    npx supabase functions serve workspace
+    npx supabase migration up
+    npx supabase functions serve workspace --env-file supabase/functions/.env
 
-The CLI applies the migrations to its local database. Use the URL and **publishable** key from `npx supabase status`. In a second PowerShell window:
+The CLI applies migrations to the local database. Use the URL and **publishable** key from `npx supabase status`. In a second PowerShell window:
 
     $env:SUPABASE_URL = 'http://127.0.0.1:54321'
     $env:SUPABASE_PUBLISHABLE_KEY = '<local publishable key>'
     npm run build
     python -m http.server 5173 --bind 127.0.0.1 --directory dist
 
-Open http://localhost:5173, register and confirm the email using the local mail viewer reported by the CLI. The local stack uses email confirmation. For hosted environments, configure the application URL, recovery redirect and email delivery in Auth. Set `GOOGLE_AUTH_ENABLED=true` at build time only after configuring the Google provider and callback URLs.
+Open http://127.0.0.1:5173, register and confirm the email using the local mail viewer reported by the CLI. Models are discovered directly from Ollama `/api/tags`, and Fast, Standard and Deep thinking modes run directly through the authenticated Edge Function.
 
-## Pair an inference worker
+For hosted Supabase deployments, set the same Ollama variables with `supabase secrets set` (never expose them in the frontend build).
 
-Create a separate confirmed Auth account for the worker. In the **development** SQL editor, substitute the two actual Auth UUIDs and run this once per worker:
+## Vercel deployment
+
+`vercel.json` builds the static frontend (`npm run build` -> `dist/`) with security headers. In Vercel Project Settings, configure only public client environment variables:
+
+- `SUPABASE_URL` — your Supabase project HTTPS URL
+- `SUPABASE_PUBLISHABLE_KEY` — your Supabase publishable (`sb_publishable_...`) or anon key (secret/service_role keys are rejected at build time)
+- `GOOGLE_AUTH_ENABLED` — optional (`true` / `false`)
+
+All Ollama tunnel URLs and Basic Auth credentials stay exclusively in Supabase Edge Function secrets (`supabase secrets set`).
+
+### Supabase Edge Function execution limits
+
+- **Request Idle Timeout**: 150s (the `workspace` function streams NDJSON immediately and sends 4s heartbeat status frames during cold starts and reasoning).
+- **Wall Clock Limit**: 150s (Free Plan) / 400s (Paid Plans). `OLLAMA_INFERENCE_TIMEOUT_MS` defaults to `130000` (130s) to fail and release the concurrency slot cleanly before the Free-tier wall-clock ceiling, and can be raised up to `385000` on Paid plans.
+- **CPU Time**: 2s active compute (streaming I/O and upstream `fetch` wait do not count against CPU time).
+- **Memory**: 256 MB (PDF/DOCX extractors load lazily only during document indexing).
+
+## Optional fallback: pair a Python inference worker
+
+If `OLLAMA_BASE_URL` is not configured in Edge Function secrets, `workspace` falls back to the legacy `ai_app.cloud_worker` polling loop. Create a separate confirmed Auth account for the worker and run once in SQL:
 
     insert into public.model_providers(owner_id,worker_uid)
     values ('<workspace owner UUID>', '<worker account UUID>');
 
-On the worker machine set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `WORKER_EMAIL` and `WORKER_PASSWORD` in its process environment. Store the worker password in the host secret store. The frontend build reads only the URL, publishable key and Google flag. Run:
+On the worker machine set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `WORKER_EMAIL` and `WORKER_PASSWORD` in its process environment and run:
 
     python -m pip install -r requirements-worker.txt
-    ollama pull smollm2:135m
-    ollama pull nomic-embed-text
     python -m ai_app.cloud_worker
 
-`OLLAMA_BASE_URL` defaults to http://127.0.0.1:11434. `EMBEDDING_MODEL` defaults to `nomic-embed-text:latest` and must produce 768-dimensional vectors. Pin a model tag for repeatable indexing. Run the worker alongside your own installed chat model for normal use. Settings includes the document library, memories, projects, profile and usage. Use a separate Supabase project, frontend build and worker account for each environment. Production provisioning, migration and deployment are manual release decisions.
+`OLLAMA_BASE_URL` defaults to http://127.0.0.1:11434 for the optional local worker. `EMBEDDING_MODEL` defaults to `nomic-embed-text:latest` and must produce 768-dimensional vectors. Settings includes the document library, memories, projects, profile and usage. Use a separate Supabase project and frontend build for each environment. Production provisioning, migration and deployment are manual release decisions.
 
 ## Import legacy conversations
 

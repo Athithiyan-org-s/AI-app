@@ -2,60 +2,257 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Your local AI workspace">
-  <title>AI App — Your AI workspace</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="ThinkFrame AI workspace">
+  <title>ThinkFrame AI</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/theme-init.js"></script>
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/vendor/katex/katex.min.js" defer></script>
+  <script src="/vendor/prism.min.js" defer></script>
   <script src="/markdown.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <div class="shell">
+  <div class="shell" id="shell">
     <aside id="sidebar" class="sidebar" aria-label="Conversations">
-      <div class="brand"><span class="mark" aria-hidden="true">✳︎</span><strong>AI App</strong><button id="close-sidebar" class="icon" aria-label="Collapse sidebar">‹</button></div>
-      <button id="new-chat" class="new-chat"><span aria-hidden="true">＋</span> New chat</button>
-      <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search chats" aria-label="Search chats"></label>
+      <div class="brand">
+        <div class="brand-id">
+          <span class="mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3.5" y="3.5" width="17" height="17" rx="4.5"></rect>
+              <path d="M8.5 9h7M12 9v7"></path>
+            </svg>
+          </span>
+          <strong>ThinkFrame AI</strong>
+        </div>
+        <button id="close-sidebar" class="icon icon-subtle" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+        </button>
+      </div>
+
+      <button id="new-chat" class="new-chat" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+        <span>New chat</span>
+      </button>
+
+      <label class="search" for="search">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+        <input id="search" type="search" placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">
+        <kbd class="kbd-hint" aria-hidden="true">Ctrl K</kbd>
+      </label>
+
       <div class="side-label">Conversations</div>
       <nav id="history" class="history" aria-label="Chat history"></nav>
-      <button id="settings" class="settings-link">⚙︎　Settings</button><div class="sidebar-bottom"><span class="avatar" aria-hidden="true">A</span><div><strong id="profile">My workspace</strong><small>Local workspace</small></div></div>
+
+      <div class="sidebar-footer">
+        <button id="settings" class="settings-link" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <span>Settings</span>
+        </button>
+        <div class="sidebar-bottom">
+          <span class="avatar" id="avatar" aria-hidden="true">T</span>
+          <div class="account-meta">
+            <strong id="profile">My workspace</strong>
+            <small id="account-subtitle">Local workspace</small>
+          </div>
+        </div>
+      </div>
     </aside>
-    <button id="backdrop" class="backdrop" aria-label="Close sidebar" hidden></button>
+
+    <button id="backdrop" class="backdrop" type="button" aria-label="Close sidebar" hidden></button>
+
     <main class="main">
       <header class="topbar">
-        <div class="top-left"><button id="open-sidebar" class="icon mobile" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">☰</button><span class="product">Workspace <span aria-hidden="true">/</span> <b id="topic">New chat</b></span></div>
-        <div class="top-right"><span id="connection" class="connection" role="status">Connecting…</span><button id="theme" class="icon theme" aria-label="Switch color theme" title="Switch color theme">☀</button></div>
+        <div class="top-left">
+          <button id="open-sidebar" class="icon sidebar-open-btn" type="button" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false" title="Open sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M9 4v16"></path></svg>
+          </button>
+          <span class="product">
+            <span class="product-name">ThinkFrame AI</span>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <b id="topic" title="New chat">New chat</b>
+          </span>
+          <button id="header-delete-chat" class="icon icon-subtle header-chat-delete" type="button" hidden aria-label="Delete current chat" title="Delete chat">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"></path><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>
+          </button>
+        </div>
+
+        <div class="top-right">
+          <div class="connection-anchor">
+            <button id="connection" class="connection" type="button" role="status" aria-live="polite" aria-expanded="false" aria-controls="connection-popover" title="View connection details">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="connection-label">Connecting…</span>
+            </button>
+            <div id="connection-popover" class="popover connection-popover" role="dialog" aria-label="Connection details" hidden>
+              <div class="popover-row"><span>Status</span><strong id="conn-detail-status">Connecting…</strong></div>
+              <div class="popover-row"><span>Backend</span><strong id="conn-detail-backend">Local backend</strong></div>
+              <div class="popover-row"><span>Chat model</span><strong id="conn-detail-model">TFM-8B</strong></div>
+              <div class="popover-row"><span>Embeddings</span><strong id="conn-detail-embed">Checking…</strong></div>
+            </div>
+          </div>
+          <button id="theme" class="icon theme" type="button" aria-label="Switch color theme" title="Switch color theme">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+          </button>
+        </div>
       </header>
+
       <section id="transcript" class="transcript" aria-label="Conversation">
         <div id="welcome" class="welcome">
-          <div class="emblem" aria-hidden="true">✳︎</div>
-          <h1 id="greeting">What can I help with?</h1>
+          <div class="emblem" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3.5" y="3.5" width="17" height="17" rx="4.5"></rect>
+              <path d="M8.5 9h7M12 9v7"></path>
+            </svg>
+          </div>
+          <h1 id="greeting">What can I help you with?</h1>
+          <p class="welcome-subtitle">Ask a question, debug code, work through math, or analyze documents with TFM-1.0.</p>
+          <div class="suggestions" aria-label="Conversation starters">
+            <button type="button" data-prompt="Write a clean, well-tested Python function that ">
+              <span class="sug-icon" aria-hidden="true">&lt;/&gt;</span>
+              <span>Write code</span>
+            </button>
+            <button type="button" data-prompt="Draft a clear, structured summary of ">
+              <span class="sug-icon" aria-hidden="true">✎</span>
+              <span>Draft text</span>
+            </button>
+            <button type="button" data-prompt="Explain step by step how ">
+              <span class="sug-icon" aria-hidden="true">◎</span>
+              <span>Explain concept</span>
+            </button>
+            <button type="button" data-prompt="Solve this problem step by step with formulas: ">
+              <span class="sug-icon" aria-hidden="true">∑</span>
+              <span>Solve math</span>
+            </button>
+          </div>
         </div>
         <div id="messages" class="messages"></div>
       </section>
+
       <section class="composer-region" aria-label="Message composer">
-        <button id="jump" hidden type="button">↓ Latest response</button><div id="status" role="status" aria-live="polite"></div>
+        <button id="jump" class="jump-btn" hidden type="button" aria-label="Scroll to latest response">↓ Latest response</button>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+        <div id="status" class="status-banner" role="status" aria-live="polite" hidden></div>
+        <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
         <form id="composer" class="composer">
-          <label class="sr-only" for="message">Message AI App</label>
-          <textarea id="message" placeholder="Ask a question or share an idea…" rows="2" maxlength="12000" required></textarea>
-          <button id="remove-file" type="button" title="Remove attachment" hidden></button><input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js" hidden><div class="composer-actions"><button class="icon" type="button" id="attach" aria-label="Attach text file" title="Attach text file">＋</button><label class="sr-only" for="model">AI model</label><select title="AI model" id="model" class="model-select" disabled><option>Loading models…</option></select><button type="button" id="refresh-models" class="icon" aria-label="Refresh installed models" title="Refresh installed models">↻</button><span id="provider" class="provider">Local AI</span><div class="action-spacer"></div><button id="stop" class="stop" type="button" hidden>■ Stop</button><button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">↑</button></div>
+          <div id="attachment-bar" class="attachment-bar" hidden>
+            <img id="attachment-preview" class="attachment-preview" alt="Selected image preview" hidden>
+            <span id="attachment-name" class="attachment-name"></span>
+            <button id="remove-file" class="remove-file" type="button" aria-label="Remove attachment" title="Remove attachment">×</button>
+          </div>
+          <label class="sr-only" for="message">Message ThinkFrame AI</label>
+          <textarea id="message" placeholder="Ask anything..." rows="1" maxlength="12000"></textarea>
+          <input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>
+          <div class="composer-actions">
+            <button class="icon composer-icon" type="button" id="attach" aria-label="Attach a text file or image" title="Attach file">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
+            </button>
+            <label class="sr-only" for="model">AI model</label>
+            <span class="tfm-assistant-label">TFM-1.0</span>
+            <select title="AI model" id="model" class="model-select" hidden style="display:none" disabled>
+              <option>Loading models…</option>
+            </select>
+            <button type="button" id="refresh-models" class="icon composer-icon" aria-label="Refresh installed models" title="Refresh installed models">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>
+            </button>
+            <button type="button" id="provider" class="provider" aria-expanded="false" aria-controls="connection-popover" title="Connection details">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="provider-label">Connecting…</span>
+            </button>
+            <div class="action-spacer"></div>
+            <button id="stop" class="stop" type="button" hidden aria-label="Stop generating">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>
+              <span>Stop</span>
+            </button>
+            <button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg>
+            </button>
+          </div>
         </form>
-        <div class="suggestions" aria-label="Conversation starters">
-          <button data-prompt="Help me write a Python function that ">⌘　Code</button>
-          <button data-prompt="Help me write a clear first draft of ">✎　Write</button>
-          <button data-prompt="Explain a difficult concept in simple terms.">◎　Learn</button>
-          <button data-prompt="Walk me through this math problem step by step: ">∑　Solve</button>
-        </div><p class="disclaimer">AI can make mistakes. Verify important information.</p>
+        <p class="disclaimer">ThinkFrame AI can make mistakes. Verify important information.</p>
       </section>
     </main>
   </div>
-<dialog id="preferences" aria-labelledby="settings-title">
-    <header><h2 id="settings-title">Settings</h2><form method="dialog"><button class="icon" aria-label="Close settings">×</button></form></header>
-    <h3>General</h3><p>Local workspace · AI App</p>
-    <label>Appearance<select id="appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-    <label>Personalization<input id="display-name" maxlength="40" placeholder="Your name" autocomplete="nickname"></label>
-    <label>Conversation preferences<select id="enter-mode"><option value="enter">Enter to send</option><option value="mod">Ctrl / ⌘ + Enter to send</option></select></label>
-    <h3>AI models</h3><p id="model-summary"></p>
-    <h3>Data and privacy</h3><p>Conversations are stored in this app’s SQLite database. Appearance and profile preferences are saved in this browser.</p>
-    <h3>About</h3><p>AI App connects this workspace to the configured model provider.</p>
-  </dialog></body>
+
+  <dialog id="preferences" aria-labelledby="settings-title">
+    <header>
+      <h2 id="settings-title">Settings</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close settings">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <h3>General</h3>
+      <p>Local workspace · ThinkFrame AI</p>
+      <label>Appearance
+        <select id="appearance">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+      <label>Display name
+        <input id="display-name" maxlength="40" placeholder="Your name" autocomplete="nickname">
+      </label>
+      <label>Send behavior
+        <select id="enter-mode">
+          <option value="enter">Enter to send</option>
+          <option value="mod">Ctrl / ⌘ + Enter to send</option>
+        </select>
+      </label>
+      <h3>AI models</h3>
+      <p id="model-summary"></p>
+      <h3>Keyboard shortcuts</h3>
+      <div class="shortcuts-grid">
+        <span>Search conversations</span><kbd>Ctrl / ⌘ + K</kbd>
+        <span>New line in composer</span><kbd>Shift + Enter</kbd>
+        <span>Close menu or dialog</span><kbd>Escape</kbd>
+      </div>
+      <h3>Data and privacy</h3>
+      <p>Conversations are stored securely in the workspace database. Appearance and profile preferences are saved locally in this browser.</p>
+      <h3>About</h3>
+      <p>ThinkFrame AI connects this workspace to TFM-1.0 and your configured Ollama backend.</p>
+    </div>
+  </dialog>
+
+  <dialog id="artifact-preview" class="preview-dialog" aria-labelledby="preview-title">
+    <header>
+      <div class="preview-heading">
+        <h2 id="preview-title">Document Preview</h2>
+        <span id="preview-meta" class="preview-meta"></span>
+      </div>
+      <div class="preview-header-actions">
+        <button id="preview-download" class="action-btn retry-emphasis" type="button">Download</button>
+        <form method="dialog">
+          <button class="icon icon-subtle" aria-label="Close preview">×</button>
+        </form>
+      </div>
+    </header>
+    <div class="preview-body">
+      <iframe id="preview-frame" class="preview-frame" title="Generated document preview"></iframe>
+    </div>
+  </dialog>
+
+  <dialog id="delete-chat-dialog" class="confirm-dialog" aria-labelledby="delete-chat-title" aria-describedby="delete-chat-desc">
+    <div class="confirm-dialog-surface">
+      <header class="confirm-dialog-header">
+        <h2 id="delete-chat-title">Delete chat?</h2>
+        <button id="delete-chat-close" class="icon icon-subtle confirm-close" type="button" aria-label="Close dialog" title="Close">×</button>
+      </header>
+      <p id="delete-chat-desc" class="confirm-dialog-desc">This action can't be undone. This conversation and its messages will be permanently deleted from your accessible chat history.</p>
+      <p id="delete-chat-active-note" class="confirm-dialog-note" hidden></p>
+      <label id="delete-chat-files-row" class="confirm-checkbox-row" hidden>
+        <input id="delete-chat-files" type="checkbox">
+        <span id="delete-chat-files-label">Also delete files uploaded or created in this chat</span>
+      </label>
+      <p id="delete-chat-shared-note" class="confirm-dialog-note is-muted" hidden></p>
+      <p id="delete-chat-error" class="confirm-dialog-error" role="alert" hidden></p>
+      <footer class="confirm-dialog-actions">
+        <button id="delete-chat-cancel" class="confirm-btn confirm-cancel" type="button">Cancel</button>
+        <button id="delete-chat-confirm" class="confirm-btn confirm-danger" type="button">Delete chat</button>
+      </footer>
+    </div>
+  </dialog>
+</body>
 </html>
