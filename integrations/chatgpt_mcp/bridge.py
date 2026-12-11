@@ -10,6 +10,13 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 MAX_PROMPT = 6000
 MAX_OUTPUT_TOKENS = 512
 DEADLINE = 120.0
+_SIMPLE_ARITHMETIC = re.compile(
+    r"\s*(?:(?:calculate|compute|evaluate|what is|what's)\s+)?"
+    r"[+\-\u2212]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*"
+    r"[+*/xX\u00d7\u00f7\u2212-]\s*"
+    r"[+\-\u2212]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*[?.]?\s*",
+    re.IGNORECASE,
+)
 
 
 class ThinkFrameError(RuntimeError):
@@ -61,10 +68,12 @@ class ThinkFrameBridge:
         if self.lock.locked():
             raise ThinkFrameError("ThinkFrame is busy with another MCP request. Retry later.")
         async with self.lock:
+            concise = len(prompt) <= 120 and _SIMPLE_ARITHMETIC.fullmatch(prompt) is not None
+            model_prompt = prompt + "\nReturn only the final answer." if concise else prompt
             start = time.perf_counter()
             data = await self._request("POST", "/api/chat", {
                 "model": self.model,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [{"role": "user", "content": model_prompt}],
                 "stream": False,
                 "think": False,
                 "options": {"num_ctx": 4096, "num_predict": MAX_OUTPUT_TOKENS},
@@ -81,10 +90,23 @@ class ThinkFrameBridge:
                 "model": self.model, "answer": content,
                 "elapsed_seconds": round(time.perf_counter() - start, 3),
                 "truncated": data.get("done_reason") == "length",
+                "response_style": "concise" if concise else "standard",
             }
             count, duration = data.get("eval_count"), data.get("eval_duration")
             if type(count) is int and count >= 0:
                 result["generated_tokens"] = count
                 if type(duration) is int and duration > 0:
                     result["tokens_per_second"] = round(count * 1e9 / duration, 2)
+            for source, target in (
+                ("load_duration", "model_load_seconds"),
+                ("prompt_eval_duration", "prompt_eval_seconds"),
+                ("eval_duration", "generation_seconds"),
+                ("total_duration", "ollama_total_seconds"),
+            ):
+                value = data.get(source)
+                if type(value) is int and value >= 0:
+                    result[target] = round(value / 1e9, 3)
+            prompt_count = data.get("prompt_eval_count")
+            if type(prompt_count) is int and prompt_count >= 0:
+                result["prompt_tokens"] = prompt_count
             return result
