@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 from .providers import DemoProvider, OllamaProvider, ProviderError
+from .reasoning_router import route_reasoning
 from .store import Store
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -56,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if length is not None:
             self.send_header("Content-Length", str(length))
         self.end_headers()
@@ -101,14 +102,36 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         store = self.server.store
         if method == "GET":
-            if path in ("/", "/app.js", "/styles.css", "/markdown.js", "/temml.min.js"):
-                name, kind = {"/": ("index.html", "text/html"),
-                              "/app.js": ("app.js", "text/javascript"),
-                              "/temml.min.js": ("temml.min.js", "text/javascript"),
-                              "/markdown.js": ("markdown.js", "text/javascript"),
-                              "/styles.css": ("styles.css", "text/css")}[path]
+            if path in ("/", "/app.js", "/styles.css", "/markdown.js", "/theme-init.js", "/favicon.svg"):
+                name, kind = {"/": ("index.html", "text/html; charset=utf-8"),
+                              "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                              "/theme-init.js": ("theme-init.js", "text/javascript; charset=utf-8"),
+                              "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+                              "/markdown.js": ("markdown.js", "text/javascript; charset=utf-8"),
+                              "/styles.css": ("styles.css", "text/css; charset=utf-8")}[path]
                 data = (WEB / name).read_bytes()
-                self.headers_for(200, kind + "; charset=utf-8", len(data))
+                self.headers_for(200, kind, len(data))
+                self.wfile.write(data)
+                return
+            if path.startswith("/vendor/"):
+                rel = path.removeprefix("/vendor/")
+                if not rel or ".." in rel or "\\" in rel or rel.startswith("/"):
+                    raise RequestError(404, "Not found.")
+                vendor_root = (WEB / "vendor").resolve()
+                target = (vendor_root / rel).resolve()
+                if not str(target).startswith(str(vendor_root)) or not target.is_file():
+                    raise RequestError(404, "Not found.")
+                mime = {
+                    ".js": "text/javascript; charset=utf-8",
+                    ".css": "text/css; charset=utf-8",
+                    ".woff2": "font/woff2",
+                    ".woff": "font/woff",
+                    ".ttf": "font/ttf",
+                }.get(target.suffix.lower())
+                if not mime:
+                    raise RequestError(404, "Not found.")
+                data = target.read_bytes()
+                self.headers_for(200, mime, len(data))
                 self.wfile.write(data)
                 return
             if path == "/api/config":
@@ -195,7 +218,23 @@ class Handler(BaseHTTPRequestHandler):
                     previous_reply = history[-1]["id"]
             else:
                 store.add(chat_id, "user", message)
-            context = [SYSTEM, *store.recent(chat_id, before_id=previous_reply)]
+            prior_turns = store.recent(chat_id, before_id=previous_reply)
+            last_user = next((m["content"] for m in reversed(prior_turns) if m["role"] == "user"), "")
+            decision = route_reasoning(
+                message or last_user,
+                history=prior_turns[:-1] if not retry and prior_turns else prior_turns,
+                kind="retry" if retry else "chat",
+                has_attachment=bool(message and "\n\nFile: " in message),
+            )
+            logging.info("Reasoning router resolved mode=%s confidence=%.2f escalated=%s",
+                         decision.mode, decision.confidence, decision.escalated)
+            mode_instruction = {
+                "fast": "Respond concisely and directly.",
+                "standard": "Keep internal thinking brief (under 60 words), then give a clear, accurate, well-structured answer.",
+                "deep": "Think carefully step by step, verify edge cases, and provide a thorough, verified response.",
+            }[decision.mode]
+            sys_msg = {"role": "system", "content": SYSTEM["content"] + " " + mode_instruction}
+            context = [sys_msg, *prior_turns]
             self.headers_for(200, "application/x-ndjson; charset=utf-8")
             self.close_connection = True
 
@@ -205,10 +244,23 @@ class Handler(BaseHTTPRequestHandler):
 
             parts, size = [], 0
             try:
+                stream_kwargs = {}
+                if isinstance(self.server.provider, OllamaProvider):
+                    stream_kwargs = {
+                        "think": decision.think,
+                        "keep_alive": int(os.getenv("OLLAMA_KEEP_ALIVE", "-1")),
+                        "options": {
+                            "num_gpu": int(os.getenv("OLLAMA_NUM_GPU", "15")),
+                            "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "2048")),
+                            "num_batch": int(os.getenv("OLLAMA_NUM_BATCH", "128")),
+                            "num_predict": decision.num_predict,
+                        },
+                    }
                 stream = self.server.provider.stream(
                     context, model=model,
                     on_status=lambda text: emit({"type": "status", "text": text}),
-                    on_stats=lambda stats: emit({"type": "stats", "stats": stats}))
+                    on_stats=lambda stats: emit({"type": "stats", "stats": stats}),
+                    **stream_kwargs)
                 try:
                     for part in stream:
                         size += len(part)
@@ -287,7 +339,7 @@ def make_server(config):
 
 if __name__ == "__main__":
     with make_server(Config.from_env()) as app:
-        print(f"AI App: http://127.0.0.1:{app.server_port} ({app.config.provider})", flush=True)
+        print(f"ThinkFrame AI: http://127.0.0.1:{app.server_port} ({app.config.provider})", flush=True)
         try:
             app.serve_forever()
         except KeyboardInterrupt:
