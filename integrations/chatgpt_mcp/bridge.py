@@ -24,10 +24,16 @@ POLICY_VERSION = "phase4-v1"
 _EXPLICIT = re.compile(
     r"\b(?:only|exactly|verbatim|json|yaml|csv|xml|word count|"
     r"in detail|detailed|comprehensive|in.depth|step.by.step|"
+    r"without explanation|no markdown|no explanation|return|output format|"
     r"briefly|concise|in \d+ (?:words|sentences|paragraphs)|"
     r"in (?:one|two|three|four|five) (?:words|sentences|paragraphs))\b"
     r"|விரிவாக|சுருக்கமாக|படிப்படியாக|மட்டும்", re.I
 )
+_TRANSFORM = re.compile(
+    r"^\s*(?:translate|summarize|summarise|rewrite|paraphrase|extract|copy|transcribe)\b",
+    re.I
+)
+_FACT_COMPOUND = re.compile(r"\b(?:and|also|then|explain|describe|compare|include)\b|[,;:]", re.I)
 _TAMIL = re.compile(r"[\u0b80-\u0bff]")
 _FACT = re.compile(
     r"(?:what is the capital of|what is the currency of|"
@@ -55,7 +61,8 @@ class ResponsePolicy:
 def select_policy(prompt):
     """Conservative, local heuristics; no second model invocation or user mode selection."""
     text = prompt.strip()
-    if _EXPLICIT.search(text) or len(text) > 500 or "\n" in text or text.count("?") > 1:
+    if (_EXPLICIT.search(text) or _TRANSFORM.search(text) or len(text) > 500
+            or "\n" in text or text.count("?") > 1):
         # Preserve explicit formatting/depth and long or multi-part prompts unchanged.
         return ResponsePolicy("user_directed", "standard", MAX_OUTPUT_TOKENS)
     if len(text) <= 120 and _SIMPLE_ARITHMETIC.fullmatch(text):
@@ -74,7 +81,7 @@ def select_policy(prompt):
             "Provide complete, correct code and essential edge cases. "
             "Keep examples and explanation brief unless requested; finish the code."
         )
-    if _FACT.fullmatch(text):
+    if _FACT.fullmatch(text) and not _FACT_COMPOUND.search(text):
         return ResponsePolicy("fact", "concise", 96, "Answer the question in one clear sentence.")
     if _REASONING.search(text):
         return ResponsePolicy(
