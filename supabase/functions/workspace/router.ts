@@ -21,6 +21,7 @@ export interface RoutingInput {
   hasKnowledge?: boolean;
   projectName?: string | null;
   previousJob?: PreviousJobInfo | null;
+  requestedEffort?: unknown;
 }
 
 export interface RoutingDecision {
@@ -341,6 +342,25 @@ export function routeReasoning(input: RoutingInput): RoutingDecision {
       escalationReason: null,
       signals: ["continuation_pass"],
       fallbackReason: null,
+    };
+  }
+
+  // Explicit text-chat overrides use only the three existing supported modes.
+  // Summary and continuation retain their own settings.
+  const manualMode: ResponseMode | null =
+    input.requestedEffort === "low" ? "fast" :
+    input.requestedEffort === "medium" ? "standard" :
+    input.requestedEffort === "high" ? "deep" : null;
+  if (manualMode && (kind === "chat" || kind === "retry")) {
+    const automatic = routeReasoning({ ...input, requestedEffort: "auto" });
+    return {
+      ...automatic,
+      mode: manualMode,
+      ...MODE_PARAMS[manualMode],
+      escalated: false,
+      escalationReason: null,
+      fallbackReason: null,
+      signals: ["manual_effort", ...automatic.signals],
     };
   }
 
