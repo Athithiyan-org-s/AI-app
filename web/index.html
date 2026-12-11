@@ -142,7 +142,7 @@
             <button id="remove-file" class="remove-file" type="button" aria-label="Remove attachment" title="Remove attachment">×</button>
           </div>
           <label class="sr-only" for="message">Message ThinkFrame AI</label>
-          <textarea id="message" placeholder="Ask anything..." rows="1" maxlength="12000"></textarea>
+          <textarea id="message" placeholder="Ask ThinkFrame AI" rows="1" maxlength="12000"></textarea>
           <input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>
           <div class="composer-actions">
             <button class="icon composer-icon" type="button" id="attach" aria-label="Attach a text file or image" title="Attach file">
@@ -161,6 +161,18 @@
               <span id="provider-label">Connecting…</span>
             </button>
             <div class="action-spacer"></div>
+            <div id="thinking-effort-control" class="thinking-effort" hidden>
+              <button id="thinking-effort-button" class="thinking-effort-button" type="button" aria-expanded="false" aria-controls="thinking-effort-popover">Thinking effort</button>
+              <div id="thinking-effort-popover" class="thinking-effort-popover" role="group" aria-label="Thinking effort settings" hidden>
+                <div id="thinking-effort-title" class="thinking-effort-title">Auto</div>
+                <div id="thinking-effort-track" class="thinking-effort-track">
+                  <div class="thinking-effort-ticks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+                  <input id="thinking-effort-range" type="range" min="0" max="3" step="1" value="0" aria-label="Thinking effort" aria-valuetext="Auto" aria-describedby="thinking-effort-note">
+                </div>
+                <p id="thinking-effort-note" class="thinking-effort-note">Automatically selects effort for text requests.</p>
+                <p class="thinking-effort-limit">Image and tool requests may use their own settings. Extra High is not supported.</p>
+              </div>
+            </div>
             <button id="stop" class="stop" type="button" hidden aria-label="Stop generating">
               <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>
               <span>Stop</span>
