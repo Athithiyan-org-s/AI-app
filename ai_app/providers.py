@@ -1,9 +1,34 @@
 """Ollama model discovery and streaming adapter. Never expose raw reasoning."""
+import base64
 import json
 import math
+import os
+import re
 from urllib import request
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+
+
+# TFM-1.0 transport policy. The caller must select and persist the actual engine.
+def select_tfm_engine(question, has_images, mode="standard"):
+    if not has_images:
+        return "tfm-8b:latest"
+    advanced = mode == "deep" or re.search(
+        r"\b(?:compare|complex|detailed|reason|solve|calculate|evaluate|analyze|analyse|debug|prove|derive|optimize)\b",
+        question, re.IGNORECASE,
+    )
+    return "qwen3-vl:8b-thinking" if advanced else "qwen3-vl:4b-instruct"
+
+
+def apply_tfm_transport_policy(payload):
+    model = str(payload.get("model", "")).lower()
+    if model not in ("qwen3-vl:4b-instruct", "qwen3-vl:8b-thinking"):
+        return
+    payload["options"]["num_ctx"] = 4096
+    payload["options"].pop("num_gpu", None)
+    payload["keep_alive"] = 60
+    if model == "qwen3-vl:4b-instruct":
+        payload.pop("think", None)
 
 
 class ProviderError(Exception):
@@ -23,7 +48,7 @@ class DemoProvider:
 
 
 class OllamaProvider:
-    def __init__(self, base_url, model, timeout=180):
+    def __init__(self, base_url, model, timeout=180, username="", password=""):
         url = urlsplit(base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("OLLAMA_BASE_URL must be a trusted HTTP(S) server URL.")
@@ -31,6 +56,14 @@ class OllamaProvider:
         self.url = self.base_url + "/api/chat"
         self.model = model
         self.timeout = timeout
+        self.username = username or os.getenv("OLLAMA_BASIC_AUTH_USER", "")
+        self.password = password or os.getenv("OLLAMA_BASIC_AUTH_PASSWORD", "")
+
+    def auth_headers(self):
+        if not self.password:
+            return {}
+        token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+        return {"Authorization": "Basic " + token, "ngrok-skip-browser-warning": "true"}
 
     @staticmethod
     def opener():
@@ -57,7 +90,10 @@ class OllamaProvider:
 
     def list_models(self):
         try:
-            with self.opener().open(self.base_url + "/api/tags", timeout=8) as response:
+            target = self.base_url + "/api/tags"
+            headers = self.auth_headers()
+            req_or_url = request.Request(target, headers=headers) if headers else target
+            with self.opener().open(req_or_url, timeout=8) as response:
                 body = response.read(1_000_001)
             if len(body) > 1_000_000:
                 raise ProviderError("Ollama model list exceeded the response limit.")
@@ -75,10 +111,20 @@ class OllamaProvider:
         except (OSError, ValueError) as exc:
             raise ProviderError(self.error_message(exc)) from exc
 
-    def stream(self, messages, *, model=None, on_status=None, on_stats=None):
-        body = json.dumps({"model": model or self.model, "messages": messages,
-                           "stream": True, "options": {"num_predict": 1024}}).encode()
-        req = request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
+    def stream(self, messages, *, model=None, on_status=None, on_stats=None, think=None, options=None, keep_alive=None):
+        payload = {
+            "model": model or self.model,
+            "messages": messages,
+            "stream": True,
+            "options": {"num_predict": 1024, **(options or {})},
+        }
+        if think is not None:
+            payload["think"] = think
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        apply_tfm_transport_policy(payload)
+        body = json.dumps(payload).encode()
+        req = request.Request(self.url, data=body, headers={"Content-Type": "application/json", **self.auth_headers()})
         thinking = False
         generating = False
         if on_status:

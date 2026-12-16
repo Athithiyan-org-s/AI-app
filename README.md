@@ -1,12 +1,98 @@
 # AI App
 
-A local-first, ChatGPT-inspired AI chat application. The frontend is intentionally dependency-free, and the Python backend owns conversation persistence, context construction, and model calls.
+The cloud workspace uses Supabase Auth, PostgreSQL, Storage, Edge Functions and Realtime. The `workspace` Edge Function connects directly to an authenticated Ollama HTTPS endpoint (for example, behind an HTTPS tunnel) with no required Python worker process. The legacy Python worker (`ai_app.cloud_worker`) and the original offline SQLite workspace remain available as optional fallbacks.
 
-## Quick start (Windows PowerShell)
+## Start an isolated development workspace
+
+Use Node 22+, Python 3.10+ (for serving `dist/` or optional fallback) and Docker.
+
+1. Configure backend-only Ollama secrets in `supabase/functions/.env` (gitignored; never commit credentials):
+
+    OLLAMA_BASE_URL=https://repeal-sandbag-synthesis.ngrok-free.dev
+    OLLAMA_BASIC_AUTH_USER=thinkframe
+    OLLAMA_BASIC_AUTH_PASSWORD=<backend secret password>
+    OLLAMA_CHAT_MODEL=tfm-8b:latest
+    OLLAMA_EMBED_MODEL=nomic-embed-text:latest
+    OLLAMA_EMBED_DIMENSIONS=768
+    OLLAMA_NUM_GPU=15
+    OLLAMA_NUM_CTX=2048
+    OLLAMA_NUM_BATCH=128
+    OLLAMA_KEEP_ALIVE=-1
+    OLLAMA_MAX_CONCURRENT=1
+    OLLAMA_INFERENCE_TIMEOUT_MS=130000
+
+2. Start Supabase and serve the Edge Function:
+
+    npm ci
+    npx supabase start
+    npx supabase migration up
+    npx supabase functions serve workspace --env-file supabase/functions/.env
+
+The CLI applies migrations to the local database. Use the URL and **publishable** key from `npx supabase status`. In a second PowerShell window:
+
+    $env:SUPABASE_URL = 'http://127.0.0.1:54321'
+    $env:SUPABASE_PUBLISHABLE_KEY = '<local publishable key>'
+    npm run build
+    python -m http.server 5173 --bind 127.0.0.1 --directory dist
+
+Open http://127.0.0.1:5173, register and confirm the email using the local mail viewer reported by the CLI. Models are discovered directly from Ollama `/api/tags`, and Fast, Standard and Deep thinking modes run directly through the authenticated Edge Function.
+
+For hosted Supabase deployments, set the same Ollama variables with `supabase secrets set` (never expose them in the frontend build).
+
+## Vercel deployment
+
+`vercel.json` builds the static frontend (`npm run build` -> `dist/`) with security headers. In Vercel Project Settings, configure only public client environment variables:
+
+- `SUPABASE_URL` — your Supabase project HTTPS URL
+- `SUPABASE_PUBLISHABLE_KEY` — your Supabase publishable (`sb_publishable_...`) or anon key (secret/service_role keys are rejected at build time)
+- `GOOGLE_AUTH_ENABLED` — optional (`true` / `false`)
+
+All Ollama tunnel URLs and Basic Auth credentials stay exclusively in Supabase Edge Function secrets (`supabase secrets set`).
+
+### Supabase Edge Function execution limits
+
+- **Request Idle Timeout**: 150s (the `workspace` function streams NDJSON immediately and sends 4s heartbeat status frames during cold starts and reasoning).
+- **Wall Clock Limit**: 150s (Free Plan) / 400s (Paid Plans). `OLLAMA_INFERENCE_TIMEOUT_MS` defaults to `130000` (130s) to fail and release the concurrency slot cleanly before the Free-tier wall-clock ceiling, and can be raised up to `385000` on Paid plans.
+- **CPU Time**: 2s active compute (streaming I/O and upstream `fetch` wait do not count against CPU time).
+- **Memory**: 256 MB (PDF/DOCX extractors load lazily only during document indexing).
+
+## Optional fallback: pair a Python inference worker
+
+If `OLLAMA_BASE_URL` is not configured in Edge Function secrets, `workspace` falls back to the legacy `ai_app.cloud_worker` polling loop. Create a separate confirmed Auth account for the worker and run once in SQL:
+
+    insert into public.model_providers(owner_id,worker_uid)
+    values ('<workspace owner UUID>', '<worker account UUID>');
+
+On the worker machine set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `WORKER_EMAIL` and `WORKER_PASSWORD` in its process environment and run:
+
+    python -m pip install -r requirements-worker.txt
+    python -m ai_app.cloud_worker
+
+`OLLAMA_BASE_URL` defaults to http://127.0.0.1:11434 for the optional local worker. `EMBEDDING_MODEL` defaults to `nomic-embed-text:latest` and must produce 768-dimensional vectors. Settings includes the document library, memories, projects, profile and usage. Use a separate Supabase project and frontend build for each environment. Production provisioning, migration and deployment are manual release decisions.
+
+## Import legacy conversations
+
+Use an explicitly chosen **confirmed owner UUID**. The exporter backs up the live SQLite file through SQLite's backup API and writes a private import package in a new directory. Keep the package outside the repository.
+
+    python scripts/migrate_sqlite.py path/to/chat.sqlite3 path/to/private-export --owner OWNER_UUID
+
+Optional `--pins pins.json` accepts the JSON array stored under `ai-app-pins` in the original browser. Forked conversations survive as independent conversations. The SQLite schema has no historical text for overwritten answers or source-to-fork pointers. Those details cannot be reconstructed.
+
+Review counts and obtain the owner's explicit approval for the destination before transferring private conversations to any hosted database. On an approved destination, run `psql -X -v ON_ERROR_STOP=1 -f import.sql` using the target admin connection from your environment. The transaction validates every imported row before committing. Repeating an identical import uses stable owner-scoped IDs. If you need to reverse it, inspect the target and run the matching `rollback.sql` with the same psql options. It checks for changed rows and dependent activity before deleting the imported conversations. Keep the original SQLite database and backup.
+
+## Verification
+
+    python -m pip install -r requirements-worker.txt
+    python -m unittest discover -s tests
+    npm test
+    npm run build
+
+The isolated database suite uses PostgreSQL compiled to WebAssembly with pgvector and emulates the Supabase Auth and Storage schema interfaces. The separate `Supabase migration acceptance` workflow starts the actual CLI stack and Ollama in disposable containers. Its two user accounts and worker account are created only on loopback. No deployment credentials are required.
+
+## Original offline SQLite workspace
 
     git clone https://github.com/Athithiyan-org-s/AI-app.git
     cd AI-app
-    git switch feat/chat-foundation
     ollama pull gpt-oss:20b
     python -m ai_app.server
 
