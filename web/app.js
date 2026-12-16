@@ -35,6 +35,11 @@ const history = $("history");
 const messages = $("messages");
 const input = $("message");
 
+function status(text, error = false, announcement = text) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+  const live = $("status-announcement");
+  if (live.textContent !== announcement) live.textContent = announcement;
 let activeMenu = null;
 let openStatsAnchor = null;
 let lastModalTrigger = null;
@@ -467,6 +472,10 @@ function openChatMenu(anchor, row, chat) {
 }
 
 function renderHistory() {
+  const focused = history.contains(document.activeElement) ? document.activeElement : null;
+  const focusedChat = focused?.dataset.chatId;
+  const focusedAction = focused?.dataset.chatAction;
+  history.replaceChildren();
   closeFloatingMenus();
   const query = $("search").value.trim().toLowerCase();
   const activeChat = state.chats.find(c => c.id === state.selected);
@@ -548,6 +557,24 @@ function renderHistory() {
       row.append(selectBtn, moreBtn);
       history.append(row);
     }
+    const row = document.createElement("div");
+    row.className = "chat-item" + (state.selected === chat.id ? " active" : "");
+    const name = button(chat.title, chat.title, () => selectChat(chat.id), "chat-name");
+    if (state.selected === chat.id) name.setAttribute("aria-current", "true");
+    const rename = button("✎", "Rename " + chat.title, () => renameChat(chat), "chat-action");
+    const remove = button("×", "Delete " + chat.title, () => deleteChat(chat), "chat-action");
+    const pin = button(pinned.has(chat.id) ? "★" : "☆", (pinned.has(chat.id) ? "Unpin " : "Pin ") + chat.title, () => togglePin(chat.id), "chat-action");
+    pin.dataset.pin = chat.id;
+    pin.title = pin.getAttribute("aria-label");
+    for (const [el, action] of [[name, "open"], [pin, "pin"], [rename, "rename"], [remove, "delete"]]) {
+      el.dataset.chatId = chat.id;
+      el.dataset.chatAction = action;
+      el.disabled = state.busy;
+    }
+    row.append(name, pin, rename, remove);
+    history.append(row);
+  }
+  if (!history.children.length) {
   }
 
   if (!items.length) {
@@ -555,6 +582,11 @@ function renderHistory() {
     empty.className = "empty-history";
     empty.textContent = query ? "No matching conversations." : "No saved conversations yet.";
     history.append(empty);
+  }
+  if (focusedChat && focusedAction) {
+    const replacement = Array.from(history.querySelectorAll("button")).find(el =>
+      el.dataset.chatId === focusedChat && el.dataset.chatAction === focusedAction && !el.disabled);
+    (replacement || $("search")).focus({preventScroll:true});
   }
 }
 
@@ -1383,6 +1415,9 @@ function newChat(force = false) {
   $("jump").hidden = true;
   follow = true;
   $("welcome").hidden = false;
+  input.value = "";
+  resizeInput();
+  status("");
   restoreDraft(null);
   renderHistory();
   status("");
@@ -1673,6 +1708,10 @@ function syncIndicators() {
 
 function setOnline(online) {
   state.online = online;
+  const indicator = $("connection");
+  const label = online ? (window.workspaceFetch ? "Cloud connected" : "Backend online") : "Backend offline";
+  if (indicator.textContent !== label) indicator.textContent = label;
+  indicator.className = "connection " + (online ? "online" : "offline");
   syncIndicators();
   updateControls();
 }
@@ -1959,6 +1998,13 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   state.lastOutcome = "";
   state.generationPhase = "connecting";
   setBusy(true);
+  const start = performance.now();
+  let phase = "Preparing response", stats = {}, failure = "", sent = false, attempted = false;
+  const tick = () => status(phase + " · " + Math.floor((performance.now() - start) / 1000) + "s", false, phase);
+  tick();
+  const timer = setInterval(tick, 1000);
+  state.controller = new AbortController();
+  const signal = state.controller.signal;
 
   let pending = "";
   let continueBaseText = "";
@@ -2462,10 +2508,30 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     }
 
     state.controller = null;
+    const restoreFocus = document.activeElement === document.body || $("composer").contains(document.activeElement);
     setBusy(false);
-    input.focus();
+    resizeInput();
+    if (restoreFocus && !$("preferences").open && !document.querySelector("main").inert) input.focus();
   }
 }
+function syncSidebar() {
+  const mobile = matchMedia("(max-width:720px)").matches;
+  const sidebar = $("sidebar");
+  const expanded = mobile ? sidebar.classList.contains("open") : !document.querySelector(".shell").classList.contains("collapsed");
+  const drawerOpen = mobile && expanded;
+  const moveFocus = !expanded && sidebar.contains(document.activeElement);
+  document.querySelector("main").inert = drawerOpen;
+  sidebar.inert = !expanded;
+  $("backdrop").hidden = !drawerOpen;
+  $("open-sidebar").setAttribute("aria-expanded", String(expanded));
+  if (moveFocus) $("open-sidebar").focus();
+}
+function setSidebar(open) {
+  const mobile = matchMedia("(max-width:720px)").matches;
+  if (mobile) {
+    $("sidebar").classList.toggle("open", open);
+    syncSidebar();
+  }
 
 function setSidebar(open) {
   const wasOpen = $("sidebar").classList.contains("open");
@@ -2572,6 +2638,10 @@ $("delete-chat-dialog")?.addEventListener("click", event => {
 $("delete-chat-dialog")?.addEventListener("keydown", event => trapDialogFocus($("delete-chat-dialog"), event));
 
 $("open-sidebar").addEventListener("click", () => {
+  document.querySelector(".shell").classList.remove("collapsed");
+  setSidebar(true);
+  syncSidebar();
+  $("close-sidebar").focus();
   $("shell").classList.remove("collapsed");
   if (matchMedia("(max-width: 900px)").matches) {
     setSidebar(true);
@@ -2582,6 +2652,10 @@ $("open-sidebar").addEventListener("click", () => {
 });
 
 $("close-sidebar").addEventListener("click", () => {
+  if (matchMedia("(min-width:721px)").matches) document.querySelector(".shell").classList.add("collapsed");
+  setSidebar(false);
+  syncSidebar();
+  $("open-sidebar").focus();
   if (matchMedia("(min-width: 901px)").matches) {
     $("shell").classList.add("collapsed");
     $("open-sidebar").focus();
@@ -2668,6 +2742,10 @@ try {
 
 function resizeInput() {
   input.style.height = "auto";
+  input.style.height = Math.max(46, Math.min(180, input.scrollHeight)) + "px";
+}
+input.addEventListener("input", resizeInput);
+window.addEventListener("resize", resizeInput, {passive:true});
   input.style.height = Math.min(input.scrollHeight, 200) + "px";
 }
 
@@ -2703,6 +2781,12 @@ $("settings").onclick = () => {
   const firstFocus = $("preferences").querySelector("button, input, select");
   firstFocus?.focus();
 };
+matchMedia("(max-width:720px)").addEventListener("change", () => {
+  $("sidebar").classList.remove("open");
+  syncSidebar();
+});
+syncSidebar();
+let attachment = null, fileVersion = 0;
 
 $("preferences").addEventListener("keydown", event => trapDialogFocus($("preferences"), event));
 
