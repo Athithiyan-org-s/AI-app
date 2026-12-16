@@ -1187,6 +1187,10 @@ Deno.serve(async (req) => {
         const conversation = typeof b.chat_id === "string" ? b.chat_id : null;
         let prompt = typeof b.message === "string" ? b.message : null;
         const wantsStream = b.stream !== false || streamDefault;
+        if ((action === "chat" || action === "retry") && b.thinking_effort !== undefined &&
+            !["auto", "low", "medium", "high"].some(value => value === b.thinking_effort)) {
+          return reply({ error: "Unsupported thinking effort.", code: "invalid_thinking_effort" }, 400);
+        }
 
         if (!conversation) return reply({ error: "Conversation unavailable.", code: "not_found" }, 404);
         if (action === "chat" && (prompt === null || prompt.trim().length === 0 || prompt.length > 12000)) {
@@ -1236,6 +1240,7 @@ Deno.serve(async (req) => {
           hasKnowledge: Boolean(routeCtx.has_knowledge),
           projectName: typeof routeCtx.project_name === "string" ? routeCtx.project_name : null,
           previousJob: routeCtx.previous_job || null,
+          requestedEffort: vision || skipThinking ? undefined : b.thinking_effort,
         });
 
         const originalMode = decision.mode;
@@ -1266,6 +1271,7 @@ Deno.serve(async (req) => {
           escalation_reason: decision.escalationReason,
           fallback_reason: decision.fallbackReason,
           skipped_thinking: skipThinking,
+          requested_effort: (action === "chat" || action === "retry") && !vision && !skipThinking ? (b.thinking_effort ?? "auto") : "auto",
           original_mode: originalMode,
           signals: decision.signals.slice(0, 8),
         };

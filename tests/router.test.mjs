@@ -123,7 +123,7 @@ test('falls back to Standard on low-confidence ambiguous prompts and escalates b
   assert.equal(retryAfterTimeout.escalationReason, 'timeout_guard');
 });
 
-test('manual reasoning controls are completely removed from frontend UI and client bundle source', () => {
+test('legacy reasoning dropdown remains removed', () => {
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
   const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
@@ -134,4 +134,36 @@ test('manual reasoning controls are completely removed from frontend UI and clie
   assert(!/\.mode-select/.test(css), 'styles.css must not contain .mode-select');
   assert(!/\$\(["']mode["']\)/.test(appJs), 'app.js must not reference $("mode")');
   assert(!/by\(["']mode["']\)/.test(clientJs), 'client.js must not reference by("mode")');
+});
+
+test('manual thinking effort maps to supported modes, preserving auto and continuation', () => {
+  const hard = { message: 'Prove √2 is irrational' };
+  assert.deepEqual(routeReasoning({...hard, requestedEffort:'auto'}), routeReasoning(hard));
+  for (const [effort, mode, think, budget] of [
+    ['low','fast',false,480], ['medium','standard',true,680], ['high','deep',true,720]
+  ]) {
+    for (const kind of ['chat','retry']) {
+      const result = routeReasoning({...hard, kind, requestedEffort:effort});
+      assert.equal(result.mode,mode);
+      assert.equal(result.think,think);
+      assert.equal(result.numPredict,budget);
+      assert.ok(result.signals.includes('manual_effort'));
+    }
+  }
+  assert.equal(routeReasoning({message:'Hi',requestedEffort:'high'}).mode,'deep');
+  assert.equal(routeReasoning({...hard,kind:'continue',requestedEffort:'high'}).think,false);
+  assert.equal(routeReasoning({...hard,kind:'summary',requestedEffort:'low'}).mode,'standard');
+  assert.deepEqual(routeReasoning({...hard,requestedEffort:'extra-high'}),routeReasoning(hard));
+});
+test('thinking effort slider starts in auto and forwards explicit overrides', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const edge = readFileSync(new URL('../supabase/functions/workspace/index.ts', import.meta.url), 'utf8');
+  assert.match(html, /id="thinking-effort-range" type="range" min="0" max="3" step="1" value="0"/);
+  assert.match(html, /aria-controls="thinking-effort-popover"/);
+  assert.match(appJs, /thinkingEffort: 0/);
+  assert.match(appJs, /payload\.thinking_effort = generationEffort/);
+  assert.match(appJs, /generationEffort !== "auto"/);
+  assert.match(edge, /requestedEffort: vision \|\| skipThinking \? undefined : b\.thinking_effort/);
+  assert.match(edge, /invalid_thinking_effort/);
 });

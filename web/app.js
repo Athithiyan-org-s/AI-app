@@ -26,7 +26,8 @@ const state = {
   statsMap: new Map(),
   deletedChatIds: new Set(),
   cancelReason: "",
-  interruptedReason: ""
+  interruptedReason: "",
+  thinkingEffort: 0
 };
 
 const $ = id => document.getElementById(id);
@@ -245,7 +246,65 @@ try {
   if (Array.isArray(saved)) pinned = new Set(saved);
 } catch {}
 
+const THINKING_EFFORTS = [
+  { value: "auto", label: "Auto", description: "Automatically selects effort for text requests." },
+  { value: "low", label: "Low", description: "Fast responses without extended thinking." },
+  { value: "medium", label: "Medium", description: "Balanced reasoning using the standard mode." },
+  { value: "high", label: "High", description: "Deep reasoning using the highest available mode." }
+];
+
+function setThinkingEffortOpen(open, restoreFocus = false) {
+  const popover = $("thinking-effort-popover");
+  const button = $("thinking-effort-button");
+  if (!popover || !button) return;
+  popover.hidden = !open;
+  button.setAttribute("aria-expanded", String(open));
+  if (open) $("thinking-effort-range")?.focus();
+  else if (restoreFocus && !button.disabled) button.focus();
+}
+
+function renderThinkingEffort() {
+  const item = THINKING_EFFORTS[state.thinkingEffort];
+  const range = $("thinking-effort-range");
+  const button = $("thinking-effort-button");
+  if (!range || !button) return;
+  range.value = String(state.thinkingEffort);
+  range.setAttribute("aria-valuetext", item.label);
+  $("thinking-effort-title").textContent = item.label;
+  $("thinking-effort-note").textContent = item.description;
+  $("thinking-effort-track").style.setProperty("--effort-progress", (state.thinkingEffort / (THINKING_EFFORTS.length - 1) * 100) + "%");
+  button.textContent = state.thinkingEffort === 0 ? "Thinking effort" : item.label;
+  button.setAttribute("aria-label", "Thinking effort: " + item.label);
+}
+
+function initThinkingEffort() {
+  const control = $("thinking-effort-control");
+  const range = $("thinking-effort-range");
+  const button = $("thinking-effort-button");
+  if (!control || !range || !button || !window.workspaceFetch) return;
+  control.hidden = false;
+  renderThinkingEffort();
+  button.addEventListener("click", () => {
+    const open = $("thinking-effort-popover").hidden;
+    closeFloatingMenus();
+    if (open && !state.busy) setThinkingEffortOpen(true);
+  });
+  range.addEventListener("input", () => {
+    const index = Number(range.value);
+    if (!Number.isInteger(index) || !THINKING_EFFORTS[index]) return;
+    state.thinkingEffort = index;
+    renderThinkingEffort();
+  });
+  range.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      setThinkingEffortOpen(false, true);
+    }
+  });
+}
+
 function closeFloatingMenus() {
+  setThinkingEffortOpen(false);
   if (activeMenu) {
     const { menu, anchor } = activeMenu;
     menu.remove();
@@ -1540,6 +1599,10 @@ function updateControls() {
   $("refresh-models").disabled = state.busy || state.modelLoading || !state.online;
   $("new-chat").disabled = state.busy;
   $("stop").hidden = !state.busy;
+  $("send").hidden = state.busy;
+  const effortButton = $("thinking-effort-button");
+  if (effortButton) effortButton.disabled = state.busy;
+  if (state.busy) setThinkingEffortOpen(false);
   document.querySelectorAll("[data-prompt], .message.user .action-btn").forEach(el => {
     el.disabled = state.busy;
   });
@@ -1884,6 +1947,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   const retry = reqKind !== "chat";
   if (state.busy || !state.online || !state.chatModels.length || state.modelLoading || (retry && !state.selected)) return;
 
+  // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
+  const generationEffort = THINKING_EFFORTS[state.thinkingEffort].value;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
   state.healthController?.abort();
@@ -2010,6 +2075,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : undefined;
       const payload = { chat_id: state.selected, model: $("model").value };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
+      if (window.workspaceFetch && reqType !== "continue" && !useSkipThinking &&
+          generationEffort !== "auto" && uploadedFile?.kind !== "image") {
+        payload.thinking_effort = generationEffort;
+      }
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile && window.workspaceFetch) payload.uploaded_file = uploadedFile;
@@ -2456,6 +2525,8 @@ $("provider")?.addEventListener("click", event => {
 });
 
 document.addEventListener("click", event => {
+  const effortControl = $("thinking-effort-control");
+  if (effortControl && !effortControl.contains(event.target)) setThinkingEffortOpen(false);
   if (activeMenu && !activeMenu.menu.contains(event.target) && !activeMenu.anchor.contains(event.target)) {
     closeFloatingMenus();
   }
@@ -2470,6 +2541,7 @@ document.addEventListener("click", event => {
 
 $("new-chat").addEventListener("click", newChat);
 $("search").addEventListener("input", renderHistory);
+initThinkingEffort();
 $("composer").addEventListener("submit", submit);
 $("stop").addEventListener("click", () => {
   if (state.cancelCurrentGeneration) state.cancelCurrentGeneration();
@@ -2532,6 +2604,12 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (event.key === "Escape") {
+    const effortPopover = $("thinking-effort-popover");
+    if (effortPopover && !effortPopover.hidden) {
+      event.preventDefault();
+      setThinkingEffortOpen(false, true);
+      return;
+    }
     if (activeMenu || !$("connection-popover")?.hidden || openStatsAnchor) {
       closeFloatingMenus();
       return;

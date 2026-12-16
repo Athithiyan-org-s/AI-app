@@ -1772,7 +1772,8 @@ button {
 .composer {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--r-comp);
+  border-radius: 28px;
+  box-shadow: 0 3px 16px color-mix(in srgb, var(--text) 5%, transparent);
   padding: 12px 14px 10px;
   display: flex;
   flex-direction: column;
@@ -1848,6 +1849,7 @@ button {
 }
 
 .composer-actions {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2527,4 +2529,74 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Thinking effort: native range control with an anchored floating panel. */
+.thinking-effort { position: relative; flex: 0 0 auto; }
+.thinking-effort-button {
+  min-height: 40px; border: 0; border-radius: 999px; padding: 0 15px;
+  background: var(--elevated); color: var(--muted); font-size: 14px;
+  font-weight: 500; white-space: nowrap;
+}
+.thinking-effort-button:hover:not(:disabled),
+.thinking-effort-button[aria-expanded="true"] { color: var(--text); }
+.thinking-effort-button:disabled { opacity: .55; cursor: not-allowed; }
+.thinking-effort-popover {
+  position: absolute; z-index: 40; right: 0; bottom: calc(100% + 10px);
+  width: min(320px, calc(100vw - 40px)); padding: 16px;
+  border: 1px solid var(--border); border-radius: 22px;
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow);
+  animation: effort-pop-in 150ms ease-out;
+}
+@keyframes effort-pop-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.thinking-effort-title { text-align: center; font-size: 17px; font-weight: 650; margin-bottom: 16px; }
+.thinking-effort-track {
+  --effort-progress: 0%; --effort-blue: #078af5;
+  position: relative; height: 30px; border-radius: 999px;
+  background: linear-gradient(to right, var(--effort-blue) 0 var(--effort-progress), var(--elevated) var(--effort-progress) 100%);
+}
+.thinking-effort-ticks {
+  position: absolute; inset: 0 15px; display: flex;
+  align-items: center; justify-content: space-between; pointer-events: none;
+}
+.thinking-effort-ticks i {
+  width: 5px; height: 5px; border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 32%, transparent);
+}
+#thinking-effort-range {
+  appearance: none; -webkit-appearance: none; display: block; position: relative;
+  width: 100%; height: 30px; margin: 0; border: 0; border-radius: 999px;
+  background: transparent; cursor: pointer;
+}
+#thinking-effort-range::-webkit-slider-runnable-track { height: 30px; background: transparent; border-radius: 999px; }
+#thinking-effort-range::-moz-range-track { height: 30px; background: transparent; border-radius: 999px; }
+#thinking-effort-range::-webkit-slider-thumb {
+  appearance: none; -webkit-appearance: none; width: 30px; height: 30px;
+  border: 1px solid var(--border); border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 4px #0003;
+}
+#thinking-effort-range::-moz-range-thumb {
+  width: 28px; height: 28px; border: 1px solid var(--border);
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0003;
+}
+.thinking-effort-note, .thinking-effort-limit {
+  color: var(--muted); font-size: 12px; text-align: center;
+  margin: 10px 0 0; line-height: 1.4;
+}
+.thinking-effort-limit { font-size: 11px; }
+.stop {
+  min-width: 40px; min-height: 40px; padding: 0; border-radius: 999px;
+  border: 0; background: var(--text); color: var(--surface);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.stop span { display: none; }
+.stop:hover { opacity: .8; }
+@media (max-width: 700px) {
+  .thinking-effort { position: static; }
+  .thinking-effort-button { min-height: 44px; padding-inline: 12px; }
+  .thinking-effort-popover { right: 0; }
+  .stop { min-width: 44px; min-height: 44px; }
 }
