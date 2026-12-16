@@ -86,7 +86,7 @@ class HttpTests(unittest.TestCase):
             return response.status, response.read().decode()
 
     def test_chat_stream_and_history(self):
-        self.assertIn("What can I help with?", self.call("/")[1])
+        self.assertIn("What can I help you with?", self.call("/")[1])
         chat_id = json.loads(self.call("/api/chats", "POST", {})[1])["id"]
         code, stream = self.call("/api/chat", "POST", {"chat_id":chat_id, "message":"Hello"})
         self.assertEqual(code, 200)

@@ -1,0 +1,35 @@
+name: Supabase migration acceptance
+on:
+  push:
+    branches: [feat/supabase-backend]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci && python -m pip install -r requirements-worker.txt
+      - run: npm test && python -m unittest discover -s tests
+      - run: npm run build
+        env:
+          SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_fixture
+      - name: Start disposable Supabase and local inference
+        run: |
+          npx supabase start >"$RUNNER_TEMP/supabase-start.log" 2>&1
+          npx supabase db advisors --type all --level warn --fail-on error
+          npx supabase functions serve workspace >"$RUNNER_TEMP/edge.log" 2>&1 &
+          docker run -d --name local-ollama -p 127.0.0.1:11434:11434 ollama/ollama
+          for attempt in {1..30}; do curl -fsS http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 2; done
+          docker exec local-ollama ollama pull smollm2:135m
+          docker exec local-ollama ollama pull nomic-embed-text:latest
+          node tests/supabase-live.mjs

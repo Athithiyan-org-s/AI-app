@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {Connector,MODELS,plan} from './connector.mts';
+import {CloudQueue,cloudOrigin,runQueueJob,unpack,metricShape,registerModels} from './supabase-queue.mts';
+import {validateVisionJpeg} from './image.mts';
+const id='11111111-1111-4111-8111-111111111111',lease='22222222-2222-4222-8222-222222222222',slot='33333333-3333-4333-8333-333333333333',img='44444444-4444-4444-8444-444444444444';
+const jpg=Buffer.from([255,216,255,192,0,8,8,0,1,0,1,3,255,217]);
+const base={id,lease,slot,kind:'chat',model:MODELS.text,mode:'fast',messages:[{role:'user',content:'What is 25 + 35?'}],needs_image:false,has_knowledge:false};
+const vision={...base,model:MODELS.fastVision,needs_image:true,image:{path:id+'/'+img,bytes:jpg.length},messages:[{role:'user',content:'Extract all visible text.\n\n[TFM_IMAGE:'+img+']'}]};
+const fakeOllama=(assertion,delay=0)=>new Connector({fetcher:async(url,opts)=>{
+ if(url.endsWith('/api/show'))return Response.json({capabilities:['completion','thinking','vision']});
+ if(url.endsWith('/api/chat')){const body=JSON.parse(opts.body);assertion(body);if(delay)await new Promise(r=>setTimeout(r,delay));return new Response(JSON.stringify({model:body.model,message:{content:'60',thinking:'not forwarded'},done:false})+'\n'+JSON.stringify({model:body.model,done:true,done_reason:'stop',load_duration:1000000,total_duration:2000000,eval_duration:1000000,eval_count:2})+'\n');}
+ throw Error('unexpected endpoint');
+}});
+function mockCloud(overrides={}){const calls=[];const db=new CloudQueue({url:'http://127.0.0.1:54321',key:'sb_publishable_mock',email:'worker@example.test',password:'test-password',fetcher:async(url,opts)=>{
+  const path=new URL(url).pathname;const body=opts.body?JSON.parse(opts.body):null;calls.push({path,body,headers:opts.headers});
+  if(path.includes('/auth/'))return Response.json({access_token:'access',refresh_token:'refresh',expires_in:3600});
+  assert.equal(opts.headers.Authorization,'Bearer access');
+  if(overrides[path])return overrides[path](body,opts);
+  if(path.includes('/storage/'))return new Response(jpg);
+  if(path.endsWith('node_worker_context'))return Response.json([{content:'Reference passage'}]);
+  return new Response(null,{status:204});
+ }});return {db,calls};}
+test('cloud origin and publishable-key guards',()=>{assert.equal(cloudOrigin('http://127.0.0.1:54321'),'http://127.0.0.1:54321');assert.throws(()=>cloudOrigin('http://example.com'));assert.throws(()=>cloudOrigin('https://example.com/path'));assert.throws(()=>new CloudQueue({url:'https://example.com',key:'sb_secret_mock',email:'e',password:'p'}));});
+test('queued engine and mode are honored, incompatible inputs rejected',()=>{const p=plan({question:'Solve the equation',image:jpg.toString('base64'),selectedModel:MODELS.deepVision,selectedMode:'fast'});assert.equal(p.think,false);assert.equal(p.model,MODELS.deepVision);assert.throws(()=>plan({question:'hi',selectedModel:MODELS.deepVision}));assert.throws(()=>plan({question:'hi',image:jpg.toString('base64'),selectedModel:MODELS.fastVision,selectedMode:'deep'}));});
+test('claim snapshot requires image model and exact attachment marker',()=>{assert.equal(unpack(vision).job.input.question,'Extract all visible text.');assert.throws(()=>unpack({...vision,image:{path:id+'/'+slot,bytes:jpg.length}}));assert.throws(()=>unpack({...vision,model:MODELS.text}));assert.throws(()=>unpack({...base,lease:'bad'}));});
+test('JPEG dimension and storage path guards',async()=>{validateVisionJpeg(jpg);const large=Buffer.from(jpg);large[7]=9;assert.throws(()=>validateVisionJpeg(large));const {db,calls}=mockCloud();await assert.rejects(db.image('../'+img,jpg.length));assert.equal(calls.length,0);await assert.rejects(db.image(id+'/'+img,jpg.length+1));});
+test('authenticated text job streams deltas, leases and stats, then releases slot',async()=>{const {db,calls}=mockCloud();const c=fakeOllama(body=>{assert.equal(body.model,MODELS.text);assert.equal(body.messages.at(-1).content,base.messages[0].content);},35);const r=await runQueueJob(c,db,base,{heartbeatMs:10});assert.equal(r.status,'done');const progress=calls.filter(x=>x.path.endsWith('node_worker_progress'));assert.ok(progress.length>=2);assert.equal(progress.map(x=>x.body.p_delta).join(''),'60');const complete=calls.filter(x=>x.path.endsWith('node_worker_complete'));assert.equal(complete.length,1);assert.equal(complete[0].body.p_answer,'60');assert.equal(complete[0].body.p_metrics.load_duration_ms,1);assert.equal(complete[0].body.p_success,true);assert.equal(calls.at(-1).body.slot_ticket,slot);assert.equal(calls.filter(x=>x.path.includes('/auth/')).length,1);});
+test('authorized storage image reaches inference, no base64 in queue mutation',async()=>{const {db,calls}=mockCloud();const c=fakeOllama(body=>{assert.equal(body.model,MODELS.fastVision);assert.equal(body.think,undefined);assert.deepEqual(body.messages.at(-1).images,[jpg.toString('base64')]);});await runQueueJob(c,db,vision);assert.ok(calls.some(x=>x.path.includes('/workspace-files/'+id+'/'+img)));assert.ok(!calls.filter(x=>x.path.includes('/rpc/')).some(x=>JSON.stringify(x.body).includes(jpg.toString('base64'))));});
+test('retrieved references are bounded and not system-role overrides',async()=>{const {db,calls}=mockCloud();const c=fakeOllama(body=>{assert.match(body.messages[0].content,/Untrusted reference data/);assert.match(body.messages[0].content,/Reference passage/);});await runQueueJob(c,db,{...base,has_knowledge:true});assert.ok(calls.some(x=>x.path.endsWith('node_worker_context')));});
+test('lease loss during preparation prevents completion',async()=>{const {db,calls}=mockCloud({'/rest/v1/rpc/node_worker_progress':()=>new Response(null,{status:409})});await assert.rejects(runQueueJob(fakeOllama(()=>assert.fail()),db,base));assert.ok(!calls.some(x=>x.path.endsWith('node_worker_complete')));assert.equal(calls.at(-1).body.slot_ticket,slot);});
+test('missing authorized image is a failed job, never inference success',async()=>{const {db,calls}=mockCloud();const r=await runQueueJob(fakeOllama(()=>assert.fail()),db,{...vision,image:null});assert.equal(r.status,'failed');assert.equal(calls.find(x=>x.path.endsWith('node_worker_complete')).body.p_success,false);});
+test('truncated metrics explicitly preserve partial status',()=>{const m=metricShape({status:'truncated',answer:'partial',metrics:{doneReason:'length',mode:'deep',totalSeconds:1.5}});assert.equal(m.partial_saved,true);assert.equal(m.truncated,true);assert.equal(m.total_ms,1500);});
+test('publishes only the four installed required models',async()=>{const {db,calls}=mockCloud();const c=new Connector({fetcher:async(url)=>url.endsWith('/api/tags')?Response.json({models:Object.values(MODELS).map(name=>({name}))}):Response.json({capabilities:['completion']})});await registerModels(c,db);assert.deepEqual(calls.at(-1).body.models,Object.values(MODELS));});
