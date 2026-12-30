@@ -39,6 +39,18 @@
     pwsh: "powershell",
   };
 
+  function stripThinkTags(text) {
+    return String(text || "")
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .replace(/\[THINK\][\s\S]*?\[\/THINK\]/gi, "")
+      .replace(/<\|thought\|>[\s\S]*?<\|end_of_thought\|>/gi, "")
+      .replace(/(?:<think>|\[THINK\]|<\|thought\|>)[\s\S]*$/i, "");
+  }
+
+  function unescapeMarkdownText(text) {
+    return String(text || "").replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, "$1");
+  }
+
   function getKatex() {
     return root.katex && typeof root.katex.render === "function" ? root.katex : null;
   }
@@ -87,19 +99,16 @@
     const trimmed = expr.trim();
     if (!trimmed) return false;
     if (matchStart > 0 && fullText[matchStart - 1] === "\\") return false;
-    // Reject if immediately followed by a digit (e.g. "$10-$20" or "$10/$20").
     if (matchEnd < fullText.length && /\d/.test(fullText[matchEnd])) return false;
 
     const hasEdgeSpace = /^\s|\s$/.test(expr);
     if (hasEdgeSpace) {
-      // Allow spaced "$ \text{Rate} = ... $" or "$ ax^2 + bx + c = 0 $" ONLY when clearly mathematical and non-prose.
       if (/\b(?:and|or|for|to|from|costs?|price|discount|budget|worth|saved|between)\b/i.test(trimmed)) return false;
       if (/^\d+(?:\.\d+)?(?:\s|$)/.test(trimmed) && !/[\\^_{}=<>±×÷]|\\frac|\\sqrt/.test(trimmed)) return false;
       if (!/(?:\\[a-zA-Z]+|[=^_{}<>±×÷]|\\[a-z]+|[a-zA-Z0-9]\s*[+\-*/^=]\s*[a-zA-Z0-9])/.test(trimmed)) return false;
       return true;
     }
 
-    // Do not misinterpret currency prose/ranges like "$100 and $200" or "$5-$10".
     if (/^\d/.test(trimmed)) {
       if (/[-–—,\s]\s*$/.test(trimmed)) return false;
       const pureNumber = /^\d+(?:\.\d+)?$/.test(trimmed);
@@ -108,31 +117,41 @@
     return true;
   }
 
+  function isSafeHref(url) {
+    const u = String(url || "").trim();
+    return /^https?:\/\/[^\s]+$/i.test(u) || /^\/api\/[^\s]+$/.test(u) || /^mailto:[^\s@]+@[^\s@]+$/i.test(u);
+  }
+
   function inline(node, value) {
-    // Tokenize inline code, links, escaped asterisks, emphasis, inline display equations, and unambiguous math delimiters.
-    const pattern = /(`[^`\n]+`|\\\*\\\*[^*\n]+?\\\*\\\*|\*\*[^*\n]+\*\*|\*[^*\n]+\*|__[^_\n]+__|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\$\$[^\n]+?\$\$|\\\[[^\n]+?\\\]|\\\([^\n]+?\\\)|\$[^\n$]+?\$)/g;
+    const pattern = /(`[^`\n]+`|\\\*\\\*[^*\n]+?\\\*\\\*|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![A-Za-z0-9_])_[^_\n]+_(?![A-Za-z0-9_])|\[[^\]\n]+\]\((?:https?:\/\/|\/api\/|mailto:)[^\s)]+\)|\$\$[^\n]+?\$\$|\\\[[^\n]+?\\\]|\\\([^\n]+?\\\)|\$[^\n$]+?\$)/g;
     let offset = 0;
     let match;
     while ((match = pattern.exec(value)) !== null) {
       const idx = match.index;
       const token = match[0];
       if (token.startsWith("$") && !token.startsWith("$$") && !isLikelyInlineDollarMath(token.slice(1, -1), value, idx, idx + token.length)) {
-        // Rewind past only the rejected '$' so subsequent inline tokens or math are not swallowed.
         pattern.lastIndex = idx + 1;
         continue;
       }
       if (idx > offset) {
-        node.append(document.createTextNode(value.slice(offset, idx)));
+        node.append(document.createTextNode(unescapeMarkdownText(value.slice(offset, idx))));
       }
       if (token.startsWith("`")) {
         node.append(el("code", token.slice(1, -1)));
       } else if (token.startsWith("[")) {
         const split = token.indexOf("](");
-        const link = el("a", token.slice(1, split));
-        link.href = token.slice(split + 2, -1);
-        link.rel = "noreferrer noopener";
-        link.target = "_blank";
-        node.append(link);
+        const label = token.slice(1, split);
+        const href = token.slice(split + 2, -1);
+        if (isSafeHref(href)) {
+          const link = el("a");
+          inline(link, label);
+          link.href = href;
+          link.rel = "noreferrer noopener";
+          link.target = "_blank";
+          node.append(link);
+        } else {
+          node.append(document.createTextNode(unescapeMarkdownText(token)));
+        }
       } else if (token.startsWith("$$") || token.startsWith("\\[")) {
         equation(node, token.slice(2, -2), true);
       } else if (token.startsWith("\\(")) {
@@ -140,16 +159,26 @@
       } else if (token.startsWith("$")) {
         equation(node, token.slice(1, -1), false);
       } else if (token.startsWith("\\*\\*")) {
-        node.append(el("strong", token.slice(4, -4)));
+        const strong = el("strong");
+        inline(strong, token.slice(4, -4));
+        node.append(strong);
       } else if (token.startsWith("**") || token.startsWith("__")) {
-        node.append(el("strong", token.slice(2, -2)));
+        const strong = el("strong");
+        inline(strong, token.slice(2, -2));
+        node.append(strong);
+      } else if (token.startsWith("~~")) {
+        const del = el("del");
+        inline(del, token.slice(2, -2));
+        node.append(del);
       } else {
-        node.append(el("em", token.slice(1, -1)));
+        const em = el("em");
+        inline(em, token.slice(1, -1));
+        node.append(em);
       }
       offset = idx + token.length;
     }
     if (offset < value.length) {
-      node.append(document.createTextNode(value.slice(offset)));
+      node.append(document.createTextNode(unescapeMarkdownText(value.slice(offset))));
     }
   }
 
@@ -233,8 +262,40 @@
     container.append(box);
   }
 
-  function cells(line) { return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(s => s.trim()); }
-  function divider(line) { return /\|/.test(line || "") && cells(line).every(s => /^:?-{3,}:?$/.test(s)); }
+  function cells(line) {
+    let trimmed = String(line || "").trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+    const out = [];
+    let cur = "";
+    let inCode = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+        cur += "|";
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        inCode = !inCode;
+        cur += ch;
+        continue;
+      }
+      if (ch === "|" && !inCode) {
+        out.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    out.push(cur.trim());
+    return out;
+  }
+
+  function divider(line) {
+    return /\|/.test(line || "") && cells(line).every(s => /^:?-{3,}:?$/.test(s));
+  }
+
   function table(container, headers, rows) {
     const wrapper = el("div"), t = el("table"), head = el("thead"), row = el("tr"), body = el("tbody");
     wrapper.className = "table-scroll";
@@ -250,8 +311,149 @@
     container.append(wrapper);
   }
 
+  function matchListLine(line) {
+    const m = String(line || "").match(/^([ \t]*)(?:([-+*])|(\d+)\.)\s+(.*)$/);
+    if (!m) return null;
+    const indent = m[1].replace(/\t/g, "  ").length;
+    const ordered = Boolean(m[3]);
+    const start = ordered ? Math.min(Number(m[3]), 1000000) : 1;
+    return { indent, ordered, start, text: m[4] };
+  }
+
+  function parseListBlock(lines, startIdx, baseIndent, copy) {
+    let i = startIdx;
+    const first = matchListLine(lines[i]);
+    if (!first) return { element: null, nextIndex: startIdx };
+
+    const listEl = el(first.ordered ? "ol" : "ul");
+    if (first.ordered && first.start !== 1) listEl.start = first.start;
+    else if (first.ordered) listEl.start = 1;
+
+    while (i < lines.length) {
+      if (!lines[i].trim()) {
+        // Peek ahead: if next non-empty line is a list item at >= baseIndent, keep going
+        let k = i + 1;
+        while (k < lines.length && !lines[k].trim()) k++;
+        if (k < lines.length) {
+          const peek = matchListLine(lines[k]);
+          if (peek && peek.indent >= baseIndent && (peek.indent > baseIndent || peek.ordered === first.ordered)) {
+            i = k;
+            continue;
+          }
+        }
+        break;
+      }
+
+      const item = matchListLine(lines[i]);
+      if (!item || item.indent < baseIndent) break;
+      if (item.indent === baseIndent && item.ordered !== first.ordered) break;
+      if (item.indent > baseIndent) {
+        // Nested list directly without parent item
+        const sub = parseListBlock(lines, i, item.indent, copy);
+        if (sub.element) {
+          const targetLi = listEl.lastElementChild || listEl;
+          targetLi.append(sub.element);
+        }
+        i = sub.nextIndex;
+        continue;
+      }
+
+      const li = el("li");
+      const lead = el("span");
+      lead.className = "li-lead";
+      inline(lead, item.text);
+      li.append(lead);
+      i++;
+
+      while (i < lines.length) {
+        const curLine = lines[i];
+        if (!curLine.trim()) {
+          let k = i + 1;
+          while (k < lines.length && !lines[k].trim()) k++;
+          if (k < lines.length) {
+            const nxtItem = matchListLine(lines[k]);
+            if (nxtItem && nxtItem.indent > baseIndent) {
+              i = k;
+              continue;
+            }
+          }
+          break;
+        }
+
+        const subItem = matchListLine(curLine);
+        if (subItem) {
+          if (subItem.indent > baseIndent) {
+            const sub = parseListBlock(lines, i, subItem.indent, copy);
+            if (sub.element) li.append(sub.element);
+            i = sub.nextIndex;
+            continue;
+          }
+          break;
+        }
+
+        if (/^\s*(?:#{1,6}\s|>|-{3,}$|\*{3,}$|_{3,}$)/.test(curLine)) break;
+        if (curLine.includes("|") && divider(lines[i + 1])) break;
+
+        const fence = curLine.match(/^\s*(\x60{3,}|~{3,})\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
+        if (fence) {
+          const fenceChar = fence[1][0];
+          const fenceLen = fence[1].length;
+          const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+          const code = [];
+          i++;
+          while (i < lines.length && !closeRe.test(lines[i])) code.push(lines[i++]);
+          if (i < lines.length) i++;
+          codeBlock(li, code, fence[2], copy);
+          continue;
+        }
+
+        const subTrim = curLine.trimStart();
+        if (subTrim.startsWith("$$") || subTrim.startsWith("\\[")) {
+          const end = subTrim.startsWith("$$") ? "$$" : "\\]";
+          let formula = subTrim.slice(2);
+          if (formula.trimEnd().endsWith(end) && formula.trim().length > 0) {
+            equation(li, formula.trimEnd().slice(0, -2), true);
+            i++;
+            continue;
+          }
+          const subStart = i;
+          i++;
+          let subClosed = false;
+          while (i < lines.length) {
+            const nxt = lines[i++];
+            if (nxt.trimEnd().endsWith(end)) {
+              formula += "\n" + nxt.trimEnd().slice(0, -2);
+              subClosed = true;
+              break;
+            }
+            formula += "\n" + nxt;
+          }
+          if (subClosed) {
+            equation(li, formula, true);
+          } else {
+            const pendingEl = el("div", lines.slice(subStart, i).join("\n"));
+            pendingEl.className = "streaming-math-pending";
+            li.append(pendingEl);
+          }
+          continue;
+        }
+
+        const subLine = el("div");
+        subLine.className = "li-subline";
+        inline(subLine, subTrim);
+        li.append(subLine);
+        i++;
+      }
+
+      listEl.append(li);
+    }
+
+    return { element: listEl, nextIndex: i };
+  }
+
   function renderBlocks(container, source, copy = () => {}) {
-    const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
+    const cleaned = stripThinkTags(source);
+    const lines = String(cleaned).replace(/\r\n?/g, "\n").split("\n");
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -264,7 +466,6 @@
         const isDollar = trimmed.startsWith("$$");
         const end = isDollar ? "$$" : "\\]";
         let formula = trimmed.slice(2);
-        // Single-line display math: $$ ... $$ or \[ ... \]
         if (formula.trimEnd().endsWith(end) && formula.trim().length > 0) {
           equation(container, formula.trimEnd().slice(0, -2), true);
           i++;
@@ -285,19 +486,183 @@
         if (closed) {
           equation(container, formula, true);
         } else {
-          // Incomplete streaming LaTeX block: render safely as readable text without throwing.
           const p = el("p", lines.slice(startIdx, i).join("\n"));
           p.className = "streaming-math-pending";
           container.append(p);
         }
         continue;
       }
-      const fence = line.match(/^\s*\x60{3,}\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
+      const fence = line.match(/^\s*(\x60{3,}|~{3,})\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
       if (fence) {
-        const code = []; i++;
-        while (i < lines.length && !/^\s*\x60{3,}\s*$/.test(lines[i])) code.push(lines[i++]);
+        const fenceChar = fence[1][0];
+        const fenceLen = fence[1].length;
+        const lang = (fence[2] || "").toLowerCase();
+        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+        const openNestedRe = new RegExp(`^\\s*${fenceChar}{3,}\\s*[a-zA-Z0-9_+-]+\\s*$`);
+        const isWriting = lang === "writing" || lang === "thinkframe-writing" || lang === "prompt";
+        const code = [];
+        i++;
+        if (isWriting) {
+          let depth = 1;
+          while (i < lines.length) {
+            const curLine = lines[i];
+            if (openNestedRe.test(curLine)) {
+              depth++;
+              code.push(curLine);
+              i++;
+            } else if (closeRe.test(curLine)) {
+              depth--;
+              i++;
+              if (depth === 0) break;
+              code.push(curLine);
+            } else {
+              code.push(curLine);
+              i++;
+            }
+          }
+          const rawBody = code.join("\n").trim();
+          if (!rawBody) continue;
+          const firstIdx = code.findIndex(l => l.trim());
+          const firstLine = firstIdx >= 0 ? code[firstIdx] : "";
+          let title = lang === "prompt" ? "Development Prompt" : "Writing Artifact";
+          let displayBody = rawBody;
+          if (/^#{1,3}\s+/.test(firstLine.trim())) {
+            title = firstLine.trim().replace(/^#{1,3}\s+/, "").replace(/\*\*/g, "").trim().slice(0, 80) || title;
+            displayBody = code.slice(firstIdx + 1).join("\n").trim() || rawBody;
+          }
+          const card = el("div");
+          card.className = "tf-writing-artifact";
+          const header = el("div");
+          header.className = "tf-writing-header";
+          const titleEl = el("span", title);
+          titleEl.className = "tf-writing-title";
+          const actions = el("div");
+          actions.className = "tf-writing-actions";
+          const bodyView = el("div");
+          bodyView.className = "tf-writing-body rich";
+          renderBlocks(bodyView, displayBody, copy);
+          const editor = el("textarea");
+          editor.className = "tf-writing-editor";
+          editor.value = rawBody;
+          editor.hidden = true;
+          editor.setAttribute("aria-label", "Edit " + title);
+          const editBtn = el("button", "Edit");
+          editBtn.type = "button";
+          editBtn.className = "action-btn";
+          let lastSavedRaw = rawBody;
+          editBtn.addEventListener("click", () => {
+            if (editor.hidden) {
+              editor.hidden = false;
+              bodyView.hidden = true;
+              editBtn.textContent = "Save";
+              editor.focus();
+            } else {
+              const updatedRaw = editor.value;
+              const updatedLines = updatedRaw.split(/\r?\n/);
+              const uFirstIdx = updatedLines.findIndex(l => l.trim());
+              const uFirst = uFirstIdx >= 0 ? updatedLines[uFirstIdx] : "";
+              let nextTitle = title;
+              let nextDisplay = updatedRaw;
+              if (/^#{1,3}\s+/.test(uFirst.trim())) {
+                nextTitle = uFirst.trim().replace(/^#{1,3}\s+/, "").replace(/\*\*/g, "").trim().slice(0, 80) || title;
+                titleEl.textContent = nextTitle;
+                nextDisplay = updatedLines.slice(uFirstIdx + 1).join("\n").trim() || updatedRaw;
+              }
+              title = nextTitle;
+              renderBlocks(bodyView, nextDisplay, copy);
+              editor.hidden = true;
+              bodyView.hidden = false;
+              editBtn.textContent = "Edit";
+              if (updatedRaw !== lastSavedRaw && typeof window !== "undefined" && typeof window.ThinkFrameArtifactSave === "function") {
+                const prevRaw = lastSavedRaw;
+                lastSavedRaw = updatedRaw;
+                window.ThinkFrameArtifactSave({ card, content: updatedRaw, title: nextTitle, originalContent: prevRaw });
+              }
+            }
+          });
+          const copyBtn = el("button", "Copy");
+          copyBtn.type = "button";
+          copyBtn.className = "action-btn";
+          copyBtn.addEventListener("click", () => {
+            const current = editor.value;
+            copy(current);
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          });
+          const dlBtn = el("button", "Download .md");
+          dlBtn.type = "button";
+          dlBtn.className = "action-btn";
+          dlBtn.addEventListener("click", () => {
+            const current = editor.value;
+            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
+            const blob = new Blob([current], { type: "text/markdown;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = slug + ".md";
+            a.click();
+            URL.revokeObjectURL(url);
+          });
+          const docxBtn = el("button", "DOCX");
+          docxBtn.type = "button";
+          docxBtn.className = "action-btn";
+          docxBtn.title = "Download as Word document (.docx)";
+          docxBtn.addEventListener("click", async () => {
+            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
+            try {
+              const resp = await fetch("/api/artifacts/export", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title, content: editor.value, format: "docx" }),
+              });
+              if (!resp.ok) throw new Error("Export failed");
+              const blob = await resp.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = slug + ".docx";
+              a.click();
+              URL.revokeObjectURL(url);
+            } catch {
+              docxBtn.textContent = "Failed";
+              setTimeout(() => { docxBtn.textContent = "DOCX"; }, 1500);
+            }
+          });
+          const pdfBtn = el("button", "PDF");
+          pdfBtn.type = "button";
+          pdfBtn.className = "action-btn";
+          pdfBtn.title = "Download as PDF document (.pdf)";
+          pdfBtn.addEventListener("click", async () => {
+            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
+            try {
+              const resp = await fetch("/api/artifacts/export", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title, content: editor.value, format: "pdf" }),
+              });
+              if (!resp.ok) throw new Error("Export failed");
+              const blob = await resp.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = slug + ".pdf";
+              a.click();
+              URL.revokeObjectURL(url);
+            } catch {
+              pdfBtn.textContent = "Failed";
+              setTimeout(() => { pdfBtn.textContent = "PDF"; }, 1500);
+            }
+          });
+          actions.append(editBtn, copyBtn, dlBtn, docxBtn, pdfBtn);
+          header.append(titleEl, actions);
+          card.append(header, bodyView, editor);
+          container.append(card);
+          continue;
+        }
+        while (i < lines.length && !closeRe.test(lines[i])) code.push(lines[i++]);
         if (i < lines.length) i++;
-        codeBlock(container, code, fence[1], copy);
+        if (!fence[2] && !code.join("").trim()) continue;
+        codeBlock(container, code, fence[2], copy);
         continue;
       }
       if (line.includes("|") && divider(lines[i + 1])) {
@@ -306,82 +671,29 @@
         table(container, headers, rows);
         continue;
       }
-      const heading = line.match(/^(#{1,6})\s+(.+)$/);
+      const heading = line.match(/^\s*(#{1,6})\s+(.+)$/);
       if (heading) {
         const h = el("h" + heading[1].length); inline(h, heading[2]); container.append(h); i++; continue;
       }
-      const list = line.match(/^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/);
-      if (list) {
-        const ordered = Boolean(list[2]), l = el(ordered ? "ol" : "ul");
-        if (ordered) l.start = Math.min(Number(list[2]), 1000000);
-        while (i < lines.length) {
-          const item = lines[i].match(/^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/);
-          if (!item || Boolean(item[2]) !== ordered) break;
-          const li = el("li");
-          const firstPara = el("span");
-          firstPara.className = "li-lead";
-          inline(firstPara, item[3]);
-          li.append(firstPara);
-          i++;
-
-          // Preserve indented/subsequent math or detail lines inside this list item instead of collapsing them.
-          while (
-            i < lines.length &&
-            lines[i].trim() &&
-            !/^\s*(?:([-+*])|(\d+)\.)\s+/.test(lines[i]) &&
-            !/^\s*(?:\x60{3,}|#{1,6}\s|>|-{3,}$|\*{3,}$|_{3,}$)/.test(lines[i]) &&
-            !(lines[i].includes("|") && divider(lines[i + 1]))
-          ) {
-            const subTrim = lines[i].trimStart();
-            if (subTrim.startsWith("$$") || subTrim.startsWith("\\[")) {
-              const end = subTrim.startsWith("$$") ? "$$" : "\\]";
-              let formula = subTrim.slice(2);
-              if (formula.trimEnd().endsWith(end) && formula.trim().length > 0) {
-                equation(li, formula.trimEnd().slice(0, -2), true);
-                i++;
-                continue;
-              }
-              const subStart = i;
-              i++;
-              let subClosed = false;
-              while (i < lines.length) {
-                const nxt = lines[i++];
-                if (nxt.trimEnd().endsWith(end)) {
-                  formula += "\n" + nxt.trimEnd().slice(0, -2);
-                  subClosed = true;
-                  break;
-                }
-                formula += "\n" + nxt;
-              }
-              if (subClosed) {
-                equation(li, formula, true);
-              } else {
-                const pendingEl = el("div", lines.slice(subStart, i).join("\n"));
-                pendingEl.className = "streaming-math-pending";
-                li.append(pendingEl);
-              }
-              continue;
-            }
-            const subLine = el("div");
-            subLine.className = "li-subline";
-            inline(subLine, subTrim);
-            li.append(subLine);
-            i++;
-          }
-          l.append(li);
-        }
-        container.append(l); continue;
+      const listMatch = matchListLine(line);
+      if (listMatch) {
+        const parsed = parseListBlock(lines, i, listMatch.indent, copy);
+        if (parsed.element) container.append(parsed.element);
+        i = parsed.nextIndex;
+        continue;
       }
-      if (/^>\s?/.test(line)) {
+      if (/^\s*>\s?/.test(line)) {
         const quote = el("blockquote"), pieces = [];
-        while (i < lines.length && /^>\s?/.test(lines[i])) pieces.push(lines[i++].replace(/^>\s?/, ""));
-        inline(quote, pieces.join("\n")); container.append(quote); continue;
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) pieces.push(lines[i++].replace(/^\s*>\s?/, ""));
+        renderBlocks(quote, pieces.join("\n"), copy);
+        container.append(quote);
+        continue;
       }
       const p = el("p"), pieces = [line]; i++;
       while (
         i < lines.length &&
         lines[i].trim() &&
-        !/^\s*(?:\x60{3,}|#{1,6}\s|[-+*]\s|\d+\.\s|>)/.test(lines[i]) &&
+        !/^\s*(?:\x60{3,}|~{3,}|#{1,6}\s|[-+*]\s|\d+\.\s|>)/.test(lines[i]) &&
         !/^\s*(?:-{3,}$|\*{3,}$|_{3,}$|\$\$|\\\[)/.test(lines[i]) &&
         !(lines[i].includes("|") && divider(lines[i + 1]))
       ) {
@@ -399,24 +711,52 @@
   }
 
   function splitStableBlocks(source) {
-    const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
+    const cleaned = stripThinkTags(source);
+    const lines = String(cleaned).replace(/\r\n?/g, "\n").split("\n");
     const blocks = [];
     let current = [];
-    let inFence = false;
+    let fenceChar = "";
+    let fenceLen = 0;
+    let fenceDepth = 0;
+    let fenceIsWriting = false;
     let inDisplayMath = "";
 
     for (const line of lines) {
       const trimmed = line.trim();
-      if (!inDisplayMath && /^\s*\x60{3,}/.test(line)) {
-        inFence = !inFence;
-        current.push(line);
-        continue;
+      if (!inDisplayMath) {
+        if (!fenceChar) {
+          const openFence = line.match(/^\s*(\x60{3,}|~{3,})\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
+          if (openFence) {
+            const lang = (openFence[2] || "").toLowerCase();
+            fenceChar = openFence[1][0];
+            fenceLen = openFence[1].length;
+            fenceIsWriting = lang === "writing" || lang === "thinkframe-writing" || lang === "prompt";
+            fenceDepth = 1;
+            current.push(line);
+            continue;
+          }
+        } else {
+          const closeFence = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+          const nestedOpen = new RegExp(`^\\s*${fenceChar}{3,}\\s*[a-zA-Z0-9_+-]+\\s*$`);
+          if (fenceIsWriting && nestedOpen.test(line)) {
+            fenceDepth++;
+          } else if (closeFence.test(line)) {
+            fenceDepth--;
+            if (fenceDepth <= 0) {
+              fenceChar = "";
+              fenceLen = 0;
+              fenceDepth = 0;
+              fenceIsWriting = false;
+            }
+          }
+          current.push(line);
+          continue;
+        }
       }
-      if (!inFence) {
+      if (!fenceChar) {
         if (!inDisplayMath && (/^\s*\$\$/.test(line) || /^\s*\\\[/.test(line))) {
           const delim = trimmed.startsWith("$$") ? "$$" : "\\]";
-          const openerLen = 2;
-          const rest = trimmed.slice(openerLen);
+          const rest = trimmed.slice(2);
           if (!rest.trimEnd().endsWith(delim)) {
             inDisplayMath = delim;
           }
@@ -451,13 +791,11 @@
       return;
     }
     const cache = Array.isArray(container._tfBlockCache) ? container._tfBlockCache : [];
-    // Freeze every block except the last actively streaming block.
     let prefixMatch = 0;
     const stableCount = Math.max(0, blocks.length - 1);
     while (prefixMatch < stableCount && prefixMatch < cache.length && cache[prefixMatch].raw === blocks[prefixMatch] && cache[prefixMatch].stable) {
       prefixMatch++;
     }
-    // Remove stale trailing DOM nodes from prefixMatch onward.
     while (container.children.length > prefixMatch) {
       container.lastElementChild.remove();
     }

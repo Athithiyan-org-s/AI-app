@@ -1,0 +1,3372 @@
+﻿===== GIT STATUS =====
+ M README.md
+ M ai_app/cloud_worker.py
+ M ai_app/providers.py
+ M ai_app/server.py
+ M cloud/client.js
+ M docs/architecture.md
+ M package-lock.json
+ M package.json
+ M scripts/build.mjs
+ M supabase/config.toml
+ M supabase/functions/workspace/index.ts
+ M tests/database.test.mjs
+ M tests/supabase-live.mjs
+ M tests/test_app.py
+ M web/app.js
+ M web/index.html
+ M web/markdown.js
+ M web/styles.css
+?? ai_app/reasoning_router.py
+?? scripts/vendor.mjs
+?? supabase/functions/workspace/capabilities.ts
+?? supabase/functions/workspace/documents.ts
+?? supabase/functions/workspace/fonts/
+?? supabase/functions/workspace/ollama.ts
+?? supabase/functions/workspace/pdf.ts
+?? supabase/functions/workspace/router.ts
+?? supabase/functions/workspace/tools.ts
+?? supabase/migrations/202612090004_direct_backend.sql
+?? supabase/migrations/202612090005_direct_ollama.sql
+?? supabase/migrations/202612090006_slot_bind.sql
+?? supabase/migrations/202612090007_align_lease.sql
+?? supabase/migrations/202612090008_fix_slot_cleanup.sql
+?? supabase/migrations/202612090009_short_lease.sql
+?? supabase/migrations/202612090010_auto_reasoning.sql
+?? supabase/migrations/202612090012_tool_artifacts.sql
+?? supabase/migrations/202612090013_durable_partial_idempotency.sql
+?? supabase/migrations/202612100001_master_workspace_ux.sql
+?? supabase/migrations/202612100002_thinking_and_chat_delete.sql
+?? supabase/migrations/202612100003_streaming_recovery.sql
+?? supabase/migrations/202612100004_fix_direct_context.sql
+?? supabase/snippets/
+?? tests/frontend_ui.test.mjs
+?? tests/router.test.mjs
+?? tests/streaming-live.mjs
+?? tests/streaming_resilience.test.mjs
+?? tests/test_reasoning_router.py
+?? tests/thinking_and_delete.test.mjs
+?? tests/tools-live.mjs
+?? tests/tools.test.mjs
+?? vercel.json
+?? web/favicon.svg
+?? web/theme-init.js
+?? web/vendor/
+
+===== ai_app/reasoning_router.py =====
+"""Intelligent hybrid automatic reasoning router for ThinkFrame AI."""
+from dataclasses import dataclass, field
+import re
+
+MODE_PARAMS = {
+    "fast": {"think": False, "num_predict": 640},
+    "standard": {"think": True, "num_predict": 1024},
+    "deep": {"think": True, "num_predict": 1792},
+}
+
+_PURE_GREETING = re.compile(
+    r"^(?:hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you(?:\s+doing)?|"
+    r"what'?s\s+up|thanks|thank\s+you(?:\s+so\s+much)?|ok|okay|got\s+it|cool|bye|goodbye|see\s+you|"
+    r"à®µà®£à®•à¯à®•à®®à¯|à®¨à®©à¯à®±à®¿|à®Žà®ªà¯à®ªà®Ÿà®¿\s+à®‡à®°à¯à®•à¯à®•à®¿à®±à¯€à®°à¯à®•à®³à¯)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_BASIC_ARITHMETIC = re.compile(
+    r"^(?:what\s+is|what'?s|calculate|compute|evaluate|find)?\s*[-+]?\d+(?:\.\d+)?\s*"
+    r"(?:[+\-*/Ã—Ã·^%]\s*[-+]?\d+(?:\.\d+)?\s*){1,3}[?.\s]*$",
+    re.IGNORECASE,
+)
+_SIMPLE_PERCENT = re.compile(
+    r"^(?:what\s+is|what'?s|calculate)?\s*\d+(?:\.\d+)?\s*%\s*of\s*\d+(?:\.\d+)?[?.\s]*$",
+    re.IGNORECASE,
+)
+_ESCALATE_FOLLOWUPS = [
+    re.compile(r"^(?:explain\s+further|go\s+deeper|elaborate(?:\s+on\s+that)?|more\s+details?|tell\s+me\s+more)$"),
+    re.compile(r"^(?:why|how|how\s+does\s+that\s+work|prove\s+it|prove\s+that|verify(?:\s+that)?|double\s+check)$"),
+    re.compile(r"^(?:fix\s+this|fix\s+it|still\s+failing|still\s+broken|not\s+working|doesn'?t\s+work|it\s+failed)$"),
+    re.compile(r"^(?:what\s+about\s+edge\s+cases|check\s+edge\s+cases|optimize\s+this|make\s+it\s+faster)$"),
+    re.compile(r"^(?:à®‡à®©à¯à®©à¯à®®à¯\s+à®µà®¿à®³à®•à¯à®•à¯|à®µà®¿à®³à®•à¯à®•à®®à®¾à®•|à®šà®°à®¿\s+à®šà¯†à®¯à¯|à®à®©à¯)$"),
+]
+_CONTINUE_FOLLOWUPS = [
+    re.compile(r"^(?:continue|go\s+on|keep\s+going|proceed|finish(?:\s+that)?|next|more)$"),
+    re.compile(r"^(?:à®¤à¯Šà®Ÿà®°à®µà¯à®®à¯|à®®à¯‡à®²à¯à®®à¯)$"),
+]
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    mode: str
+    think: bool
+    num_predict: int
+    confidence: float
+    complexity_score: int
+    escalated: bool = False
+    escalation_reason: str | None = None
+    signals: list[str] = field(default_factory=list)
+    fallback_reason: str | None = None
+
+
+def _strip_inline_attachment(raw: str) -> tuple[str, bool, int]:
+    marker = raw.find("\n\nFile: ")
+    if marker >= 0:
+        return raw[:marker].strip(), True, len(raw) - marker
+    if raw.startswith("File: "):
+        first_break = raw.find("\n")
+        return (raw[:first_break].strip() if first_break >= 0 else raw.strip()), True, len(raw)
+    return raw.strip(), False, 0
+
+
+def _strip_polite_wrapper(text: str) -> str:
+    cleaned = re.sub(
+        r"^(?:hello|hi|hey|greetings|good\s+(?:morning|afternoon|evening)|vanakkam|à®µà®£à®•à¯à®•à®®à¯)[!,.\s]+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"^(?:hope you(?:'re| are)[^.!?]*[.!?]\s*)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(?:could you please|would you please|can you please|please|kindly)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"[\s,.!]*(?:thank you(?:\s+so\s+much)?|thanks(?:\s+a\s+lot)?|please)[.!?\s]*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
+def _detect_followup(text: str) -> str:
+    cleaned = re.sub(r"[.!?]+$", "", text.strip().lower())
+    if not cleaned or len(cleaned) > 96:
+        return "none"
+    for pat in _ESCALATE_FOLLOWUPS:
+        if pat.match(cleaned):
+            return "escalate"
+    for pat in _CONTINUE_FOLLOWUPS:
+        if pat.match(cleaned):
+            return "continue"
+    return "none"
+
+
+def _escalate_mode(mode: str) -> str:
+    return "standard" if mode == "fast" else "deep"
+
+
+def _classify_standalone(
+    raw_prompt: str,
+    has_attachment: bool = False,
+    has_knowledge: bool = False,
+    project_name: str | None = None,
+) -> RoutingDecision:
+    prompt, has_inline_file, file_length = _strip_inline_attachment(raw_prompt)
+    attached = has_attachment or has_inline_file
+    unwrapped = _strip_polite_wrapper(prompt)
+    effective = unwrapped or prompt
+    lower = effective.lower()
+
+    fast_score = 0.0
+    standard_score = 0.0
+    deep_score = 0.0
+    signals: list[str] = []
+
+    if _PURE_GREETING.match(prompt) or (len(effective) <= 36 and _PURE_GREETING.match(effective)):
+        fast_score += 3.6
+        signals.append("social_greeting")
+
+    if _BASIC_ARITHMETIC.match(lower) or _SIMPLE_PERCENT.match(lower):
+        fast_score += 3.5
+        signals.append("basic_arithmetic")
+
+    is_translation = bool(
+        re.search(r"\b(?:translate|translation|how\s+do\s+you\s+say|in\s+(?:tamil|english|spanish|french|german|hindi|japanese|chinese))\b", lower)
+        or re.search(r"(?:à®¤à®®à®¿à®´à®¿à®²à¯\s*(?:à®®à¯Šà®´à®¿à®ªà¯†à®¯à®°à¯|à®šà¯Šà®²à¯à®²à¯)|à®®à¯Šà®´à®¿à®ªà¯†à®¯à®°à¯à®•à¯à®•à®µà¯à®®à¯)", effective)
+    )
+    is_grammar = bool(re.search(r"\b(?:(?:fix|correct|check|proofread)\s+(?:(?:\w+\s+){0,3})?(?:grammar|spelling|punctuation|typos?|mistakes?)|proofread)\b", lower))
+    if is_translation and len(effective) <= 280:
+        fast_score += 3.2
+        signals.append("short_translation")
+    if is_grammar and len(effective) <= 600:
+        fast_score += 2.8
+        signals.append("grammar_fix")
+
+    math_proof = bool(
+        re.search(
+            r"\b(?:proof|prove|disprove|theorem|lemma|corollary|induction|contradiction|irrational|"
+            r"eigenvalue|eigenvector|calculus|integral|differential\s+equation|asymptotic|big[- ]o|"
+            r"recurrence|combinatorics|linear\s+programming|convex\s+optimization|bayesian\s+inference)\b",
+            lower,
+        )
+        or re.search(r"(?:à®¨à®¿à®°à¯‚à®ªà®¿à®•à¯à®•|à®¨à®¿à®°à¯‚à®ªà®£à®®à¯|à®¤à¯‡à®±à¯à®±à®®à¯)", effective)
+        or re.search(r"[âˆ€âˆƒâ‡’â‡”âˆ‘âˆ«âˆšâ‰ â‰¤â‰¥âˆˆâˆ‰âŠ†]", effective)
+    )
+    if math_proof:
+        deep_score += 3.6
+        signals.append("math_proof_or_advanced")
+
+    distributed_debug = bool(
+        re.search(
+            r"\b(?:distributed\s+system|concurrency|concurrent|race\s+condition|deadlock|livelock|"
+            r"starvation|lock[- ]free|wait[- ]free|consensus|raft|paxos|byzantine|cap\s+theorem|"
+            r"eventual\s+consistency|split[- ]brain|memory\s+leak|heap\s+corruption|segfault|"
+            r"undefined\s+behavior|root\s+cause|production\s+(?:incident|outage|failure)|"
+            r"debug\s+(?:a|an|the)?\s*(?:distributed|concurrent|multi[- ]threaded|async|memory|network|database))\b",
+            lower,
+        )
+        or re.search(r"(?:à®ªà®°à®µà®²à®¾à®•à¯à®•à®ªà¯à®ªà®Ÿà¯à®Ÿ|concurrency|à®Ÿà¯†à®Ÿà¯à®²à®¾à®•à¯)", effective)
+    )
+    if distributed_debug:
+        deep_score += 3.8
+        signals.append("complex_debugging_or_concurrency")
+
+    architecture = bool(
+        re.search(
+            r"\b(?:design\s+(?:a|an|the)?\s*(?:scalable|distributed|multi[- ]tenant|high[- ]availability|"
+            r"fault[- ]tolerant|resilient|real[- ]time|production|enterprise)|system\s+design|"
+            r"software\s+architecture|multi[- ]tenant|microservices|sharding|consistent\s+hashing|"
+            r"backpressure|idempotency|zero[- ]downtime|threat\s+model|security\s+architecture)\b",
+            lower,
+        )
+        or re.search(r"(?:à®•à®Ÿà¯à®Ÿà®®à¯ˆà®ªà¯à®ªà¯|à®®à®²à¯à®Ÿà®¿[- ]à®Ÿà¯†à®©à®©à¯à®Ÿà¯)", effective)
+    )
+    if architecture:
+        deep_score += 3.7
+        signals.append("system_architecture")
+
+    multi_step = bool(
+        re.search(
+            r"\b(?:multi[- ]step|logical\s+(?:puzzle|deduction|fallacy|equivalence)|formal\s+verification|"
+            r"invariant|state\s+machine|trade[- ]?offs?|evaluate\s+alternatives|research\s+synthesis|"
+            r"synthesize\s+findings|contradictions|decision\s+matrix)\b",
+            lower,
+        )
+        or re.search(r"(?:à®ªà®Ÿà®¿à®ªà¯à®ªà®Ÿà®¿à®¯à®¾à®•|à®†à®´à®®à®¾à®•)", effective)
+    )
+    if multi_step:
+        deep_score += 2.3
+        signals.append("multi_step_synthesis")
+
+    explicit_depth = bool(
+        re.search(r"\b(?:analyze|audit|architect|optimize|verify|rigorous|comprehensive|thorough|edge\s+cases|failure\s+modes)\b", lower)
+    )
+    if explicit_depth:
+        deep_score += 1.4
+        signals.append("analytical_depth")
+
+    q_marks = effective.count("?")
+    list_items = len(re.findall(r"(?:^|\n)\s*(?:\d+\.|[-*])\s+\S", effective))
+    constraint_markers = len(
+        re.findall(r"\b(?:must|should|constraint|require|without|assuming|given\s+that|whereas|however|trade[- ]?off)\b", lower)
+    )
+    if q_marks >= 3 or list_items >= 3 or constraint_markers >= 2:
+        deep_score += 1.7
+        signals.append("multi_constraint_structure")
+
+    comparison = bool(
+        re.search(r"\b(?:difference\s+between|differences\s+between|compare|comparison|pros\s+and\s+cons|versus|vs\.?)\b", lower)
+        or "à®µà¯‡à®±à¯à®ªà®¾à®Ÿà¯" in effective
+    )
+    if comparison:
+        standard_score += 3.0
+        signals.append("comparison")
+
+    concept_explain = bool(
+        re.search(
+            r"\b(?:explain|how\s+does|how\s+do|why\s+does|why\s+do|overview\s+of|"
+            r"what\s+is\s+(?:artificial\s+intelligence|machine\s+learning|deep\s+learning|neural\s+network|"
+            r"quantum|blockchain|kubernetes|docker|cloud|database|api|http|tcp|oauth|recursion|polymorphism))\b",
+            lower,
+        )
+        or re.search(r"(?:à®µà®¿à®³à®•à¯à®•à¯à®•|à®µà®¿à®³à®•à¯à®•à®®à¯|à®Žà®©à¯à®±à®¾à®²à¯\s+à®Žà®©à¯à®©)", effective)
+    )
+    if concept_explain:
+        standard_score += 2.9
+        signals.append("concept_explanation")
+
+    general_code = bool(
+        re.search(
+            r"\b(?:write\s+(?:a|an)?\s*(?:python|javascript|typescript|js|ts|sql|java|c\+\+|go|rust|bash)?\s*"
+            r"(?:program|script|function|query|class|code|snippet)|implement\s+(?:a|an)?\s*(?:function|algorithm|sort|search|api)|"
+            r"sort\s+numbers|regex\s+for|sql\s+query)\b",
+            lower,
+        )
+        or re.search(r"(?:à®¨à®¿à®°à®²à¯\s+à®Žà®´à¯à®¤à¯à®•|à®•à¯à®±à®¿à®¯à¯€à®Ÿà¯)", effective)
+    )
+    if general_code:
+        standard_score += 2.9
+        signals.append("general_programming")
+
+    content_summary = bool(
+        re.search(r"\b(?:summarize|summary|write\s+(?:an?|the)\s*(?:email|draft|essay|article|blog|report|outline|story|poem)|create\s+a\s+plan|brainstorm)\b", lower)
+    )
+    if content_summary:
+        standard_score += 2.7
+        signals.append("content_or_summary")
+
+    intermediate_math = bool(
+        re.search(r"\b(?:how\s+many|at\s+the\s+same\s+rate|ratio|proportion|percentage|average|speed|distance|interest|solve\s+for|equation|probability\s+of)\b", lower)
+    )
+    if intermediate_math and not _BASIC_ARITHMETIC.match(lower):
+        standard_score += 2.7
+        signals.append("intermediate_math")
+
+    simple_factual = bool(
+        re.match(
+            r"^(?:what\s+is|what'?s|who\s+(?:is|was|invented|wrote)|when\s+(?:was|did)|where\s+is|define|meaning\s+of|what\s+does\s+.{1,30}\s+stand\s+for)\b",
+            lower,
+        )
+    )
+    if simple_factual and not concept_explain and not comparison and not math_proof and not distributed_debug and not architecture and len(effective) <= 120:
+        fast_score += 2.5
+        signals.append("simple_factual_lookup")
+
+    brevity_cue = bool(
+        re.search(r"\b(?:just\s+the\s+answer|only\s+the\s+answer|one\s+word|reply\s+with(?:\s+just)?|in\s+one\s+sentence|briefly|tl;?dr)\b", lower)
+        or "à®šà¯à®°à¯à®•à¯à®•à®®à®¾à®•" in effective
+    )
+    if brevity_cue and deep_score < 2.5:
+        fast_score += 1.6
+        signals.append("brevity_cue")
+
+    if attached:
+        if explicit_depth or multi_step or file_length > 4000:
+            deep_score += 1.9
+            signals.append("complex_attachment_analysis")
+        elif fast_score < 2.5:
+            standard_score += 1.6
+            signals.append("attachment_context")
+        else:
+            standard_score += 1.2
+            signals.append("attachment_lookup")
+
+    if has_knowledge and explicit_depth:
+        deep_score += 1.0
+        signals.append("knowledge_synthesis")
+    if project_name and re.search(r"architect|design|debug|spec|plan", lower):
+        deep_score += 0.5
+        signals.append("project_context")
+
+    if deep_score >= 3.0:
+        fast_score = max(0.0, fast_score - 2.0)
+
+    ranked = sorted(
+        [("fast", fast_score), ("standard", standard_score), ("deep", deep_score)],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    top_mode, top_score = ranked[0]
+    second_score = ranked[1][1]
+    margin = top_score - second_score
+
+    if top_score < 1.2:
+        confidence = 0.42
+    else:
+        confidence = min(0.98, max(0.4, 0.52 + min(0.28, top_score * 0.08) + min(0.2, margin * 0.14)))
+
+    selected = top_mode
+    fallback_reason = None
+    if confidence < 0.62 or top_score < 1.5:
+        selected = "standard"
+        fallback_reason = "low_confidence"
+        signals.append("fallback_standard")
+
+    complexity = round(min(100, max(5, (deep_score * 22 + standard_score * 14 - fast_score * 8) + (15 if attached else 0))))
+    params = MODE_PARAMS[selected]
+    return RoutingDecision(
+        mode=selected,
+        think=params["think"],
+        num_predict=params["num_predict"],
+        confidence=round(confidence, 2),
+        complexity_score=complexity,
+        signals=signals,
+        fallback_reason=fallback_reason,
+    )
+
+
+def route_reasoning(
+    message: str,
+    history: list[dict] | None = None,
+    *,
+    kind: str = "chat",
+    has_attachment: bool = False,
+    has_knowledge: bool = False,
+    project_name: str | None = None,
+    previous_job: dict | None = None,
+) -> RoutingDecision:
+    history = history or []
+    if kind == "summary":
+        p = MODE_PARAMS["standard"]
+        return RoutingDecision("standard", p["think"], p["num_predict"], 0.92, 45, signals=["conversation_summary"])
+
+    target = (message or "").strip()
+    if not target and kind == "retry":
+        last_user = next((m for m in reversed(history) if m.get("role") == "user"), None)
+        target = (last_user.get("content") if last_user else "").strip()
+
+    followup = _detect_followup(target)
+    if followup != "none" and history:
+        prev_mode = (previous_job or {}).get("mode")
+        if prev_mode not in ("fast", "standard", "deep"):
+            prior_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user"), "")
+            prev_mode = _classify_standalone(prior_user, False, has_knowledge, project_name).mode if prior_user else "standard"
+
+        if followup == "escalate":
+            next_mode = _escalate_mode(prev_mode)
+            p = MODE_PARAMS[next_mode]
+            return RoutingDecision(
+                next_mode,
+                p["think"],
+                p["num_predict"],
+                0.86,
+                80 if next_mode == "deep" else 55,
+                escalated=(next_mode != prev_mode),
+                escalation_reason="followup_escalate",
+                signals=["followup_escalate", f"from_{prev_mode}"],
+            )
+        p = MODE_PARAMS[prev_mode]
+        return RoutingDecision(
+            prev_mode,
+            p["think"],
+            p["num_predict"],
+            0.84,
+            75 if prev_mode == "deep" else (15 if prev_mode == "fast" else 45),
+            signals=["followup_continue", f"inherited_{prev_mode}"],
+        )
+
+    base = _classify_standalone(target, has_attachment, has_knowledge, project_name)
+
+    if kind == "retry" and previous_job:
+        prev_mode = previous_job.get("mode")
+        if prev_mode not in ("fast", "standard", "deep"):
+            prev_mode = base.mode
+        err_code = previous_job.get("error_code")
+        status = previous_job.get("status")
+        if status == "failed" and err_code not in ("cancelled", "tunnel_offline", "timeout"):
+            next_mode = _escalate_mode(prev_mode)
+            p = MODE_PARAMS[next_mode]
+            return RoutingDecision(
+                next_mode,
+                p["think"],
+                p["num_predict"],
+                base.confidence,
+                base.complexity_score,
+                escalated=(next_mode != prev_mode),
+                escalation_reason=f"retry_after_{err_code}" if err_code else "retry_after_failure",
+                signals=[*base.signals, "retry_escalated"],
+                fallback_reason=base.fallback_reason,
+            )
+        if status == "done" and prev_mode == "fast":
+            p = MODE_PARAMS["standard"]
+            return RoutingDecision(
+                "standard",
+                p["think"],
+                p["num_predict"],
+                base.confidence,
+                base.complexity_score,
+                escalated=True,
+                escalation_reason="regenerate_upgrade",
+                signals=[*base.signals, "retry_escalated"],
+            )
+        if status == "done" and prev_mode == "standard" and base.complexity_score >= 40:
+            p = MODE_PARAMS["deep"]
+            return RoutingDecision(
+                "deep",
+                p["think"],
+                p["num_predict"],
+                base.confidence,
+                base.complexity_score,
+                escalated=True,
+                escalation_reason="regenerate_deep_upgrade",
+                signals=[*base.signals, "retry_escalated"],
+            )
+        if err_code == "timeout":
+            safe_mode = "fast" if base.mode == "fast" else "standard"
+            p = MODE_PARAMS[safe_mode]
+            return RoutingDecision(
+                safe_mode,
+                p["think"],
+                p["num_predict"],
+                base.confidence,
+                base.complexity_score,
+                escalated=False,
+                escalation_reason="timeout_guard",
+                signals=[*base.signals, "timeout_guard"],
+            )
+
+    return base
+
+===== supabase/functions/workspace/router.ts =====
+import type { ResponseMode } from "./ollama.ts";
+
+export interface HistoryTurn {
+  role: string;
+  content: string;
+}
+
+export interface PreviousJobInfo {
+  id?: string;
+  kind?: string;
+  status?: string;
+  mode?: ResponseMode | string;
+  error_code?: string | null;
+}
+
+export interface RoutingInput {
+  message: string;
+  history?: HistoryTurn[];
+  kind?: "chat" | "retry" | "continue" | "summary" | string;
+  hasAttachment?: boolean;
+  hasKnowledge?: boolean;
+  projectName?: string | null;
+  previousJob?: PreviousJobInfo | null;
+}
+
+export interface RoutingDecision {
+  mode: ResponseMode;
+  think: boolean;
+  numPredict: number;
+  confidence: number;
+  complexityScore: number;
+  escalated: boolean;
+  escalationReason: string | null;
+  signals: string[];
+  fallbackReason: string | null;
+}
+
+const MODE_PARAMS: Record<ResponseMode, { think: boolean; numPredict: number }> = {
+  fast: { think: false, numPredict: 480 },
+  standard: { think: true, numPredict: 680 },
+  deep: { think: true, numPredict: 720 },
+};
+
+function stripInlineAttachment(raw: string): { prompt: string; hasInlineFile: boolean; fileLength: number } {
+  const marker = raw.indexOf("\n\nFile: ");
+  if (marker >= 0) {
+    return {
+      prompt: raw.slice(0, marker).trim(),
+      hasInlineFile: true,
+      fileLength: raw.length - marker,
+    };
+  }
+  if (raw.startsWith("File: ")) {
+    const firstBreak = raw.indexOf("\n");
+    return {
+      prompt: firstBreak >= 0 ? raw.slice(0, firstBreak).trim() : raw.trim(),
+      hasInlineFile: true,
+      fileLength: raw.length,
+    };
+  }
+  return { prompt: raw.trim(), hasInlineFile: false, fileLength: 0 };
+}
+
+function stripPoliteWrapper(text: string): string {
+  return text
+    .replace(/^(?:hello|hi|hey|greetings|good\s+(?:morning|afternoon|evening)|vanakkam|à®µà®£à®•à¯à®•à®®à¯)[!,.\s]+/i, "")
+    .replace(/^(?:hope you(?:'re| are)[^.!?]*[.!?]\s*)/i, "")
+    .replace(/^(?:could you please|would you please|can you please|please|kindly)\s+/i, "")
+    .replace(/[\s,.!]*(?:thank you(?:\s+so\s+much)?|thanks(?:\s+a\s+lot)?|please)[.!?\s]*$/i, "")
+    .trim();
+}
+
+function detectFollowUp(text: string): "none" | "continue" | "escalate" {
+  const cleaned = text.trim().toLowerCase().replace(/[.!?]+$/g, "");
+  if (!cleaned || cleaned.length > 96) return "none";
+
+  const escalatePatterns = [
+    /^(?:explain\s+further|go\s+deeper|elaborate(?:\s+on\s+that)?|more\s+details?|tell\s+me\s+more)$/,
+    /^(?:why|how|how\s+does\s+that\s+work|prove\s+it|prove\s+that|verify(?:\s+that)?|double\s+check)$/,
+    /^(?:fix\s+this|fix\s+it|still\s+failing|still\s+broken|not\s+working|doesn'?t\s+work|it\s+failed)$/,
+    /^(?:what\s+about\s+edge\s+cases|check\s+edge\s+cases|optimize\s+this|make\s+it\s+faster)$/,
+    /^(?:à®‡à®©à¯à®©à¯à®®à¯\s+à®µà®¿à®³à®•à¯à®•à¯|à®µà®¿à®³à®•à¯à®•à®®à®¾à®•|à®šà®°à®¿\s+à®šà¯†à®¯à¯|à®à®©à¯)$/,
+  ];
+  for (const p of escalatePatterns) {
+    if (p.test(cleaned)) return "escalate";
+  }
+
+  const continuePatterns = [
+    /^(?:continue|go\s+on|keep\s+going|proceed|finish(?:\s+that)?|next|more)$/,
+    /^(?:à®¤à¯Šà®Ÿà®°à®µà¯à®®à¯|à®®à¯‡à®²à¯à®®à¯)$/,
+  ];
+  for (const p of continuePatterns) {
+    if (p.test(cleaned)) return "continue";
+  }
+  return "none";
+}
+
+function escalateMode(mode: ResponseMode): ResponseMode {
+  if (mode === "fast") return "standard";
+  return "deep";
+}
+
+function classifyStandalone(
+  rawPrompt: string,
+  hasAttachment: boolean,
+  hasKnowledge: boolean,
+  projectName: string | null | undefined,
+): RoutingDecision {
+  const { prompt, hasInlineFile, fileLength } = stripInlineAttachment(rawPrompt);
+  const attached = hasAttachment || hasInlineFile;
+  const unwrapped = stripPoliteWrapper(prompt);
+  const effective = unwrapped || prompt;
+  const lower = effective.toLowerCase();
+
+  let fastScore = 0;
+  let standardScore = 0;
+  let deepScore = 0;
+  const signals: string[] = [];
+
+  // 1. Pure conversational greeting / acknowledgement (even with polite padding).
+  const pureGreeting = /^(?:hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you(?:\s+doing)?|what'?s\s+up|thanks|thank\s+you(?:\s+so\s+much)?|ok|okay|got\s+it|cool|bye|goodbye|see\s+you|à®µà®£à®•à¯à®•à®®à¯|à®¨à®©à¯à®±à®¿|à®Žà®ªà¯à®ªà®Ÿà®¿\s+à®‡à®°à¯à®•à¯à®•à®¿à®±à¯€à®°à¯à®•à®³à¯)[!.,?\s]*$/i;
+  if (pureGreeting.test(prompt) || (effective.length <= 36 && pureGreeting.test(effective))) {
+    fastScore += 3.6;
+    signals.push("social_greeting");
+  }
+
+  // 2. Pure basic arithmetic (e.g. "What is 17 + 25?", "17+25", "Calculate 12 * 8").
+  const basicArithmetic = /^(?:what\s+is|what'?s|calculate|compute|evaluate|find)?\s*[-+]?\d+(?:\.\d+)?\s*(?:[+\-*/Ã—Ã·^%]\s*[-+]?\d+(?:\.\d+)?\s*){1,3}[?.\s]*$/i;
+  const simplePercent = /^(?:what\s+is|what'?s|calculate)?\s*\d+(?:\.\d+)?\s*%\s*of\s*\d+(?:\.\d+)?[?.\s]*$/i;
+  if (basicArithmetic.test(lower) || simplePercent.test(lower)) {
+    fastScore += 3.5;
+    signals.push("basic_arithmetic");
+  }
+
+  // 3. Short translation or grammar/spelling correction (even inside polite wrapper).
+  const isTranslation = /\b(?:translate|translation|how\s+do\s+you\s+say|in\s+(?:tamil|english|spanish|french|german|hindi|japanese|chinese))\b/i.test(lower)
+    || /(?:à®¤à®®à®¿à®´à®¿à®²à¯\s*(?:à®®à¯Šà®´à®¿à®ªà¯†à®¯à®°à¯|à®šà¯Šà®²à¯à®²à¯)|à®®à¯Šà®´à®¿à®ªà¯†à®¯à®°à¯à®•à¯à®•à®µà¯à®®à¯)/.test(effective);
+  const isGrammarFix = /\b(?:(?:fix|correct|check|proofread)\s+(?:(?:\w+\s+){0,3})?(?:grammar|spelling|punctuation|typos?|mistakes?)|proofread)\b/i.test(lower);
+  if (isTranslation && effective.length <= 280) {
+    fastScore += 3.2;
+    signals.push("short_translation");
+  }
+  if (isGrammarFix && effective.length <= 600) {
+    fastScore += 2.8;
+    signals.push("grammar_fix");
+  }
+
+  // 4. Deep reasoning: mathematical proofs, advanced math, logic, distributed systems, debugging, architecture.
+  const mathProofSignal = /\b(?:proof|prove|disprove|theorem|lemma|corollary|induction|contradiction|irrational|eigenvalue|eigenvector|calculus|integral|differential\s+equation|asymptotic|big[- ]o|recurrence|combinatorics|linear\s+programming|convex\s+optimization|bayesian\s+inference)\b/i.test(lower)
+    || /(?:à®¨à®¿à®°à¯‚à®ªà®¿à®•à¯à®•|à®¨à®¿à®°à¯‚à®ªà®£à®®à¯|à®¤à¯‡à®±à¯à®±à®®à¯)/.test(effective)
+    || /[âˆ€âˆƒâ‡’â‡”âˆ‘âˆ«âˆšâ‰ â‰¤â‰¥âˆˆâˆ‰âŠ†]/.test(effective);
+  if (mathProofSignal) {
+    deepScore += 3.6;
+    signals.push("math_proof_or_advanced");
+  }
+
+  const distributedDebugSignal = /\b(?:distributed\s+system|concurrency|concurrent|race\s+condition|deadlock|livelock|starvation|lock[- ]free|wait[- ]free|consensus|raft|paxos|byzantine|cap\s+theorem|eventual\s+consistency|split[- ]brain|memory\s+leak|heap\s+corruption|segfault|undefined\s+behavior|root\s+cause|production\s+(?:incident|outage|failure)|debug\s+(?:a|an|the)?\s*(?:distributed|concurrent|multi[- ]threaded|async|memory|network|database))\b/i.test(lower)
+    || /(?:à®ªà®°à®µà®²à®¾à®•à¯à®•à®ªà¯à®ªà®Ÿà¯à®Ÿ|concurrency|à®Ÿà¯†à®Ÿà¯à®²à®¾à®•à¯)/.test(effective);
+  if (distributedDebugSignal) {
+    deepScore += 3.8;
+    signals.push("complex_debugging_or_concurrency");
+  }
+
+  const architectureSignal = /\b(?:design\s+(?:a|an|the)?\s*(?:scalable|distributed|multi[- ]tenant|high[- ]availability|fault[- ]tolerant|resilient|real[- ]time|production|enterprise)|system\s+design|software\s+architecture|multi[- ]tenant|microservices|sharding|consistent\s+hashing|backpressure|idempotency|zero[- ]downtime|threat\s+model|security\s+architecture)\b/i.test(lower)
+    || /(?:à®•à®Ÿà¯à®Ÿà®®à¯ˆà®ªà¯à®ªà¯|à®®à®²à¯à®Ÿà®¿[- ]à®Ÿà¯†à®©à®©à¯à®Ÿà¯)/.test(effective);
+  if (architectureSignal) {
+    deepScore += 3.7;
+    signals.push("system_architecture");
+  }
+
+  const multiStepLogicSignal = /\b(?:multi[- ]step|logical\s+(?:puzzle|deduction|fallacy|equivalence)|formal\s+verification|invariant|state\s+machine|trade[- ]?offs?|evaluate\s+alternatives|research\s+synthesis|synthesize\s+findings|contradictions|decision\s+matrix)\b/i.test(lower)
+    || /(?:à®ªà®Ÿà®¿à®ªà¯à®ªà®Ÿà®¿à®¯à®¾à®•|à®†à®´à®®à®¾à®•)/.test(effective);
+  if (multiStepLogicSignal) {
+    deepScore += 2.3;
+    signals.push("multi_step_synthesis");
+  }
+
+  const explicitDepthVerb = /\b(?:analyze|audit|architect|optimize|verify|rigorous|comprehensive|thorough|edge\s+cases|failure\s+modes)\b/i.test(lower);
+  if (explicitDepthVerb) {
+    deepScore += 1.4;
+    signals.push("analytical_depth");
+  }
+
+  // Structural constraint density (not raw character length).
+  const questionMarks = (effective.match(/\?/g) || []).length;
+  const listItems = (effective.match(/(?:^|\n)\s*(?:\d+\.|[-*])\s+\S/g) || []).length;
+  const constraintMarkers = (lower.match(/\b(?:must|should|constraint|require|without|assuming|given\s+that|whereas|however|trade[- ]?off)\b/g) || []).length;
+  if (questionMarks >= 3 || listItems >= 3 || constraintMarkers >= 2) {
+    deepScore += 1.7;
+    signals.push("multi_constraint_structure");
+  }
+
+  // 5. Standard reasoning: explanations, comparisons, general programming, intermediate word math, summarization.
+  const comparisonSignal = /\b(?:difference\s+between|differences\s+between|compare|comparison|pros\s+and\s+cons|versus|\bvs\.?\b)\b/i.test(lower)
+    || /à®µà¯‡à®±à¯à®ªà®¾à®Ÿà¯/.test(effective);
+  if (comparisonSignal) {
+    standardScore += 3.0;
+    signals.push("comparison");
+  }
+
+  const conceptExplainSignal = /\b(?:explain|how\s+does|how\s+do|why\s+does|why\s+do|overview\s+of|what\s+is\s+(?:artificial\s+intelligence|machine\s+learning|deep\s+learning|neural\s+network|quantum|blockchain|kubernetes|docker|cloud|database|api|http|tcp|oauth|recursion|polymorphism))\b/i.test(lower)
+    || /(?:à®µà®¿à®³à®•à¯à®•à¯à®•|à®µà®¿à®³à®•à¯à®•à®®à¯|à®Žà®©à¯à®±à®¾à®²à¯\s+à®Žà®©à¯à®©)/.test(effective);
+  if (conceptExplainSignal) {
+    standardScore += 2.9;
+    signals.push("concept_explanation");
+  }
+
+  const generalCodeSignal = /\b(?:write\s+(?:a|an)?\s*(?:python|javascript|typescript|js|ts|sql|java|c\+\+|go|rust|bash)?\s*(?:program|script|function|query|class|code|snippet)|implement\s+(?:a|an)?\s*(?:function|algorithm|sort|search|api)|sort\s+numbers|regex\s+for|sql\s+query)\b/i.test(lower)
+    || /(?:à®¨à®¿à®°à®²à¯\s+à®Žà®´à¯à®¤à¯à®•|à®•à¯à®±à®¿à®¯à¯€à®Ÿà¯)/.test(effective);
+  if (generalCodeSignal) {
+    standardScore += 2.9;
+    signals.push("general_programming");
+  }
+
+  const contentSummarySignal = /\b(?:summarize|summary|write\s+(?:an?|the)\s*(?:email|draft|essay|article|blog|report|outline|story|poem)|create\s+a\s+plan|brainstorm)\b/i.test(lower);
+  if (contentSummarySignal) {
+    standardScore += 2.7;
+    signals.push("content_or_summary");
+  }
+
+  const intermediateWordMath = /\b(?:how\s+many|at\s+the\s+same\s+rate|ratio|proportion|percentage|average|speed|distance|interest|solve\s+for|equation|probability\s+of)\b/i.test(lower);
+  if (intermediateWordMath && !basicArithmetic.test(lower)) {
+    standardScore += 2.7;
+    signals.push("intermediate_math");
+  }
+
+  // 6. Simple factual lookup / definition (when no explanation/comparison/proof/code dominates).
+  const simpleFactual = /^(?:what\s+is|what'?s|who\s+(?:is|was|invented|wrote)|when\s+(?:was|did)|where\s+is|define|meaning\s+of|what\s+does\s+.{1,30}\s+stand\s+for)\b/i.test(lower);
+  if (simpleFactual && !conceptExplainSignal && !comparisonSignal && !mathProofSignal && !distributedDebugSignal && !architectureSignal && effective.length <= 120) {
+    fastScore += 2.5;
+    signals.push("simple_factual_lookup");
+  }
+
+  // Explicit brevity cue (only applies if no deep problem requires rigor).
+  const brevityCue = /\b(?:just\s+the\s+answer|only\s+the\s+answer|one\s+word|reply\s+with(?:\s+just)?|in\s+one\s+sentence|briefly|tl;?dr)\b/i.test(lower)
+    || /à®šà¯à®°à¯à®•à¯à®•à®®à®¾à®•/.test(effective);
+  if (brevityCue && deepScore < 2.5) {
+    fastScore += 1.6;
+    signals.push("brevity_cue");
+  }
+
+  // 7. Attachment, knowledge-base, and project context signals.
+  if (attached) {
+    if (explicitDepthVerb || multiStepLogicSignal || fileLength > 4000) {
+      deepScore += 1.9;
+      signals.push("complex_attachment_analysis");
+    } else if (fastScore < 2.5) {
+      standardScore += 1.6;
+      signals.push("attachment_context");
+    } else {
+      // e.g. "What is the codename in this short file?" -> allow standard if substantive
+      standardScore += 1.2;
+      signals.push("attachment_lookup");
+    }
+  }
+  if (hasKnowledge && explicitDepthVerb) {
+    deepScore += 1.0;
+    signals.push("knowledge_synthesis");
+  }
+  if (projectName && /architect|design|debug|spec|plan/i.test(lower)) {
+    deepScore += 0.5;
+    signals.push("project_context");
+  }
+
+  // Prevent greetings or brevity cues from suppressing strong complex requests.
+  if (deepScore >= 3.0) {
+    fastScore = Math.max(0, fastScore - 2.0);
+  }
+
+  const ranked: Array<{ mode: ResponseMode; score: number }> = [
+    { mode: "fast", score: fastScore },
+    { mode: "standard", score: standardScore },
+    { mode: "deep", score: deepScore },
+  ].sort((a, b) => b.score - a.score);
+
+  const top = ranked[0];
+  const second = ranked[1];
+  const margin = top.score - second.score;
+
+  // Compute confidence in [0.35 .. 0.98].
+  let confidence: number;
+  if (top.score < 1.2) {
+    confidence = 0.42;
+  } else {
+    confidence = Math.min(0.98, Math.max(0.4, 0.52 + Math.min(0.28, top.score * 0.08) + Math.min(0.2, margin * 0.14)));
+  }
+
+  let selectedMode = top.mode;
+  let fallbackReason: string | null = null;
+
+  // Low-confidence safety rule: fall back to Standard mode when confidence is insufficient.
+  if (confidence < 0.62 || top.score < 1.5) {
+    selectedMode = "standard";
+    fallbackReason = "low_confidence";
+    signals.push("fallback_standard");
+  }
+
+  const complexityScore = Math.round(
+    Math.min(100, Math.max(5, (deepScore * 22 + standardScore * 14 - fastScore * 8) + (attached ? 15 : 0))),
+  );
+
+  return {
+    mode: selectedMode,
+    ...MODE_PARAMS[selectedMode],
+    confidence: Number(confidence.toFixed(2)),
+    complexityScore,
+    escalated: false,
+    escalationReason: null,
+    signals,
+    fallbackReason,
+  };
+}
+
+export function routeReasoning(input: RoutingInput): RoutingDecision {
+  const kind = input.kind || "chat";
+  const history = Array.isArray(input.history) ? input.history : [];
+  const hasKnowledge = Boolean(input.hasKnowledge);
+  const hasAttachment = Boolean(input.hasAttachment);
+
+  if (kind === "summary") {
+    return {
+      mode: "standard",
+      ...MODE_PARAMS.standard,
+      confidence: 0.92,
+      complexityScore: 45,
+      escalated: false,
+      escalationReason: null,
+      signals: ["conversation_summary"],
+      fallbackReason: null,
+    };
+  }
+
+  if (kind === "continue") {
+    return {
+      mode: "standard",
+      think: false,
+      numPredict: 660,
+      confidence: 0.96,
+      complexityScore: 50,
+      escalated: false,
+      escalationReason: null,
+      signals: ["continuation_pass"],
+      fallbackReason: null,
+    };
+  }
+
+  // On retry, re-evaluate the last user prompt from history when message is omitted.
+  let targetMessage = (input.message || "").trim();
+  if (!targetMessage && kind === "retry") {
+    const lastUser = [...history].reverse().find((m) => m.role === "user");
+    targetMessage = (lastUser?.content || "").trim();
+  }
+
+  const followUp = detectFollowUp(targetMessage);
+  if (followUp !== "none" && history.length > 0) {
+    let priorMode: ResponseMode = "standard";
+    const prevRaw = input.previousJob?.mode;
+    if (prevRaw === "fast" || prevRaw === "standard" || prevRaw === "deep") {
+      priorMode = prevRaw;
+    } else {
+      const priorUser = [...history].reverse().find((m) => m.role === "user")?.content || "";
+      if (priorUser) {
+        priorMode = classifyStandalone(priorUser, false, hasKnowledge, input.projectName).mode;
+      }
+    }
+
+    if (followUp === "escalate") {
+      const escalatedMode = escalateMode(priorMode);
+      return {
+        mode: escalatedMode,
+        ...MODE_PARAMS[escalatedMode],
+        confidence: 0.86,
+        complexityScore: escalatedMode === "deep" ? 80 : 55,
+        escalated: escalatedMode !== priorMode,
+        escalationReason: "followup_escalate",
+        signals: ["followup_escalate", `from_${priorMode}`],
+        fallbackReason: null,
+      };
+    }
+
+    return {
+      mode: priorMode,
+      ...MODE_PARAMS[priorMode],
+      confidence: 0.84,
+      complexityScore: priorMode === "deep" ? 75 : priorMode === "fast" ? 15 : 45,
+      escalated: false,
+      escalationReason: null,
+      signals: ["followup_continue", `inherited_${priorMode}`],
+      fallbackReason: null,
+    };
+  }
+
+  const base = classifyStandalone(targetMessage, hasAttachment, hasKnowledge, input.projectName);
+
+  // Bounded adaptive escalation on explicit retry / validation failure (never infinite loops).
+  if (kind === "retry" && input.previousJob) {
+    const prev = input.previousJob;
+    const prevMode: ResponseMode = (prev.mode === "fast" || prev.mode === "standard" || prev.mode === "deep")
+      ? prev.mode
+      : base.mode;
+    const errCode = prev.error_code || null;
+
+    if (prev.status === "failed" && errCode !== "cancelled" && errCode !== "tunnel_offline" && errCode !== "timeout" && errCode !== "token_budget_exhausted") {
+      const next = escalateMode(prevMode);
+      return {
+        ...base,
+        mode: next,
+        ...MODE_PARAMS[next],
+        escalated: next !== prevMode,
+        escalationReason: errCode ? `retry_after_${errCode}` : "retry_after_failure",
+        signals: [...base.signals, "retry_escalated"],
+      };
+    }
+    if (prev.status === "done" && prevMode === "fast") {
+      return {
+        ...base,
+        mode: "standard",
+        ...MODE_PARAMS.standard,
+        escalated: true,
+        escalationReason: "regenerate_upgrade",
+        signals: [...base.signals, "retry_escalated"],
+      };
+    }
+    if (prev.status === "done" && prevMode === "standard" && base.complexityScore >= 40) {
+      return {
+        ...base,
+        mode: "deep",
+        ...MODE_PARAMS.deep,
+        escalated: true,
+        escalationReason: "regenerate_deep_upgrade",
+        signals: [...base.signals, "retry_escalated"],
+      };
+    }
+    if (errCode === "timeout") {
+      // Guard against repeat timeout loops while maintaining quality.
+      const safeMode: ResponseMode = base.mode === "fast" ? "fast" : "standard";
+      return {
+        ...base,
+        mode: safeMode,
+        ...MODE_PARAMS[safeMode],
+        escalated: false,
+        escalationReason: "timeout_guard",
+        signals: [...base.signals, "timeout_guard"],
+      };
+    }
+  }
+
+  return base;
+}
+
+===== supabase/functions/workspace/ollama.ts =====
+export type ResponseMode = "fast" | "standard" | "deep";
+
+export interface OllamaConfig {
+  baseUrl: string;
+  username: string;
+  password: string;
+  isLoopback: boolean;
+  configured: boolean;
+  chatModel: string;
+  embedModel: string;
+  embedDimensions: number;
+  numGpu: number;
+  numCtx: number;
+  numBatch: number;
+  keepAlive: number;
+  maxConcurrent: number;
+  connectTimeoutMs: number;
+  coldStartTimeoutMs: number;
+  streamIdleTimeoutMs: number;
+  maxExecutionMs: number;
+  inferenceTimeoutMs: number;
+  embedTimeoutMs: number;
+}
+
+export class OllamaError extends Error {
+  code: string;
+  status: number;
+  retryable: boolean;
+  partialContent?: string;
+  partialStats?: Record<string, number>;
+
+  constructor(
+    code: string,
+    status: number,
+    message: string,
+    retryable = false,
+    partialContent?: string,
+    partialStats?: Record<string, number>,
+  ) {
+    super(message);
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    if (partialContent) this.partialContent = partialContent;
+    if (partialStats) this.partialStats = partialStats;
+  }
+}
+
+function intEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = Deno.env.get(name);
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "host.docker.internal" || host === "[::1]" || host === "::1";
+}
+
+export function loadOllamaConfig(): OllamaConfig {
+  const rawUrl = (Deno.env.get("OLLAMA_BASE_URL") || "https://repeal-sandbag-synthesis.ngrok-free.dev").trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new OllamaError("misconfigured", 500, "Invalid OLLAMA_BASE_URL configuration.", false);
+  }
+  const loopback = isLoopbackHost(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
+    throw new OllamaError("misconfigured", 500, "OLLAMA_BASE_URL must use HTTPS (or loopback HTTP for local testing).", false);
+  }
+  if (parsed.username || parsed.password) {
+    throw new OllamaError("misconfigured", 500, "Credentials must not be embedded in OLLAMA_BASE_URL.", false);
+  }
+
+  const username = (Deno.env.get("OLLAMA_BASIC_AUTH_USER") || Deno.env.get("OLLAMA_USERNAME") || "thinkframe").trim();
+  const password = Deno.env.get("OLLAMA_BASIC_AUTH_PASSWORD") || Deno.env.get("OLLAMA_PASSWORD") || "";
+  const requireAuth = Deno.env.get("OLLAMA_REQUIRE_AUTH") !== "false";
+  const configured = loopback ? true : (!requireAuth || password.length > 0);
+
+  const supaUrl = (Deno.env.get("SUPABASE_URL") || "").toLowerCase();
+  const isLocalSupabase = /^https?:\/\/(127\.0\.0\.1|localhost|kong|host\.docker\.internal)(:|\/|$)/.test(supaUrl);
+  // Supabase Edge Runtime (local CLI & Free tier) terminates isolates at 150s wall-clock.
+  // Keep a safe 18s buffer (~132s) so partial answers & inference slots flush cleanly before hard termination,
+  // while still honoring explicit higher EDGE_MAX_EXECUTION_MS / OLLAMA_INFERENCE_TIMEOUT_MS on Paid 400s plans.
+  const defaultMaxExecution = 132000;
+  const maxExecutionMs = intEnv(
+    "EDGE_MAX_EXECUTION_MS",
+    intEnv("OLLAMA_INFERENCE_TIMEOUT_MS", defaultMaxExecution, 20000, 385000),
+    20000,
+    385000,
+  );
+  const coldStartTimeoutMs = intEnv(
+    "OLLAMA_COLD_START_TIMEOUT_MS",
+    Math.min(115000, Math.max(15000, maxExecutionMs - 12000)),
+    10000,
+    maxExecutionMs,
+  );
+  const streamIdleTimeoutMs = intEnv("OLLAMA_STREAM_IDLE_TIMEOUT_MS", 45000, 10000, 120000);
+
+  return {
+    baseUrl: parsed.origin + parsed.pathname.replace(/\/+$/, ""),
+    username,
+    password,
+    isLoopback: loopback,
+    configured,
+    chatModel: (Deno.env.get("OLLAMA_CHAT_MODEL") || "tfm-8b:latest").trim(),
+    embedModel: (Deno.env.get("OLLAMA_EMBED_MODEL") || Deno.env.get("OLLAMA_EMBEDDING_MODEL") || "nomic-embed-text:latest").trim(),
+    embedDimensions: intEnv("OLLAMA_EMBED_DIMENSIONS", 768, 64, 4096),
+    numGpu: intEnv("OLLAMA_NUM_GPU", intEnv("OLLAMA_GPU_LAYERS", 15, 0, 256), 0, 256),
+    numCtx: intEnv("OLLAMA_NUM_CTX", 2048, 256, 32768),
+    numBatch: intEnv("OLLAMA_NUM_BATCH", 128, 16, 2048),
+    keepAlive: intEnv("OLLAMA_KEEP_ALIVE", -1, -1, 86400),
+    maxConcurrent: intEnv("OLLAMA_MAX_CONCURRENT", intEnv("OLLAMA_MAX_CONCURRENCY", 1, 1, 1), 1, 1),
+    connectTimeoutMs: intEnv("OLLAMA_CONNECT_TIMEOUT_MS", 15000, 2000, 60000),
+    coldStartTimeoutMs,
+    streamIdleTimeoutMs,
+    maxExecutionMs,
+    inferenceTimeoutMs: maxExecutionMs,
+    embedTimeoutMs: intEnv("OLLAMA_EMBED_TIMEOUT_MS", 90000, 5000, 140000),
+  };
+}
+
+function encodeBasicAuth(user: string, pass: string): string {
+  const bytes = new TextEncoder().encode(`${user}:${pass}`);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return "Basic " + btoa(binary);
+}
+
+export function ollamaHeaders(cfg: OllamaConfig): HeadersInit {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, application/x-ndjson",
+    "ngrok-skip-browser-warning": "true",
+    "User-Agent": "ThinkFrame-AI-Backend/1.0",
+  };
+  if (cfg.password) {
+    headers["Authorization"] = encodeBasicAuth(cfg.username, cfg.password);
+  }
+  return headers;
+}
+
+export function resolveModeConfig(mode: string | undefined, maxExecutionMs = 132000): {
+  mode: ResponseMode;
+  think: boolean;
+  numPredict: number;
+  instruction: string;
+} {
+  if (mode === "fast") {
+    return {
+      mode: "fast",
+      think: false,
+      numPredict: 480,
+      instruction: "Respond concisely and directly.",
+    };
+  }
+  if (mode === "deep") {
+    const deepPredict = maxExecutionMs >= 240000 ? 1280 : 720;
+    return {
+      mode: "deep",
+      think: true,
+      numPredict: deepPredict,
+      instruction: "Reason systematically but concisely inside internal thinking (under 110 words), then immediately write a complete, structured, verified response.",
+    };
+  }
+  return {
+    mode: "standard",
+    think: true,
+    numPredict: 680,
+    instruction: "Keep internal thinking very brief (2-3 short sentences, under 45 words), then give the full, complete, well-structured answer without cutting off.",
+  };
+}
+
+export function mergeContinuationText(existingPartial: string, appended: string): string {
+  const base = String(existingPartial || "");
+  const next = String(appended || "");
+  if (!base.trim()) return next;
+  if (!next.trim()) return base;
+
+  // Trim exact character suffix/prefix overlap (handles repeated trailing phrase or broken table/equation start).
+  const maxOverlap = Math.min(base.length, next.length, 240);
+  let overlapLen = 0;
+  for (let len = maxOverlap; len >= 12; len--) {
+    if (base.slice(-len) === next.slice(0, len)) {
+      overlapLen = len;
+      break;
+    }
+  }
+  let cleanNext = overlapLen > 0 ? next.slice(overlapLen) : next;
+
+  // Also strip repeated trailing full line or duplicate markdown table header line if Ollama restarted the current block.
+  const baseLines = base.trimEnd().split(/\r?\n/);
+  const lastBaseLine = baseLines[baseLines.length - 1]?.trim();
+  const nextLines = cleanNext.replace(/^\r?\n+/, "").split(/\r?\n/);
+  if (lastBaseLine && lastBaseLine.length >= 8 && nextLines[0]?.trim() === lastBaseLine) {
+    cleanNext = nextLines.slice(1).join("\n");
+  }
+  if (!cleanNext) return base;
+
+  const baseEndsNewline = /[\r\n]$/.test(base);
+  const baseEndsWordOrPunct = /[A-Za-z0-9\\})*_`|]$/.test(base);
+  const nextStartsSpaceOrNewline = /^[\s\r\n.,;:!?)]/.test(cleanNext);
+  if (!baseEndsNewline && baseEndsWordOrPunct && !nextStartsSpaceOrNewline && /^\s*[|#-]\s/.test(cleanNext)) {
+    return base + "\n" + cleanNext;
+  }
+  return base + cleanNext;
+}
+
+export function buildContinueMessages(
+  systemPrompt: string,
+  referenceContent: string | null,
+  history: Array<{ role: string; content: string }>,
+  existingPartial: string,
+  numCtx: number,
+): Array<{ role: string; content: string }> {
+  const tail = existingPartial.length > 1400 ? existingPartial.slice(-1400) : existingPartial;
+  const continueSystem = [
+    systemPrompt,
+    "Continuation mode (application-level continuation; Ollama does not resume raw KV cache): continue your immediately preceding incomplete assistant answer cleanly from the exact last character.",
+    "Do NOT repeat greetings, introductions, previously stated steps, or earlier Markdown table headers. Complete any open equation, sentence, code block, or table, then finish the remaining answer.",
+  ].join(" ");
+  const boundedHistory = history.slice(-6);
+  const trimmed = trimMessagesToContextBudget(continueSystem, referenceContent, boundedHistory, numCtx, tail.length + 200);
+  trimmed.push({ role: "assistant", content: tail });
+  trimmed.push({
+    role: "user",
+    content: "Continue seamlessly from the exact character where your previous message stopped without repeating any earlier text.",
+  });
+  return trimmed;
+}
+
+function isNgrokOfflineBody(bodyText: string): boolean {
+  return /ERR_NGROK_|ngrok|tunnel .* not found|<!doctype html|<html/i.test(bodyText);
+}
+
+export async function classifyHttpError(res: Response): Promise<OllamaError> {
+  const body = await res.text().catch(() => "");
+  if (res.status === 401 || res.status === 403) {
+    return new OllamaError("auth_failed", 502, "Ollama tunnel authentication failed. Verify backend Basic Auth secrets.", false);
+  }
+  if (res.status === 429) {
+    return new OllamaError("busy", 429, "Ollama server is busy. Please retry shortly.", true);
+  }
+  if (isNgrokOfflineBody(body) || res.status === 502 || res.status === 503 || res.status === 504) {
+    return new OllamaError("tunnel_offline", 503, "Ollama tunnel is offline or reconnecting. Verify ngrok and Ollama are running.", true);
+  }
+  if (res.status === 404) {
+    return new OllamaError("model_unavailable", 404, "Requested Ollama model or endpoint was not found.", false);
+  }
+  return new OllamaError("ollama_error", 502, `Ollama returned HTTP ${res.status}.`, res.status >= 500);
+}
+
+export function classifyTransportError(err: unknown, timedOut: boolean): OllamaError {
+  if (err instanceof OllamaError) return err;
+  if (timedOut || (err instanceof DOMException && err.name === "AbortError")) {
+    return new OllamaError("timeout", 504, "Ollama request timed out (cold start or long inference). Please try again.", true);
+  }
+  return new OllamaError("tunnel_offline", 503, "Cannot reach the Ollama tunnel. Check that ngrok and Ollama are online.", true);
+}
+
+export interface ModelDiscovery {
+  online: boolean;
+  tunnel_status: "online" | "tunnel_offline" | "auth_failed" | "misconfigured" | "timeout" | "busy";
+  configured: boolean;
+  chat_models: string[];
+  all_models: string[];
+  loaded_models: string[];
+  ps_blocked?: boolean;
+  default_chat_model: string;
+  embedding_model: string;
+  embedding_available: boolean;
+  message?: string;
+}
+
+const blockedPsUrls = new Set<string>();
+
+function isEmbedOnlyModel(name: string): boolean {
+  return /embed|bge-|e5-|minilm/i.test(name);
+}
+
+export async function discoverModels(cfg: OllamaConfig): Promise<ModelDiscovery> {
+  if (!cfg.configured) {
+    return {
+      online: false,
+      tunnel_status: "misconfigured",
+      configured: false,
+      chat_models: [],
+      all_models: [],
+      loaded_models: [],
+      default_chat_model: cfg.chatModel,
+      embedding_model: cfg.embedModel,
+      embedding_available: false,
+      message: "Backend Ollama Basic Auth password secret is not configured.",
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), cfg.connectTimeoutMs);
+  let timedOut = false;
+  const onAbort = () => { timedOut = true; };
+  controller.signal.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const tagsRes = await fetch(`${cfg.baseUrl}/api/tags`, {
+      method: "GET",
+      headers: ollamaHeaders(cfg),
+      signal: controller.signal,
+    });
+    if (!tagsRes.ok) {
+      const err = await classifyHttpError(tagsRes);
+      const statusMap: Record<string, ModelDiscovery["tunnel_status"]> = {
+        auth_failed: "auth_failed",
+        busy: "busy",
+        timeout: "timeout",
+      };
+      return {
+        online: false,
+        tunnel_status: statusMap[err.code] ?? "tunnel_offline",
+        configured: true,
+        chat_models: [],
+        all_models: [],
+        loaded_models: [],
+        default_chat_model: cfg.chatModel,
+        embedding_model: cfg.embedModel,
+        embedding_available: false,
+        message: err.message,
+      };
+    }
+
+    const contentType = tagsRes.headers.get("content-type") || "";
+    const rawText = await tagsRes.text();
+    if (!contentType.includes("json") && isNgrokOfflineBody(rawText)) {
+      return {
+        online: false,
+        tunnel_status: "tunnel_offline",
+        configured: true,
+        chat_models: [],
+        all_models: [],
+        loaded_models: [],
+        default_chat_model: cfg.chatModel,
+        embedding_model: cfg.embedModel,
+        embedding_available: false,
+        message: "Ollama tunnel returned an ngrok error page.",
+      };
+    }
+
+    const parsed = JSON.parse(rawText);
+    const items = Array.isArray(parsed?.models) ? parsed.models : [];
+    const names = new Set<string>();
+    for (const item of items) {
+      const name = typeof item?.name === "string" ? item.name : typeof item?.model === "string" ? item.model : "";
+      if (name.length > 0 && name.length <= 256) names.add(name);
+    }
+    const allModels = [...names].sort((a, b) => a.localeCompare(b));
+    const chatCandidates = allModels.filter((n) => !isEmbedOnlyModel(n));
+    const chatModels = chatCandidates.length ? chatCandidates : allModels;
+    // Prefer configured default chat model first in list.
+    chatModels.sort((a, b) => {
+      if (a === cfg.chatModel) return -1;
+      if (b === cfg.chatModel) return 1;
+      return a.localeCompare(b);
+    });
+
+    // Best-effort /api/ps probe for warm/cold indicator; never treat 403/404 as offline.
+    let loadedModels: string[] = [];
+    let psBlocked = blockedPsUrls.has(cfg.baseUrl);
+    if (!psBlocked) {
+      try {
+        const psCtrl = new AbortController();
+        const psTimer = setTimeout(() => psCtrl.abort(), 3500);
+        try {
+          const psRes = await fetch(`${cfg.baseUrl}/api/ps`, {
+            method: "GET",
+            headers: ollamaHeaders(cfg),
+            signal: psCtrl.signal,
+          });
+          if (psRes.status === 403 || psRes.status === 404) {
+            psBlocked = true;
+            blockedPsUrls.add(cfg.baseUrl);
+          } else if (psRes.ok) {
+            const psData = await psRes.json();
+            if (Array.isArray(psData?.models)) {
+              loadedModels = psData.models
+                .map((m: Record<string, unknown>) => (typeof m?.name === "string" ? m.name : typeof m?.model === "string" ? m.model : ""))
+                .filter(Boolean);
+            }
+          }
+        } finally {
+          clearTimeout(psTimer);
+        }
+      } catch {
+        // Non-fatal; /api/tags already confirmed Ollama is online.
+      }
+    }
+
+    return {
+      online: true,
+      tunnel_status: "online",
+      configured: true,
+      chat_models: chatModels,
+      all_models: allModels,
+      loaded_models: loadedModels,
+      ps_blocked: psBlocked,
+      default_chat_model: cfg.chatModel,
+      embedding_model: cfg.embedModel,
+      embedding_available: allModels.includes(cfg.embedModel),
+    };
+  } catch (err) {
+    const classified = classifyTransportError(err, timedOut);
+    return {
+      online: false,
+      tunnel_status: classified.code === "timeout" ? "timeout" : "tunnel_offline",
+      configured: true,
+      chat_models: [],
+      all_models: [],
+      loaded_models: [],
+      default_chat_model: cfg.chatModel,
+      embedding_model: cfg.embedModel,
+      embedding_available: false,
+      message: classified.message,
+    };
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function embedTexts(
+  cfg: OllamaConfig,
+  inputs: string[],
+  externalSignal?: AbortSignal,
+): Promise<number[][]> {
+  if (!cfg.configured) {
+    throw new OllamaError("misconfigured", 500, "Backend Ollama Basic Auth password secret is not configured.", false);
+  }
+  if (!inputs.length) return [];
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, cfg.embedTimeoutMs);
+
+  const forwardAbort = () => controller.abort();
+  externalSignal?.addEventListener("abort", forwardAbort, { once: true });
+
+  try {
+    const res = await fetch(`${cfg.baseUrl}/api/embed`, {
+      method: "POST",
+      headers: ollamaHeaders(cfg),
+      body: JSON.stringify({
+        model: cfg.embedModel,
+        input: inputs.length === 1 ? inputs[0] : inputs,
+        keep_alive: "5m",
+        options: {
+          num_ctx: cfg.numCtx,
+          num_batch: cfg.numBatch,
+        },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw await classifyHttpError(res);
+
+    const data = await res.json();
+    const vectors: unknown = data?.embeddings;
+    if (!Array.isArray(vectors) || vectors.length !== inputs.length) {
+      throw new OllamaError("invalid_response", 502, "Ollama embedding response count mismatch.", false);
+    }
+    const validated: number[][] = [];
+    for (const vec of vectors) {
+      if (!Array.isArray(vec) || vec.length !== cfg.embedDimensions) {
+        throw new OllamaError(
+          "dimension_mismatch",
+          502,
+          `Expected ${cfg.embedDimensions}-dimensional embedding vector, received ${Array.isArray(vec) ? vec.length : "invalid"}.`,
+          false,
+        );
+      }
+      for (const n of vec) {
+        if (typeof n !== "number" || !Number.isFinite(n)) {
+          throw new OllamaError("invalid_response", 502, "Embedding vector contained non-finite values.", false);
+        }
+      }
+      validated.push(vec as number[]);
+    }
+    return validated;
+  } catch (err) {
+    throw classifyTransportError(err, timedOut);
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+export interface ChatMessage {
+  role: string;
+  content: string;
+  tool_calls?: Array<Record<string, unknown>>;
+  tool_name?: string;
+}
+
+export function trimMessagesToContextBudget(
+  systemPrompt: string,
+  referenceContent: string | null,
+  history: Array<{ role: string; content: string }>,
+  numCtx: number,
+  reserveChars = 0,
+): Array<{ role: string; content: string }> {
+  // Approximate character budget (~3 chars/token conservative safety margin inside num_ctx=2048).
+  const totalBudget = Math.max(2400, Math.floor(numCtx * 2.8) - Math.max(0, reserveChars));
+  let remaining = totalBudget - systemPrompt.length;
+  const messages: Array<{ role: string; content: string }> = [{ role: "system", content: systemPrompt }];
+
+  let refMsg: { role: string; content: string } | null = null;
+  if (referenceContent) {
+    const cappedRef = referenceContent.slice(0, Math.min(2200, Math.floor(remaining * 0.4)));
+    refMsg = { role: "user", content: cappedRef };
+    remaining -= cappedRef.length;
+  }
+
+  const kept: Array<{ role: string; content: string }> = [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i];
+    if (!msg || (msg.role !== "user" && msg.role !== "assistant") || typeof msg.content !== "string") continue;
+    if (msg.content.length > remaining && kept.length > 0) break;
+    const content = msg.content.length > remaining ? msg.content.slice(-Math.max(256, remaining)) : msg.content;
+    kept.push({ role: msg.role, content });
+    remaining -= content.length;
+    if (remaining <= 0) break;
+  }
+  kept.reverse();
+
+  if (refMsg) messages.push(refMsg);
+  messages.push(...kept);
+  return messages;
+}
+
+export async function isModelResident(
+  cfg: OllamaConfig,
+  model: string,
+  externalSignal?: AbortSignal,
+): Promise<boolean | null> {
+  if (!cfg.configured || !model || blockedPsUrls.has(cfg.baseUrl)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  const onAbort = () => controller.abort();
+  externalSignal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const res = await fetch(`${cfg.baseUrl}/api/ps`, {
+      method: "GET",
+      headers: ollamaHeaders(cfg),
+      signal: controller.signal,
+    });
+    if (res.status === 403 || res.status === 404) {
+      blockedPsUrls.add(cfg.baseUrl);
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || !Array.isArray(data.models)) return null;
+    const target = model.toLowerCase();
+    return data.models.some((m: Record<string, unknown>) => {
+      const name = String(m?.name || m?.model || "").toLowerCase();
+      return name === target || name === `${target}:latest` || name.replace(/:latest$/, "") === target.replace(/:latest$/, "");
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export interface StreamCallbacks {
+  onThinking?: (timing: { firstThinkingMs: number }) => void;
+  onThinkingActivity?: (thinkingChars: number) => void;
+  onGenerating?: (timing: { firstAnswerMs: number; thinkingMs: number | null }) => void;
+  onDelta: (text: string) => void;
+  onStats?: (stats: Record<string, number>) => void;
+}
+
+export interface StreamChatResult {
+  content: string;
+  thinkingChars: number;
+  toolCalls: Array<Record<string, unknown>>;
+  stats: Record<string, number | string | boolean>;
+  ttftMs: number | null;
+  firstThinkingMs: number | null;
+  firstAnswerMs: number | null;
+  thinkingMs: number | null;
+  answerMs: number | null;
+  generationMs: number;
+  doneReason: string;
+  truncated: boolean;
+  lastEventType: string;
+  terminationReason: string;
+}
+
+type TimeoutReason = "cold_start_timeout" | "stream_idle_timeout" | "edge_budget_exceeded" | null;
+
+export async function streamOllamaChat(
+  cfg: OllamaConfig,
+  params: {
+    model: string;
+    messages: ChatMessage[];
+    mode: ResponseMode;
+    tools?: Record<string, unknown>[];
+    format?: Record<string, unknown>;
+    think?: boolean;
+    numPredict?: number;
+    bufferContent?: boolean;
+    deadlineMs?: number;
+  },
+  callbacks: StreamCallbacks,
+  externalSignal: AbortSignal,
+): Promise<StreamChatResult> {
+  if (!cfg.configured) {
+    throw new OllamaError("misconfigured", 500, "Backend Ollama Basic Auth password secret is not configured.", false);
+  }
+  const effectiveMaxExec = Math.max(15000, params.deadlineMs ?? cfg.maxExecutionMs);
+  const modeCfg = resolveModeConfig(params.mode, cfg.maxExecutionMs);
+  const effectiveThink = params.think !== undefined ? params.think : modeCfg.think;
+  const effectiveNumPredict = params.numPredict !== undefined ? params.numPredict : modeCfg.numPredict;
+  const controller = new AbortController();
+  let timeoutReason: TimeoutReason = null;
+  let streamStarted = false;
+
+  const abortWithReason = (reason: Exclude<TimeoutReason, null>) => {
+    if (!timeoutReason) timeoutReason = reason;
+    controller.abort();
+  };
+
+  // Separate timeout 1: Total execution deadline inside Edge Function budget.
+  const maxExecTimer = setTimeout(() => abortWithReason("edge_budget_exceeded"), effectiveMaxExec);
+
+  // Separate timeout 2: Initial HTTP headers / cold model loading wait before streaming begins.
+  let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+    () => abortWithReason("cold_start_timeout"),
+    Math.min(cfg.coldStartTimeoutMs, effectiveMaxExec),
+  );
+
+  // Separate timeout 3: Per-chunk stream inactivity (O(1) timestamp touch, single interval check).
+  let lastStreamActivityAt = performance.now();
+  const idleCheckIntervalMs = Math.max(25, Math.min(2000, Math.floor(cfg.streamIdleTimeoutMs / 4)));
+  let idleTimer: ReturnType<typeof setInterval> | null = null;
+  const startIdleWatch = () => {
+    lastStreamActivityAt = performance.now();
+    if (!idleTimer) {
+      idleTimer = setInterval(() => {
+        if (performance.now() - lastStreamActivityAt >= cfg.streamIdleTimeoutMs) {
+          abortWithReason("stream_idle_timeout");
+        }
+      }, idleCheckIntervalMs);
+    }
+  };
+  const touchStreamIdle = () => {
+    lastStreamActivityAt = performance.now();
+  };
+
+  const forwardAbort = () => controller.abort();
+  if (externalSignal.aborted) {
+    clearTimeout(maxExecTimer);
+    if (connectTimer) clearTimeout(connectTimer);
+    throw new OllamaError("cancelled", 499, "Generation cancelled.", false);
+  }
+  externalSignal.addEventListener("abort", forwardAbort, { once: true });
+
+  const requestStartedAt = performance.now();
+  let ttftMs: number | null = null;
+  let firstThinkingAt: number | null = null;
+  let firstThinkingMs: number | null = null;
+  let firstAnswerAt: number | null = null;
+  let firstAnswerMs: number | null = null;
+  let measuredThinkingMs: number | null = null;
+  let thinkingChars = 0;
+  const contentParts: string[] = [];
+  const toolCalls: Array<Record<string, unknown>> = [];
+  let finalStats: Record<string, number | string | boolean> = {};
+  let lastEventType = "headers";
+  let lastEventAtMs: number | null = null;
+  let observedDoneReason: string | null = null;
+
+  const attachPartial = (err: OllamaError): OllamaError => {
+    const partial = contentParts.join("");
+    if (partial.length > 0) err.partialContent = partial;
+    const partialStats: Record<string, number | string | boolean> = {
+      ...(Object.keys(finalStats).length > 0 ? finalStats : {}),
+      last_event_type: lastEventType,
+      termination_reason: err.code === "edge_budget_timeout" ? "edge_budget_exceeded" : err.code,
+    };
+    if (lastEventAtMs !== null) partialStats.last_event_ms = lastEventAtMs;
+    if (observedDoneReason) partialStats.done_reason = observedDoneReason;
+    if (firstThinkingMs !== null) partialStats.first_thinking_ms = firstThinkingMs;
+    if (firstAnswerMs !== null) partialStats.first_answer_ms = firstAnswerMs;
+    if (measuredThinkingMs !== null) partialStats.thinking_ms = measuredThinkingMs;
+    err.partialStats = partialStats as Record<string, number>;
+    return err;
+  };
+
+  const makeTimeoutError = (reason: Exclude<TimeoutReason, null>): OllamaError => {
+    const hasPartial = contentParts.length > 0;
+    const tagStats = (err: OllamaError): OllamaError => {
+      const attached = attachPartial(err);
+      attached.partialStats = {
+        ...(attached.partialStats || {}),
+        termination_reason: reason as unknown as number,
+      };
+      return attached;
+    };
+    if (reason === "edge_budget_exceeded") {
+      return tagStats(
+        new OllamaError(
+          "timeout",
+          504,
+          hasPartial
+            ? "Reached the Edge Function execution limit while streaming. Partial answer preserved â€” click Continue response or Retry."
+            : "Reasoning exceeded the Edge Function execution limit (150s ceiling). Retry for automatic adjustment or ask a more focused question.",
+          true,
+        ),
+      );
+    }
+    if (reason === "stream_idle_timeout") {
+      return tagStats(
+        new OllamaError(
+          "timeout",
+          504,
+          hasPartial
+            ? "Ollama paused mid-stream. Partial answer preserved â€” click Continue response or Retry."
+            : "Ollama became inactive before completing a response. Please retry.",
+          true,
+        ),
+      );
+    }
+    return tagStats(
+      new OllamaError(
+        "timeout",
+        504,
+        "Timed out waiting for Ollama model warm-up / cold start. Please retry now that the model is loading.",
+        true,
+      ),
+    );
+  };
+
+  try {
+    const reqBody: Record<string, unknown> = {
+      model: params.model,
+      messages: params.messages,
+      stream: true,
+      think: effectiveThink,
+      keep_alive: cfg.keepAlive,
+      options: {
+        num_gpu: cfg.numGpu,
+        num_ctx: cfg.numCtx,
+        num_batch: cfg.numBatch,
+        num_predict: effectiveNumPredict,
+      },
+    };
+    if (params.tools && params.tools.length > 0) {
+      reqBody.tools = params.tools;
+    }
+    if (params.format) {
+      reqBody.format = params.format;
+    }
+
+    const res = await fetch(`${cfg.baseUrl}/api/chat`, {
+      method: "POST",
+      headers: ollamaHeaders(cfg),
+      body: JSON.stringify(reqBody),
+      signal: controller.signal,
+    });
+
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+
+    if (!res.ok) throw await classifyHttpError(res);
+    if (!res.body) throw new OllamaError("invalid_response", 502, "Ollama returned an empty stream.", true);
+
+    streamStarted = true;
+    startIdleWatch();
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let thinkingSignaled = false;
+    let generatingSignaled = false;
+    let totalChars = 0;
+
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (!line) return false;
+      let event: Record<string, unknown>;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        if (isNgrokOfflineBody(line)) {
+          throw attachPartial(new OllamaError("tunnel_offline", 503, "Ngrok tunnel disconnected mid-stream.", true));
+        }
+        throw attachPartial(new OllamaError("invalid_response", 502, "Invalid JSON chunk received from Ollama.", false));
+      }
+
+      if (event.error) {
+        throw attachPartial(new OllamaError("ollama_error", 502, `Ollama reported an error: ${String(event.error)}`, false));
+      }
+
+      const msg = (event.message && typeof event.message === "object") ? event.message as Record<string, unknown> : {};
+      if (typeof msg.thinking === "string" && msg.thinking.length > 0) {
+        // Treat thinking chunks strictly as active inference, resetting stream idle timeout cleanly.
+        touchStreamIdle();
+        thinkingChars += msg.thinking.length;
+        const now = performance.now();
+        lastEventType = "thinking";
+        lastEventAtMs = Math.round(now - requestStartedAt);
+        if (firstThinkingAt === null) {
+          firstThinkingAt = now;
+          firstThinkingMs = Math.round(now - requestStartedAt);
+        }
+        if (ttftMs === null) ttftMs = Math.round(now - requestStartedAt);
+        if (!thinkingSignaled && !generatingSignaled) {
+          thinkingSignaled = true;
+          callbacks.onThinking?.({ firstThinkingMs: firstThinkingMs! });
+        }
+        callbacks.onThinkingActivity?.(thinkingChars);
+      }
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        touchStreamIdle();
+        const now = performance.now();
+        lastEventType = "tool_calls";
+        lastEventAtMs = Math.round(now - requestStartedAt);
+        if (firstAnswerAt === null) {
+          firstAnswerAt = now;
+          firstAnswerMs = Math.round(now - requestStartedAt);
+          if (firstThinkingAt !== null && measuredThinkingMs === null) {
+            measuredThinkingMs = Math.max(0, Math.round(now - firstThinkingAt));
+          }
+        }
+        if (ttftMs === null) ttftMs = Math.round(now - requestStartedAt);
+        for (const tc of msg.tool_calls) {
+          if (tc && typeof tc === "object") toolCalls.push(tc as Record<string, unknown>);
+        }
+      }
+      if (typeof msg.content === "string" && msg.content.length > 0) {
+        touchStreamIdle();
+        const now = performance.now();
+        lastEventType = "content";
+        lastEventAtMs = Math.round(now - requestStartedAt);
+        if (firstAnswerAt === null) {
+          firstAnswerAt = now;
+          firstAnswerMs = Math.round(now - requestStartedAt);
+          if (firstThinkingAt !== null && measuredThinkingMs === null) {
+            measuredThinkingMs = Math.max(0, Math.round(now - firstThinkingAt));
+          }
+        }
+        if (ttftMs === null) ttftMs = Math.round(now - requestStartedAt);
+        if (!generatingSignaled) {
+          generatingSignaled = true;
+          if (!params.bufferContent) {
+            callbacks.onGenerating?.({ firstAnswerMs: firstAnswerMs!, thinkingMs: measuredThinkingMs });
+          }
+        }
+        totalChars += msg.content.length;
+        if (totalChars > 131072) {
+          throw attachPartial(new OllamaError("response_limit", 413, "Model response exceeded 128 KB limit.", false));
+        }
+        contentParts.push(msg.content);
+        if (!params.bufferContent) callbacks.onDelta(msg.content);
+      }
+      if (event.done === true) {
+        const now = performance.now();
+        lastEventType = "done";
+        lastEventAtMs = Math.round(now - requestStartedAt);
+        if (firstThinkingAt !== null && measuredThinkingMs === null) {
+          measuredThinkingMs = Math.max(0, Math.round(now - firstThinkingAt));
+        }
+        const answerMs = firstAnswerAt !== null ? Math.max(0, Math.round(now - firstAnswerAt)) : null;
+        observedDoneReason = typeof event.done_reason === "string" && event.done_reason.trim()
+          ? event.done_reason.trim()
+          : "stop";
+        const isTruncated = observedDoneReason === "length";
+        const stats: Record<string, number | string | boolean> = {
+          done_reason: observedDoneReason,
+          truncated: isTruncated,
+          last_event_type: "done",
+          last_event_ms: lastEventAtMs,
+          termination_reason: isTruncated ? "token_budget_exhausted" : "completed",
+        };
+        for (const key of ["eval_count", "eval_duration", "total_duration", "load_duration", "prompt_eval_count", "prompt_eval_duration"]) {
+          const val = event[key];
+          if (typeof val === "number" && Number.isFinite(val) && val >= 0 && val <= 1e15) {
+            stats[key] = val;
+          }
+        }
+        if (typeof stats.eval_count === "number" && typeof stats.eval_duration === "number" && stats.eval_duration > 0) {
+          stats.tokens_per_sec = Number((stats.eval_count / (stats.eval_duration / 1e9)).toFixed(2));
+        }
+        if (ttftMs !== null) stats.ttft_ms = ttftMs;
+        if (firstThinkingMs !== null) stats.first_thinking_ms = firstThinkingMs;
+        if (firstAnswerMs !== null) stats.first_answer_ms = firstAnswerMs;
+        if (measuredThinkingMs !== null) stats.thinking_ms = measuredThinkingMs;
+        if (answerMs !== null) stats.answer_ms = answerMs;
+        finalStats = stats;
+        callbacks.onStats?.(stats as Record<string, number>);
+        return true;
+      }
+      return false;
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        touchStreamIdle();
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > 1_000_000) {
+          throw attachPartial(new OllamaError("response_limit", 502, "Oversized NDJSON line from Ollama.", false));
+        }
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (processLine(line)) {
+            const answerMs = firstAnswerAt !== null ? Math.max(0, Math.round(performance.now() - firstAnswerAt)) : null;
+            const resolvedDone = observedDoneReason || "stop";
+            return {
+              content: contentParts.join(""),
+              thinkingChars,
+              toolCalls,
+              stats: finalStats,
+              ttftMs,
+              firstThinkingMs,
+              firstAnswerMs,
+              thinkingMs: measuredThinkingMs,
+              answerMs,
+              generationMs: Math.round(performance.now() - requestStartedAt),
+              doneReason: resolvedDone,
+              truncated: resolvedDone === "length",
+              lastEventType,
+              terminationReason: resolvedDone === "length" ? "token_budget_exhausted" : "completed",
+            };
+          }
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim() && processLine(buffer)) {
+        const answerMs = firstAnswerAt !== null ? Math.max(0, Math.round(performance.now() - firstAnswerAt)) : null;
+        const resolvedDone = observedDoneReason || "stop";
+        return {
+          content: contentParts.join(""),
+          thinkingChars,
+          toolCalls,
+          stats: finalStats,
+          ttftMs,
+          firstThinkingMs,
+          firstAnswerMs,
+          thinkingMs: measuredThinkingMs,
+          answerMs,
+          generationMs: Math.round(performance.now() - requestStartedAt),
+          doneReason: resolvedDone,
+          truncated: resolvedDone === "length",
+          lastEventType,
+          terminationReason: resolvedDone === "length" ? "token_budget_exhausted" : "completed",
+        };
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+
+    if (timeoutReason) {
+      throw makeTimeoutError(timeoutReason);
+    }
+    if (externalSignal.aborted) {
+      throw attachPartial(new OllamaError("cancelled", 499, "Generation cancelled.", false));
+    }
+    throw attachPartial(new OllamaError("stream_interrupted", 502, "Ollama stream ended before completion.", true));
+  } catch (err) {
+    if (timeoutReason) {
+      throw makeTimeoutError(timeoutReason);
+    }
+    if (externalSignal.aborted) {
+      throw attachPartial(new OllamaError("cancelled", 499, "Generation cancelled.", false));
+    }
+    if (err instanceof OllamaError) {
+      throw attachPartial(err);
+    }
+    if (streamStarted) {
+      throw attachPartial(
+        new OllamaError(
+          "stream_interrupted",
+          502,
+          contentParts.length > 0
+            ? "Connection interrupted mid-stream. Partial answer preserved â€” click Retry to continue."
+            : "Connection interrupted while streaming from Ollama. Please retry.",
+          true,
+        ),
+      );
+    }
+    throw classifyTransportError(err, false);
+  } finally {
+    clearTimeout(maxExecTimer);
+    if (connectTimer) clearTimeout(connectTimer);
+    if (idleTimer) clearInterval(idleTimer);
+    externalSignal.removeEventListener("abort", forwardAbort);
+  }
+}
+
+===== supabase/functions/workspace/capabilities.ts =====
+export type CapabilityAvailability = "available" | "partial" | "planned" | "unavailable";
+
+export interface CapabilityDescriptor {
+  id: string;
+  name: string;
+  category: "core" | "tools" | "media" | "workspace" | "account";
+  description: string;
+  provider: string;
+  permissions: string;
+  enabled: boolean;
+  status: CapabilityAvailability;
+  limits: string;
+  failureBehavior: string;
+}
+
+export const CAPABILITY_REGISTRY: CapabilityDescriptor[] = [
+  {
+    id: "chat",
+    name: "TFM-8B Chat",
+    category: "core",
+    description: "Streamed conversational, mathematical, programming, and structured responses powered by TFM-8B via local Ollama.",
+    provider: "ollama (tfm-8b:latest)",
+    permissions: "Authenticated user",
+    enabled: true,
+    status: "available",
+    limits: "2,048 context tokens; 1 concurrent inference request; 12 requests/min",
+    failureBehavior: "Preserves partial answers and releases the inference slot for safe retry.",
+  },
+  {
+    id: "thinking_effort",
+    name: "Thinking-Effort Selector",
+    category: "core",
+    description: "Select Auto intelligent routing or manually override effort between Fast (no thinking), Standard, and Deep reasoning budgets.",
+    provider: "Application router + TFM-8B think toggle",
+    permissions: "Authenticated user",
+    enabled: true,
+    status: "available",
+    limits: "TFM-8B supports boolean thinking + bounded token budgets (480 / 680 / 720)",
+    failureBehavior: "Auto falls back to Standard when routing confidence is low or after timeout.",
+  },
+  {
+    id: "temporary_chat",
+    name: "Temporary Chat",
+    category: "core",
+    description: "In-memory private session whose messages are never written to conversations, messages, or saved memories.",
+    provider: "Edge transient runtime",
+    permissions: "Authenticated user",
+    enabled: true,
+    status: "available",
+    limits: "Up to 24 in-memory turns per session; clears on exit or page reload; rate-limit counters still apply",
+    failureBehavior: "Aborts stream cleanly without saving conversation records.",
+  },
+  {
+    id: "personalization",
+    name: "Personalized / Unpersonalized Modes",
+    category: "account",
+    description: "Control whether responses include saved memories, display name greeting, and custom workspace instructions.",
+    provider: "Supabase RLS + user_preferences",
+    permissions: "Owner-scoped",
+    enabled: true,
+    status: "available",
+    limits: "500 saved memories max; 2,000-character custom instructions limit",
+    failureBehavior: "Unpersonalized requests strip all memory and profile instruction injections.",
+  },
+  {
+    id: "file_upload",
+    name: "Upload & Index Documents",
+    category: "tools",
+    description: "Upload UTF-8 text/code inline (up to 48 KB) or PDF, DOCX, TXT, MD, CSV, JSON, and source files (up to 5 MiB) for Nomic Embed indexing.",
+    provider: "Supabase Storage + nomic-embed-text:latest",
+    permissions: "Private owner-isolated bucket (workspace-files)",
+    enabled: true,
+    status: "available",
+    limits: "40 attachments max per workspace; 5 MiB per file; 768-dim vectors",
+    failureBehavior: "Failed indexing saves diagnostic error details and supports safe one-click retry.",
+  },
+  {
+    id: "library",
+    name: "Document & Artifact Library",
+    category: "workspace",
+    description: "Search, filter, preview, download, attach, or delete uploaded documents and generated PDFs.",
+    provider: "Supabase PostgreSQL + Private Storage",
+    permissions: "Owner-scoped RLS",
+    enabled: true,
+    status: "available",
+    limits: "40 uploaded documents; 100 generated artifacts (50 MiB total)",
+    failureBehavior: "Cross-user access returns 404; storage deletions remain transactional.",
+  },
+  {
+    id: "projects",
+    name: "Work in a Project",
+    category: "workspace",
+    description: "Organize conversations and work deliverables under project folders persisted in PostgreSQL.",
+    provider: "Supabase PostgreSQL (public.projects)",
+    permissions: "Owner-scoped RLS",
+    enabled: true,
+    status: "available",
+    limits: "100 projects per user",
+    failureBehavior: "Deleting a project detaches its conversations cleanly rather than deleting history.",
+  },
+  {
+    id: "work_mode",
+    name: "Structured Work Mode",
+    category: "workspace",
+    description: "Interactive user-controlled step-by-step workspace for structured plans, project analysis, and document deliverables.",
+    provider: "Browser controller + workspace_tasks table + TFM-8B",
+    permissions: "Owner-scoped RLS",
+    enabled: true,
+    status: "partial",
+    limits: "200 saved tasks; executes interactively while connected (not an autonomous cloud daemon)",
+    failureBehavior: "Steps can be paused, resumed, retried, or cancelled individually.",
+  },
+  {
+    id: "generate_pdf",
+    name: "Generate PDF Document",
+    category: "tools",
+    description: "Create downloadable multi-page Unicode (English and Tamil) PDFs with headings, lists, math blocks, code, and tables.",
+    provider: "Registered backend generate_pdf tool (PDFKit)",
+    permissions: "Private owner-isolated bucket (workspace-artifacts)",
+    enabled: true,
+    status: "available",
+    limits: "10 MiB per PDF; 100 artifacts / 50 MiB total workspace quota",
+    failureBehavior: "Rejects invalid arguments and removes partial objects on quota/upload error.",
+  },
+  {
+    id: "generate_other_formats",
+    name: "DOCX / XLSX / PPTX / CSV / MD Generators",
+    category: "tools",
+    description: "Additional document export formats defined in the tool registry schema.",
+    provider: "Tool registry (planned)",
+    permissions: "Authenticated user",
+    enabled: false,
+    status: "planned",
+    limits: "Not yet implemented in backend",
+    failureBehavior: "Disabled in menu; assistant discloses format unavailability instead of faking links.",
+  },
+  {
+    id: "deep_research",
+    name: "Workspace Research (Local Corpus)",
+    category: "tools",
+    description: "Multi-step synthesis across your indexed workspace documents, project context, and permitted memories.",
+    provider: "TFM-8B + Nomic Embed RAG (no external web access)",
+    permissions: "Owner-scoped RLS",
+    enabled: true,
+    status: "partial",
+    limits: "Searches private workspace documents/memories only â€” does not access live internet sources",
+    failureBehavior: "Discloses lack of live web search and falls back to full-text chunk matching if needed.",
+  },
+  {
+    id: "sketch",
+    name: "Sketch Pad",
+    category: "media",
+    description: "Draw diagrams or notes in an interactive canvas and save as PNG to your private workspace library.",
+    provider: "Browser HTML5 Canvas + workspace-files bucket",
+    permissions: "Owner-isolated storage",
+    enabled: true,
+    status: "partial",
+    limits: "TFM-8B is text-only and cannot visually interpret pixel imagery; sketches store for reference/sharing",
+    failureBehavior: "Requires explicit Save before leaving modal.",
+  },
+  {
+    id: "voice_dictation",
+    name: "Voice Dictation (Speech-to-Text)",
+    category: "media",
+    description: "Browser microphone speech recognition inserting editable draft text into the composer.",
+    provider: "Browser Web Speech API (when supported)",
+    permissions: "Browser microphone permission (opt-in)",
+    enabled: true,
+    status: "partial",
+    limits: "Availability depends on host browser support; never auto-sends without confirmation",
+    failureBehavior: "Disables button gracefully when browser lacks SpeechRecognition API or permission.",
+  },
+  {
+    id: "web_search",
+    name: "Web Search",
+    category: "tools",
+    description: "Live external internet search and source citation retrieval.",
+    provider: "Unconfigured (no authorized search provider)",
+    permissions: "N/A",
+    enabled: false,
+    status: "unavailable",
+    limits: "Disabled â€” offline/private tunnel environment without external search API",
+    failureBehavior: "Disabled in UI with explicit disclosure; model instructed never to fabricate web lookups.",
+  },
+  {
+    id: "create_image",
+    name: "Create Image",
+    category: "media",
+    description: "AI image generation from text prompts.",
+    provider: "Unconfigured (TFM-8B is text-only)",
+    permissions: "N/A",
+    enabled: false,
+    status: "unavailable",
+    limits: "No diffusion or image-generation model configured in Ollama",
+    failureBehavior: "Disabled in UI with explicit disclosure; model will not pretend to generate images.",
+  },
+  {
+    id: "live_voice",
+    name: "Live Voice Conversation",
+    category: "media",
+    description: "Real-time bidirectional speech conversation with TTS/STS.",
+    provider: "Unconfigured",
+    permissions: "N/A",
+    enabled: false,
+    status: "unavailable",
+    limits: "No server-side STT/TTS pipeline configured",
+    failureBehavior: "Hidden/disabled in composer rather than rendering a dead waveform button.",
+  },
+  {
+    id: "team_management",
+    name: "Team Management & Billing",
+    category: "account",
+    description: "Multi-seat organization invites, role administration, and workspace credit billing.",
+    provider: "Unconfigured (single-owner workspace schema)",
+    permissions: "N/A",
+    enabled: false,
+    status: "unavailable",
+    limits: "Single-owner RLS workspace only",
+    failureBehavior: "Team-management actions omitted from UI rather than mocked.",
+  },
+];
+
+export function listPublicCapabilities(): CapabilityDescriptor[] {
+  return CAPABILITY_REGISTRY.map((c) => ({ ...c }));
+}
+
+===== supabase/functions/workspace/documents.ts =====
+const TEXT_EXTENSIONS = new Set([
+  ".txt", ".csv", ".json", ".md", ".py", ".js", ".ts",
+  ".html", ".css", ".sql", ".java", ".cpp", ".c", ".rs", ".go",
+]);
+
+function getExtension(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? name.slice(dot).toLowerCase() : "";
+}
+
+function decodeXmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number.parseInt(n, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCodePoint(Number.parseInt(n, 16)));
+}
+
+export async function extractDocumentText(name: string, bytes: Uint8Array): Promise<string> {
+  if (bytes.byteLength === 0 || bytes.byteLength > 5_242_880) {
+    throw new Error("Document must be between 1 byte and 5 MiB.");
+  }
+
+  const ext = getExtension(name);
+  let text = "";
+
+  if (TEXT_EXTENSIONS.has(ext)) {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    if (ext === ".json") JSON.parse(text);
+  } else if (ext === ".docx") {
+    const { default: JSZip } = await import("npm:jszip@3.10.1");
+    const zip = await JSZip.loadAsync(bytes);
+    const entries = Object.values(zip.files);
+    if (entries.length > 2048) throw new Error("Expanded document has too many entries.");
+    const docFile = zip.file("word/document.xml");
+    if (!docFile) throw new Error("Invalid DOCX archive.");
+    const xml = await docFile.async("string");
+    if (xml.length > 16_000_000) throw new Error("Expanded document too large.");
+    text = decodeXmlEntities(
+      xml
+        .replace(/<\/w:p>/g, "\n")
+        .replace(/<w:tab\/>/g, "\t")
+        .replace(/<w:br[^>]*\/>/g, "\n")
+        .replace(/<[^>]+>/g, ""),
+    );
+  } else if (ext === ".pdf") {
+    const header = new TextDecoder("ascii").decode(bytes.subarray(0, 5));
+    if (header !== "%PDF-") throw new Error("Invalid PDF file.");
+    const { extractText } = await import("npm:unpdf@0.12.1");
+    const result = await extractText(bytes, { mergePages: true });
+    text = typeof result?.text === "string" ? result.text : Array.isArray(result?.text) ? result.text.join("\n") : "";
+  } else {
+    throw new Error("Unsupported document format.");
+  }
+
+  if (!text.trim() || text.includes("\x00") || text.length > 250_000) {
+    throw new Error("Extracted document text is empty, binary, or exceeds 250,000 characters.");
+  }
+  return text;
+}
+
+export function chunkDocumentText(text: string): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += 1200) {
+    const chunk = text.slice(i, i + 1350);
+    if (chunk.trim()) chunks.push(chunk);
+    if (chunks.length >= 256) break;
+  }
+  if (!chunks.length) throw new Error("Document produced no text chunks.");
+  return chunks;
+}
+
+===== package.json =====
+{
+  "name": "ai-chat-workspace",
+  "version": "1.0.0",
+  "description": "Supabase AI chat workspace with a paired local Ollama worker",
+  "scripts": {
+    "test": "node --test tests/markdown.test.js tests/database.test.mjs tests/router.test.mjs tests/frontend_ui.test.mjs tests/tools.test.mjs tests/streaming_resilience.test.mjs",
+    "build": "node scripts/build.mjs",
+    "db-test": "node --test tests/database.test.mjs"
+  },
+  "type": "commonjs",
+  "private": true,
+  "dependencies": {
+    "@expo-google-fonts/noto-sans-tamil": "0.4.3",
+    "@supabase/supabase-js": "2.120.0",
+    "dejavu-fonts-ttf": "2.37.3",
+    "katex": "0.19.1",
+    "pdfkit": "0.21.0",
+    "prismjs": "1.30.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@electric-sql/pglite-pgvector": "0.1.3",
+    "esbuild": "0.28.2",
+    "pdfjs-dist": "5.4.149",
+    "supabase": "3.5.0"
+  }
+}
+
+===== BACKEND ROUTING =====
+
+  supabase\functions\workspace\index.ts:1:import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.120.0";
+  supabase\functions\workspace\index.ts:2:import { chunkDocumentText, extractDocumentText } from "./documents.ts";
+> supabase\functions\workspace\index.ts:3:import { routeReasoning } from "./router.ts";
+  supabase\functions\workspace\index.ts:4:import {
+  supabase\functions\workspace\index.ts:5:  analyzeToolRequest,
+  supabase\functions\workspace\index.ts:6:  buildToolSystemInstruction,
+  supabase\functions\workspace\index.ts:7:  executeRegisteredTool,
+  supabase\functions\workspace\index.ts:8:  extractToolCallsFromModelOutput,
+> supabase\functions\workspace\index.ts:9:  listEnabledOllamaTools,
+  supabase\functions\workspace\index.ts:10:  TOOL_REGISTRY,
+  supabase\functions\workspace\index.ts:11:  ToolValidationError,
+  supabase\functions\workspace\index.ts:12:} from "./tools.ts";
+  supabase\functions\workspace\index.ts:13:import {
+  supabase\functions\workspace\index.ts:14:  buildContinueMessages,
+  supabase\functions\workspace\index.ts:15:  discoverModels,
+  supabase\functions\workspace\index.ts:16:  embedTexts,
+> supabase\functions\workspace\index.ts:17:  loadOllamaConfig,
+  supabase\functions\workspace\index.ts:18:  mergeContinuationText,
+> supabase\functions\workspace\index.ts:19:  OllamaError,
+  supabase\functions\workspace\index.ts:20:  resolveModeConfig,
+> supabase\functions\workspace\index.ts:21:  streamOllamaChat,
+  supabase\functions\workspace\index.ts:22:  trimMessagesToContextBudget,
+  supabase\functions\workspace\index.ts:23:  type ChatMessage,
+> supabase\functions\workspace\index.ts:24:  type OllamaConfig,
+  supabase\functions\workspace\index.ts:25:  type ResponseMode,
+> supabase\functions\workspace\index.ts:26:} from "./ollama.ts";
+  supabase\functions\workspace\index.ts:27:
+  supabase\functions\workspace\index.ts:28:const headers: Record<string, string> = {
+  supabase\functions\workspace\index.ts:29:  "Access-Control-Allow-Origin": "*",
+  supabase\functions\workspace\index.ts:30:  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+  supabase\functions\workspace\index.ts:31:  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  supabase\functions\workspace\index.ts:100:
+  supabase\functions\workspace\index.ts:101:  while (true) {
+  supabase\functions\workspace\index.ts:102:    if (signal?.aborted) {
+> supabase\functions\workspace\index.ts:103:      throw new OllamaError("cancelled", 499, "Request cancelled.", false);
+  supabase\functions\workspace\index.ts:104:    }
+> supabase\functions\workspace\index.ts:105:    const { data, error } = await db.rpc("direct_acquire_slot", {
+  supabase\functions\workspace\index.ts:106:      slot_kind: kind,
+  supabase\functions\workspace\index.ts:107:      slot_job: null,
+  supabase\functions\workspace\index.ts:108:      ttl_seconds: ttlSeconds,
+  supabase\functions\workspace\index.ts:109:      max_per_minute: 12,
+  supabase\functions\workspace\index.ts:110:    });
+  supabase\functions\workspace\index.ts:111:    if (error) {
+  supabase\functions\workspace\index.ts:112:      if (/rate limit/i.test(error.message)) {
+> supabase\functions\workspace\index.ts:113:        throw new OllamaError("rate_limit", 429, "Rate limit exceeded. Please wait a minute before sending more requests.", true);
+  supabase\functions\workspace\index.ts:114:      }
+> supabase\functions\workspace\index.ts:115:      throw new OllamaError("slot_error", 500, "Failed to reserve inference slot.", false);
+  supabase\functions\workspace\index.ts:116:    }
+  supabase\functions\workspace\index.ts:117:    if (typeof data === "string" && data.length > 0) {
+  supabase\functions\workspace\index.ts:118:      return {
+  supabase\functions\workspace\index.ts:119:        ticket: data,
+  supabase\functions\workspace\index.ts:120:        acquiredAtIso: new Date().toISOString(),
+  supabase\functions\workspace\index.ts:125:    const elapsed = performance.now() - waitStart;
+  supabase\functions\workspace\index.ts:126:    if (elapsed >= maxWaitMs) break;
+  supabase\functions\workspace\index.ts:127:
+> supabase\functions\workspace\index.ts:128:    const { data: slotInfo } = await db.rpc("direct_slot_status");
+  supabase\functions\workspace\index.ts:129:    const slotState = typeof slotInfo?.state === "string" ? slotInfo.state : "active";
+  supabase\functions\workspace\index.ts:130:    const retryAfter = Number(slotInfo?.retry_after_seconds || 5);
+  supabase\functions\workspace\index.ts:131:    if (slotState !== "cancelling" && retryAfter > 7 && attempt >= 2) {
+  supabase\functions\workspace\index.ts:132:      break;
+  supabase\functions\workspace\index.ts:133:    }
+  supabase\functions\workspace\index.ts:134:    attempt += 1;
+  supabase\functions\workspace\index.ts:135:    await delay(slotState === "cancelling" ? 450 : 750);
+  supabase\functions\workspace\index.ts:136:  }
+> supabase\functions\workspace\index.ts:137:  throw new OllamaError(
+  supabase\functions\workspace\index.ts:138:    "busy",
+  supabase\functions\workspace\index.ts:139:    429,
+  supabase\functions\workspace\index.ts:140:    "Another inference request is currently running (max 1 concurrent request). Wait for it to finish or cancel it.",
+  supabase\functions\workspace\index.ts:141:    true,
+  supabase\functions\workspace\index.ts:142:  );
+  supabase\functions\workspace\index.ts:154:async function releaseSlot(db: SupabaseClient, ticket: string | null, reason = "completed") {
+  supabase\functions\workspace\index.ts:155:  if (!ticket) return;
+  supabase\functions\workspace\index.ts:156:  try {
+> supabase\functions\workspace\index.ts:157:    await db.rpc("direct_release_slot", { slot_ticket: ticket, p_reason: reason });
+  supabase\functions\workspace\index.ts:158:  } catch {
+  supabase\functions\workspace\index.ts:159:    // Slot also has a TTL fallback in PostgreSQL.
+  supabase\functions\workspace\index.ts:160:  }
+  supabase\functions\workspace\index.ts:161:}
+  supabase\functions\workspace\index.ts:162:
+  supabase\functions\workspace\index.ts:165:  kind: "chat" | "retry" | "summary" | "document" | "embed",
+  supabase\functions\workspace\index.ts:166:  ttlSeconds: number,
+  supabase\functions\workspace\index.ts:167:): Promise<string | null> {
+> supabase\functions\workspace\index.ts:168:  const { data, error } = await db.rpc("direct_acquire_slot", {
+  supabase\functions\workspace\index.ts:169:    slot_kind: kind,
+  supabase\functions\workspace\index.ts:170:    slot_job: null,
+  supabase\functions\workspace\index.ts:171:    ttl_seconds: ttlSeconds,
+  supabase\functions\workspace\index.ts:172:    max_per_minute: 12,
+  supabase\functions\workspace\index.ts:173:  });
+  supabase\functions\workspace\index.ts:177:
+  supabase\functions\workspace\index.ts:178:async function indexPendingMemories(
+  supabase\functions\workspace\index.ts:179:  db: SupabaseClient,
+> supabase\functions\workspace\index.ts:180:  cfg: OllamaConfig,
+  supabase\functions\workspace\index.ts:181:  signal?: AbortSignal,
+  supabase\functions\workspace\index.ts:182:): Promise<number> {
+> supabase\functions\workspace\index.ts:183:  const { data: pending, error } = await db.rpc("direct_memory_pending", { version: cfg.embedModel });
+  supabase\functions\workspace\index.ts:184:  if (error || !Array.isArray(pending) || pending.length === 0) return 0;
+  supabase\functions\workspace\index.ts:185:
+  supabase\functions\workspace\index.ts:186:  const items = pending
+  supabase\functions\workspace\index.ts:187:    .filter((row: Record<string, unknown>) => typeof row?.id === "string" && typeof row?.content === "string")
+  supabase\functions\workspace\index.ts:188:    .slice(0, 8) as Array<{ id: string; content: string }>;
+  supabase\functions\workspace\index.ts:190:
+  supabase\functions\workspace\index.ts:191:  const vectors = await embedTexts(cfg, items.map((m) => m.content), signal);
+  supabase\functions\workspace\index.ts:192:  for (let i = 0; i < items.length; i++) {
+> supabase\functions\workspace\index.ts:193:    await db.rpc("direct_memory_index", {
+  supabase\functions\workspace\index.ts:194:      memory: items[i].id,
+  supabase\functions\workspace\index.ts:195:      original: items[i].content,
+  supabase\functions\workspace\index.ts:196:      version: cfg.embedModel,
+  supabase\functions\workspace\index.ts:197:      embedding: JSON.stringify(vectors[i]),
+  supabase\functions\workspace\index.ts:198:    });
+  supabase\functions\workspace\index.ts:200:  return items.length;
+  supabase\functions\workspace\index.ts:201:}
+  supabase\functions\workspace\index.ts:202:
+> supabase\functions\workspace\index.ts:203:interface DirectJobRecord {
+  supabase\functions\workspace\index.ts:204:  id: string;
+  supabase\functions\workspace\index.ts:205:  lease: string;
+  supabase\functions\workspace\index.ts:206:  kind: "chat" | "retry" | "continue" | "summary" | "document";
+> supabase\functions\workspace\index.ts:207:  model: string;
+  supabase\functions\workspace\index.ts:208:  mode: ResponseMode;
+  supabase\functions\workspace\index.ts:209:  messages: Array<{ role: string; content: string }>;
+  supabase\functions\workspace\index.ts:210:  partial_target?: string | null;
+  supabase\functions\workspace\index.ts:211:  has_turn_artifact?: boolean;
+  supabase\functions\workspace\index.ts:212:  file: { name: string; path: string } | null;
+  supabase\functions\workspace\index.ts:234:  if (/conversation unavailable/i.test(message)) {
+  supabase\functions\workspace\index.ts:235:    return { status: 404, code: "not_found", msg: "Conversation unavailable." };
+  supabase\functions\workspace\index.ts:236:  }
+> supabase\functions\workspace\index.ts:237:  if (/attachment unavailable/i.test(message)) {
+> supabase\functions\workspace\index.ts:238:    return { status: 404, code: "not_found", msg: "Attachment unavailable." };
+  supabase\functions\workspace\index.ts:239:  }
+  supabase\functions\workspace\index.ts:240:  return { status: 409, code: "submit_failed", msg: "Operation unavailable. Check permissions and limits." };
+  supabase\functions\workspace\index.ts:241:}
+  supabase\functions\workspace\index.ts:242:
+  supabase\functions\workspace\index.ts:243:function formatBytesShort(bytes: number): string {
+  supabase\functions\workspace\index.ts:248:
+  supabase\functions\workspace\index.ts:249:async function runGeneration(
+  supabase\functions\workspace\index.ts:250:  db: SupabaseClient,
+> supabase\functions\workspace\index.ts:251:  cfg: OllamaConfig,
+  supabase\functions\workspace\index.ts:252:  userId: string,
+  supabase\functions\workspace\index.ts:253:  conversationId: string,
+> supabase\functions\workspace\index.ts:254:  job: DirectJobRecord,
+  supabase\functions\workspace\index.ts:255:  slotRef: { ticket: string | null; acquiredAtIso?: string; waitMs?: number },
+  supabase\functions\workspace\index.ts:256:  callbacks: {
+  supabase\functions\workspace\index.ts:257:    onStatus: (
+  supabase\functions\workspace\index.ts:258:      text: string,
+  supabase\functions\workspace\index.ts:259:      phase?: "preparing" | "loading" | "thinking" | "generating" | "reconnecting" | "tool",
+  supabase\functions\workspace\index.ts:305:        queryVector = JSON.stringify(vec);
+  supabase\functions\workspace\index.ts:306:      } catch (err) {
+  supabase\functions\workspace\index.ts:307:        if (
+> supabase\functions\workspace\index.ts:308:          err instanceof OllamaError &&
+  supabase\functions\workspace\index.ts:309:          (err.code === "tunnel_offline" || err.code === "auth_failed" || err.code === "cancelled")
+  supabase\functions\workspace\index.ts:310:        ) {
+  supabase\functions\workspace\index.ts:311:          throw err;
+  supabase\functions\workspace\index.ts:312:        }
+  supabase\functions\workspace\index.ts:313:        // Degrade gracefully to full-text search if embedding swap fails or times out.
+  supabase\functions\workspace\index.ts:314:        queryVector = null;
+  supabase\functions\workspace\index.ts:315:      }
+  supabase\functions\workspace\index.ts:316:    }
+> supabase\functions\workspace\index.ts:317:    const { data: refs, error: refsErr } = await db.rpc("direct_context", {
+  supabase\functions\workspace\index.ts:318:      job: job.id,
+  supabase\functions\workspace\index.ts:319:      ticket: job.lease,
+  supabase\functions\workspace\index.ts:320:      query_text: lastUser.slice(0, 3000),
+  supabase\functions\workspace\index.ts:321:      query_vector: queryVector,
+  supabase\functions\workspace\index.ts:322:      version: cfg.embedModel,
+  supabase\functions\workspace\index.ts:323:    });
+  supabase\functions\workspace\index.ts:324:    if (refsErr) {
+> supabase\functions\workspace\index.ts:325:      console.error("[direct_context]", refsErr.message);
+  supabase\functions\workspace\index.ts:326:    }
+  supabase\functions\workspace\index.ts:327:    const refList: string[] = Array.isArray(refs)
+  supabase\functions\workspace\index.ts:328:      ? refs.map((r: Record<string, unknown>) => String(r?.content || "")).filter(Boolean)
+  supabase\functions\workspace\index.ts:329:      : [];
+  supabase\functions\workspace\index.ts:330:    if (job.summary) refList.push(job.summary);
+  supabase\functions\workspace\index.ts:406:  const artifactIds: string[] = [];
+  supabase\functions\workspace\index.ts:407:  const remainingDeadline = () => Math.max(20000, Math.round(cfg.maxExecutionMs - (performance.now() - totalStart)));
+  supabase\functions\workspace\index.ts:408:
+> supabase\functions\workspace\index.ts:409:  let firstPass: Awaited<ReturnType<typeof streamOllamaChat>>;
+  supabase\functions\workspace\index.ts:410:  try {
+> supabase\functions\workspace\index.ts:411:    firstPass = await streamOllamaChat(
+  supabase\functions\workspace\index.ts:412:      cfg,
+  supabase\functions\workspace\index.ts:413:      {
+> supabase\functions\workspace\index.ts:414:        model: job.model,
+  supabase\functions\workspace\index.ts:415:        messages: promptMessages,
+  supabase\functions\workspace\index.ts:416:        mode: job.mode,
+> supabase\functions\workspace\index.ts:417:        tools: isToolRequest ? listEnabledOllamaTools() : undefined,
+  supabase\functions\workspace\index.ts:418:        think: isContinue ? (options.forceThink ?? false) : (isToolRequest ? false : options.forceThink),
+  supabase\functions\workspace\index.ts:419:        numPredict: isContinue ? (options.forceNumPredict ?? 660) : (isToolRequest ? 840 : options.forceNumPredict),
+  supabase\functions\workspace\index.ts:420:        bufferContent: isToolRequest,
+  supabase\functions\workspace\index.ts:421:        deadlineMs: remainingDeadline(),
+  supabase\functions\workspace\index.ts:422:      },
+  supabase\functions\workspace\index.ts:493:        tool: "generate_pdf",
+  supabase\functions\workspace\index.ts:494:        format: "pdf",
+  supabase\functions\workspace\index.ts:495:      });
+> supabase\functions\workspace\index.ts:496:      const fallbackSchema = (TOOL_REGISTRY.generate_pdf.ollamaSchema as { function: { parameters: Record<string, unknown> } }).function.parameters;
+  supabase\functions\workspace\index.ts:497:      const fallbackMessages: ChatMessage[] = [
+  supabase\functions\workspace\index.ts:498:        {
+  supabase\functions\workspace\index.ts:499:          role: "system",
+  supabase\functions\workspace\index.ts:500:          content: "Output ONLY a valid JSON object matching the schema for a downloadable PDF document fulfilling the user request. Populate rich sections with authentic text (including Tamil and English if requested).",
+  supabase\functions\workspace\index.ts:501:        },
+  supabase\functions\workspace\index.ts:502:        ...promptMessages.filter((m) => m.role === "user").slice(-2),
+  supabase\functions\workspace\index.ts:503:      ];
+> supabase\functions\workspace\index.ts:504:      const fallbackPass = await streamOllamaChat(
+  supabase\functions\workspace\index.ts:505:        cfg,
+  supabase\functions\workspace\index.ts:506:        {
+> supabase\functions\workspace\index.ts:507:          model: job.model,
+  supabase\functions\workspace\index.ts:508:          messages: fallbackMessages,
+  supabase\functions\workspace\index.ts:509:          mode: "fast",
+  supabase\functions\workspace\index.ts:510:          think: false,
+  supabase\functions\workspace\index.ts:511:          numPredict: 768,
+  supabase\functions\workspace\index.ts:512:          format: fallbackSchema,
+  supabase\functions\workspace\index.ts:540:    await releaseSlot(db, heldTicket);
+  supabase\functions\workspace\index.ts:541:
+  supabase\functions\workspace\index.ts:542:    if (signal.aborted) {
+> supabase\functions\workspace\index.ts:543:      throw new OllamaError("cancelled", 499, "Generation cancelled.", false);
+  supabase\functions\workspace\index.ts:544:    }
+  supabase\functions\workspace\index.ts:545:
+  supabase\functions\workspace\index.ts:546:    if (calls.length === 0) {
+> supabase\functions\workspace\index.ts:547:      await safeRpc(db.rpc("direct_log_tool_failure", {
+  supabase\functions\workspace\index.ts:548:        p_job: job.id,
+  supabase\functions\workspace\index.ts:549:        p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:550:        p_tool_name: "generate_pdf",
+  supabase\functions\workspace\index.ts:551:        p_error_code: "tool_call_missing",
+  supabase\functions\workspace\index.ts:552:        p_error_message: "Model did not produce structured PDF document arguments.",
+  supabase\functions\workspace\index.ts:559:        format: "pdf",
+  supabase\functions\workspace\index.ts:560:        error: "Could not structure valid PDF content from the model response.",
+  supabase\functions\workspace\index.ts:561:      });
+> supabase\functions\workspace\index.ts:562:      throw new OllamaError("tool_call_missing", 422, "Could not prepare structured PDF content. Please try rephrasing your document request.", true);
+  supabase\functions\workspace\index.ts:563:    }
+  supabase\functions\workspace\index.ts:564:
+  supabase\functions\workspace\index.ts:565:    const call = calls[0];
+  supabase\functions\workspace\index.ts:566:    const proposedFilename = typeof call.arguments?.filename === "string" ? call.arguments.filename : "document.pdf";
+  supabase\functions\workspace\index.ts:567:    callbacks.onStatus("Generating file…");
+  supabase\functions\workspace\index.ts:583:    } catch (err) {
+  supabase\functions\workspace\index.ts:584:      const msg = err instanceof Error ? err.message : "PDF rendering failed.";
+  supabase\functions\workspace\index.ts:585:      const code = err instanceof ToolValidationError ? err.code : "pdf_render_failed";
+> supabase\functions\workspace\index.ts:586:      await safeRpc(db.rpc("direct_log_tool_failure", {
+  supabase\functions\workspace\index.ts:587:        p_job: job.id,
+  supabase\functions\workspace\index.ts:588:        p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:589:        p_tool_name: call.name,
+  supabase\functions\workspace\index.ts:590:        p_error_code: code,
+  supabase\functions\workspace\index.ts:591:        p_error_message: msg,
+  supabase\functions\workspace\index.ts:598:        format: "pdf",
+  supabase\functions\workspace\index.ts:599:        error: msg,
+  supabase\functions\workspace\index.ts:600:      });
+> supabase\functions\workspace\index.ts:601:      throw new OllamaError(code, 422, msg, false);
+  supabase\functions\workspace\index.ts:602:    }
+  supabase\functions\workspace\index.ts:603:
+  supabase\functions\workspace\index.ts:604:    if (signal.aborted) {
+> supabase\functions\workspace\index.ts:605:      throw new OllamaError("cancelled", 499, "Generation cancelled.", false);
+  supabase\functions\workspace\index.ts:606:    }
+  supabase\functions\workspace\index.ts:607:
+  supabase\functions\workspace\index.ts:608:    callbacks.onStatus("Saving file…");
+  supabase\functions\workspace\index.ts:609:    callbacks.onToolStatus?.({
+  supabase\functions\workspace\index.ts:610:      state: "saving",
+  supabase\functions\workspace\index.ts:626:
+  supabase\functions\workspace\index.ts:627:    if (uploadErr) {
+  supabase\functions\workspace\index.ts:628:      uploadMs = Math.round(performance.now() - uploadT0);
+> supabase\functions\workspace\index.ts:629:      await safeRpc(db.rpc("direct_log_tool_failure", {
+  supabase\functions\workspace\index.ts:630:        p_job: job.id,
+  supabase\functions\workspace\index.ts:631:        p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:632:        p_tool_name: rendered.tool.name,
+  supabase\functions\workspace\index.ts:633:        p_error_code: "storage_upload_failed",
+  supabase\functions\workspace\index.ts:634:        p_error_message: uploadErr.message,
+  supabase\functions\workspace\index.ts:642:        filename: rendered.spec.filename,
+  supabase\functions\workspace\index.ts:643:        error: "Could not upload generated file to private storage.",
+  supabase\functions\workspace\index.ts:644:      });
+> supabase\functions\workspace\index.ts:645:      throw new OllamaError("storage_upload_failed", 502, "Failed to store generated PDF in private storage.", true);
+  supabase\functions\workspace\index.ts:646:    }
+  supabase\functions\workspace\index.ts:647:
+  supabase\functions\workspace\index.ts:648:    uploadMs = Math.round(performance.now() - uploadT0);
+  supabase\functions\workspace\index.ts:649:
+> supabase\functions\workspace\index.ts:650:    const { data: registered, error: regErr } = await db.rpc("direct_register_artifact", {
+  supabase\functions\workspace\index.ts:651:      p_artifact_id: artifactId,
+  supabase\functions\workspace\index.ts:652:      p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:653:      p_job: job.id,
+  supabase\functions\workspace\index.ts:654:      p_tool_name: rendered.tool.name,
+  supabase\functions\workspace\index.ts:655:      p_format: rendered.tool.format,
+  supabase\functions\workspace\index.ts:676:      const errMsg = /quota/i.test(regErr?.message || "")
+  supabase\functions\workspace\index.ts:677:        ? "Artifact storage quota exceeded (50 MiB / 100 files max). Delete older artifacts to free space."
+  supabase\functions\workspace\index.ts:678:        : (regErr?.message || "Failed to record artifact metadata.");
+> supabase\functions\workspace\index.ts:679:      await safeRpc(db.rpc("direct_log_tool_failure", {
+  supabase\functions\workspace\index.ts:680:        p_job: job.id,
+  supabase\functions\workspace\index.ts:681:        p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:682:        p_tool_name: rendered.tool.name,
+  supabase\functions\workspace\index.ts:683:        p_error_code: /quota/i.test(errMsg) ? "quota_exceeded" : "artifact_register_failed",
+  supabase\functions\workspace\index.ts:684:        p_error_message: errMsg,
+  supabase\functions\workspace\index.ts:692:        filename: rendered.spec.filename,
+  supabase\functions\workspace\index.ts:693:        error: errMsg,
+  supabase\functions\workspace\index.ts:694:      });
+> supabase\functions\workspace\index.ts:695:      throw new OllamaError(/quota/i.test(errMsg) ? "quota_exceeded" : "artifact_register_failed", 422, errMsg, false);
+  supabase\functions\workspace\index.ts:696:    }
+  supabase\functions\workspace\index.ts:697:
+  supabase\functions\workspace\index.ts:698:    const artifactRow = registered as Record<string, unknown>;
+  supabase\functions\workspace\index.ts:699:    artifacts.push(artifactRow);
+  supabase\functions\workspace\index.ts:700:    artifactIds.push(String(artifactRow.id));
+  supabase\functions\workspace\index.ts:727:          { role: "assistant", content: "", tool_calls: [{ function: { name: "generate_pdf", arguments: { title: rendered.spec.title, filename: rendered.spec.filename } } }] },
+  supabase\functions\workspace\index.ts:728:          { role: "tool", content: toolResultJson },
+  supabase\functions\workspace\index.ts:729:        ];
+> supabase\functions\workspace\index.ts:730:        const summaryRes = await streamOllamaChat(
+  supabase\functions\workspace\index.ts:731:          cfg,
+  supabase\functions\workspace\index.ts:732:          {
+> supabase\functions\workspace\index.ts:733:            model: job.model,
+  supabase\functions\workspace\index.ts:734:            messages: followMessages,
+  supabase\functions\workspace\index.ts:735:            mode: "fast",
+  supabase\functions\workspace\index.ts:736:            think: false,
+  supabase\functions\workspace\index.ts:737:            numPredict: 72,
+  supabase\functions\workspace\index.ts:738:            bufferContent: true,
+  supabase\functions\workspace\index.ts:774:  }
+  supabase\functions\workspace\index.ts:775:
+  supabase\functions\workspace\index.ts:776:  if (!finalAnswer.trim()) {
+> supabase\functions\workspace\index.ts:777:    throw new OllamaError(
+  supabase\functions\workspace\index.ts:778:      "empty_response",
+  supabase\functions\workspace\index.ts:779:      502,
+  supabase\functions\workspace\index.ts:780:      "The model finished without returning answer text. Try rephrasing your prompt.",
+  supabase\functions\workspace\index.ts:781:      true,
+  supabase\functions\workspace\index.ts:782:    );
+  supabase\functions\workspace\index.ts:795:
+  supabase\functions\workspace\index.ts:796:  const metrics: Record<string, number | string | boolean | string[]> = {
+  supabase\functions\workspace\index.ts:797:    mode: job.mode,
+> supabase\functions\workspace\index.ts:798:    model: job.model,
+  supabase\functions\workspace\index.ts:799:    think: didThink,
+  supabase\functions\workspace\index.ts:800:    skipped_thinking: Boolean(options.skippedThinking),
+  supabase\functions\workspace\index.ts:801:    continuation: isContinue,
+  supabase\functions\workspace\index.ts:802:    activities: [...activities],
+  supabase\functions\workspace\index.ts:803:    generation_ms: totalGenerationMs,
+  supabase\functions\workspace\index.ts:833:  callbacks.onStats(metrics);
+  supabase\functions\workspace\index.ts:834:
+  supabase\functions\workspace\index.ts:835:  if (isTruncated) {
+> supabase\functions\workspace\index.ts:836:    const truncatedErr = new OllamaError(
+  supabase\functions\workspace\index.ts:837:      "token_budget_exhausted",
+  supabase\functions\workspace\index.ts:838:      200,
+  supabase\functions\workspace\index.ts:839:      "Response reached the model token limit before finishing. Partial answer preserved — click Continue response to finish or Retry.",
+  supabase\functions\workspace\index.ts:840:      true,
+  supabase\functions\workspace\index.ts:841:    );
+  supabase\functions\workspace\index.ts:845:  }
+  supabase\functions\workspace\index.ts:846:
+  supabase\functions\workspace\index.ts:847:  metrics.slot_released_at = new Date().toISOString();
+> supabase\functions\workspace\index.ts:848:  await db.rpc("direct_complete", {
+  supabase\functions\workspace\index.ts:849:    job: job.id,
+  supabase\functions\workspace\index.ts:850:    ticket: job.lease,
+  supabase\functions\workspace\index.ts:851:    answer: finalAnswer,
+  supabase\functions\workspace\index.ts:852:    metrics,
+  supabase\functions\workspace\index.ts:853:    success: true,
+  supabase\functions\workspace\index.ts:860:  });
+  supabase\functions\workspace\index.ts:861:
+  supabase\functions\workspace\index.ts:862:  if (slotRef.ticket) {
+> supabase\functions\workspace\index.ts:863:    await safeRpc(db.rpc("direct_renew_slot", { slot_ticket: slotRef.ticket, ttl_seconds: 15 }));
+  supabase\functions\workspace\index.ts:864:  }
+  supabase\functions\workspace\index.ts:865:
+  supabase\functions\workspace\index.ts:866:  return { answer: finalAnswer, stats: metrics, artifacts, truncated: false };
+  supabase\functions\workspace\index.ts:867:}
+  supabase\functions\workspace\index.ts:868:
+  supabase\functions\workspace\index.ts:895:    }
+  supabase\functions\workspace\index.ts:896:
+  supabase\functions\workspace\index.ts:897:    const { action, streamDefault } = parseActionFromRequest(req, b);
+> supabase\functions\workspace\index.ts:898:    const cfg = loadOllamaConfig();
+  supabase\functions\workspace\index.ts:899:
+  supabase\functions\workspace\index.ts:900:    switch (action) {
+  supabase\functions\workspace\index.ts:901:      case "health":
+  supabase\functions\workspace\index.ts:902:      case "config": {
+  supabase\functions\workspace\index.ts:903:        const shouldProbe = b.probe === true || new URL(req.url).searchParams.get("probe") === "1";
+  supabase\functions\workspace\index.ts:905:        const workerModels = await listWorkerModels(db);
+  supabase\functions\workspace\index.ts:906:        return reply({
+  supabase\functions\workspace\index.ts:907:          data: {
+> supabase\functions\workspace\index.ts:908:            provider: "ollama",
+> supabase\functions\workspace\index.ts:909:            mode: (discovery ? discovery.online : cfg.configured) ? "direct" : workerModels.length ? "worker" : "direct",
+  supabase\functions\workspace\index.ts:910:            online: discovery ? (discovery.online || workerModels.length > 0) : (cfg.configured || workerModels.length > 0),
+  supabase\functions\workspace\index.ts:911:            tunnel_status: discovery?.tunnel_status ?? (cfg.configured ? "configured" : "misconfigured"),
+  supabase\functions\workspace\index.ts:912:            configured: cfg.configured,
+> supabase\functions\workspace\index.ts:913:            default_model: cfg.chatModel,
+> supabase\functions\workspace\index.ts:914:            embedding_model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:915:            embedding_dimensions: cfg.embedDimensions,
+  supabase\functions\workspace\index.ts:916:            embedding_available: discovery?.embedding_available ?? null,
+  supabase\functions\workspace\index.ts:917:            loaded_models: discovery?.loaded_models ?? [],
+  supabase\functions\workspace\index.ts:918:            tools: listPublicToolCatalog(),
+  supabase\functions\workspace\index.ts:919:            inference_config: {
+  supabase\functions\workspace\index.ts:961:        const embeddingModels = discovery.embedding_available ? [cfg.embedModel] : [];
+  supabase\functions\workspace\index.ts:962:        return reply({
+  supabase\functions\workspace\index.ts:963:          data: {
+> supabase\functions\workspace\index.ts:964:            execution: discovery.online ? "direct" : workerModels.length > 0 ? "worker" : "direct",
+  supabase\functions\workspace\index.ts:965:            online: discovery.online,
+  supabase\functions\workspace\index.ts:966:            tunnel_status: discovery.tunnel_status,
+  supabase\functions\workspace\index.ts:967:            configured: discovery.configured,
+  supabase\functions\workspace\index.ts:968:            models: allModels,
+  supabase\functions\workspace\index.ts:969:            chat_models: chatModels,
+  supabase\functions\workspace\index.ts:970:            embedding_models: embeddingModels,
+  supabase\functions\workspace\index.ts:971:            loaded_models: discovery.loaded_models,
+  supabase\functions\workspace\index.ts:972:            ps_blocked: Boolean(discovery.ps_blocked),
+> supabase\functions\workspace\index.ts:973:            default_model: cfg.chatModel,
+> supabase\functions\workspace\index.ts:974:            embedding_model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:975:            embedding_dimensions: cfg.embedDimensions,
+  supabase\functions\workspace\index.ts:976:            tools: listPublicToolCatalog(),
+  supabase\functions\workspace\index.ts:977:            message: discovery.message || null,
+  supabase\functions\workspace\index.ts:978:            inference_config: {
+  supabase\functions\workspace\index.ts:979:              num_gpu: cfg.numGpu,
+  supabase\functions\workspace\index.ts:983:              max_concurrent: cfg.maxConcurrent,
+  supabase\functions\workspace\index.ts:984:            },
+  supabase\functions\workspace\index.ts:985:          },
+> supabase\functions\workspace\index.ts:986:          ollama: discovery,
+  supabase\functions\workspace\index.ts:987:        });
+  supabase\functions\workspace\index.ts:988:      }
+  supabase\functions\workspace\index.ts:989:
+  supabase\functions\workspace\index.ts:990:      case "embed": {
+  supabase\functions\workspace\index.ts:991:        const rawInput = b.input ?? b.text;
+  supabase\functions\workspace\index.ts:1006:          slotTicket = await acquireSlotWithRetry(db, "embed", 45, req.signal);
+  supabase\functions\workspace\index.ts:1007:          const embeddings = await embedTexts(cfg, inputs, req.signal);
+  supabase\functions\workspace\index.ts:1008:          const payload = {
+> supabase\functions\workspace\index.ts:1009:            model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:1010:            dimensions: cfg.embedDimensions,
+  supabase\functions\workspace\index.ts:1011:            embeddings,
+  supabase\functions\workspace\index.ts:1012:          };
+  supabase\functions\workspace\index.ts:1013:          return reply({ data: payload, ...payload });
+  supabase\functions\workspace\index.ts:1014:        } catch (err) {
+> supabase\functions\workspace\index.ts:1015:          const oe = err instanceof OllamaError ? err : new OllamaError("embed_failed", 502, "Embedding request failed.", true);
+  supabase\functions\workspace\index.ts:1016:          return reply(
+  supabase\functions\workspace\index.ts:1017:            { error: oe.message, code: oe.code },
+  supabase\functions\workspace\index.ts:1018:            oe.status,
+  supabase\functions\workspace\index.ts:1019:            oe.status === 429 ? { "Retry-After": "5" } : {},
+  supabase\functions\workspace\index.ts:1020:          );
+  supabase\functions\workspace\index.ts:1028:        try {
+  supabase\functions\workspace\index.ts:1029:          slotTicket = await acquireSlotWithRetry(db, "embed", 45, req.signal);
+  supabase\functions\workspace\index.ts:1030:          const indexed = await indexPendingMemories(db, cfg, req.signal);
+> supabase\functions\workspace\index.ts:1031:          return reply({ data: { indexed, model: cfg.embedModel, dimensions: cfg.embedDimensions } });
+  supabase\functions\workspace\index.ts:1032:        } catch (err) {
+> supabase\functions\workspace\index.ts:1033:          const oe = err instanceof OllamaError ? err : new OllamaError("embed_failed", 502, "Memory indexing failed.", true);
+  supabase\functions\workspace\index.ts:1034:          return reply({ error: oe.message, code: oe.code }, oe.status);
+  supabase\functions\workspace\index.ts:1035:        } finally {
+  supabase\functions\workspace\index.ts:1036:          await releaseSlot(db, slotTicket);
+  supabase\functions\workspace\index.ts:1037:        }
+  supabase\functions\workspace\index.ts:1038:      }
+  supabase\functions\workspace\index.ts:1039:
+  supabase\functions\workspace\index.ts:1040:      case "document": {
+> supabase\functions\workspace\index.ts:1041:        const attachment = typeof b.attachment === "string" ? b.attachment : null;
+> supabase\functions\workspace\index.ts:1042:        if (!attachment) return reply({ error: "Attachment ID required." }, 400);
+  supabase\functions\workspace\index.ts:1043:
+> supabase\functions\workspace\index.ts:1044:        // Preserve Python worker fallback if direct Ollama is not configured and worker is online.
+  supabase\functions\workspace\index.ts:1045:        const workerModels = await listWorkerModels(db);
+  supabase\functions\workspace\index.ts:1046:        const requestedModel = typeof b.model === "string" && b.model.trim() ? b.model.trim() : cfg.embedModel;
+  supabase\functions\workspace\index.ts:1047:        if ((!cfg.configured || b.execution_mode === "worker") && workerModels.length > 0) {
+  supabase\functions\workspace\index.ts:1048:          const res = await db.rpc("workspace_submit", {
+  supabase\functions\workspace\index.ts:1049:            kind: "document",
+  supabase\functions\workspace\index.ts:1050:            conversation: null,
+> supabase\functions\workspace\index.ts:1051:            selected_model: requestedModel,
+  supabase\functions\workspace\index.ts:1052:            prompt: null,
+> supabase\functions\workspace\index.ts:1053:            attachment,
+  supabase\functions\workspace\index.ts:1054:          });
+  supabase\functions\workspace\index.ts:1055:          if (res.error) return reply({ error: "Operation unavailable. Check your worker, permissions, and usage limit." }, 409);
+  supabase\functions\workspace\index.ts:1056:          return reply({ data: res.data, execution_mode: "worker" });
+  supabase\functions\workspace\index.ts:1057:        }
+  supabase\functions\workspace\index.ts:1058:
+  supabase\functions\workspace\index.ts:1059:        let slotTicket: string | null = null;
+> supabase\functions\workspace\index.ts:1060:        let job: DirectJobRecord | null = null;
+  supabase\functions\workspace\index.ts:1061:        try {
+  supabase\functions\workspace\index.ts:1062:          slotTicket = await acquireSlotWithRetry(db, "document", 120, req.signal);
+> supabase\functions\workspace\index.ts:1063:          const { data: submitted, error: submitErr } = await db.rpc("direct_submit", {
+  supabase\functions\workspace\index.ts:1064:            kind: "document",
+  supabase\functions\workspace\index.ts:1065:            conversation: null,
+> supabase\functions\workspace\index.ts:1066:            selected_model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:1067:            prompt: null,
+> supabase\functions\workspace\index.ts:1068:            attachment,
+  supabase\functions\workspace\index.ts:1069:            mode: "standard",
+  supabase\functions\workspace\index.ts:1070:          });
+  supabase\functions\workspace\index.ts:1071:          if (submitErr || !submitted) {
+  supabase\functions\workspace\index.ts:1072:            const mapped = mapSubmitError(submitErr?.message || "");
+  supabase\functions\workspace\index.ts:1073:            return reply({ error: mapped.msg, code: mapped.code }, mapped.status);
+  supabase\functions\workspace\index.ts:1074:          }
+> supabase\functions\workspace\index.ts:1075:          job = submitted as DirectJobRecord;
+> supabase\functions\workspace\index.ts:1076:          if (!job.file?.path) throw new OllamaError("not_found", 404, "Attachment file path unavailable.", false);
+  supabase\functions\workspace\index.ts:1077:
+  supabase\functions\workspace\index.ts:1078:          const { data: blob, error: dlErr } = await db.storage
+  supabase\functions\workspace\index.ts:1079:            .from("workspace-files")
+  supabase\functions\workspace\index.ts:1080:            .download(job.file.path);
+  supabase\functions\workspace\index.ts:1081:          if (dlErr || !blob) {
+> supabase\functions\workspace\index.ts:1082:            throw new OllamaError("storage_error", 404, "Could not download attachment from storage.", false);
+  supabase\functions\workspace\index.ts:1083:          }
+  supabase\functions\workspace\index.ts:1084:
+  supabase\functions\workspace\index.ts:1085:          const bytes = new Uint8Array(await blob.arrayBuffer());
+  supabase\functions\workspace\index.ts:1086:          const text = await extractDocumentText(job.file.name, bytes);
+  supabase\functions\workspace\index.ts:1087:          const chunks = chunkDocumentText(text);
+  supabase\functions\workspace\index.ts:1088:
+> supabase\functions\workspace\index.ts:1089:          const embeddedChunks: Array<{ text: string; model: string; vector: string }> = [];
+  supabase\functions\workspace\index.ts:1090:          const batchSize = 8;
+  supabase\functions\workspace\index.ts:1091:          for (let i = 0; i < chunks.length; i += batchSize) {
+  supabase\functions\workspace\index.ts:1092:            const batch = chunks.slice(i, i + batchSize);
+> supabase\functions\workspace\index.ts:1093:            await safeRpc(db.rpc("direct_renew_slot", { slot_ticket: slotTicket, ttl_seconds: 90 }));
+  supabase\functions\workspace\index.ts:1094:            const vectors = await embedTexts(cfg, batch, req.signal);
+  supabase\functions\workspace\index.ts:1095:            for (let j = 0; j < batch.length; j++) {
+  supabase\functions\workspace\index.ts:1096:              embeddedChunks.push({
+  supabase\functions\workspace\index.ts:1097:                text: batch[j],
+> supabase\functions\workspace\index.ts:1098:                model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:1099:                vector: JSON.stringify(vectors[j]),
+  supabase\functions\workspace\index.ts:1100:              });
+  supabase\functions\workspace\index.ts:1101:            }
+  supabase\functions\workspace\index.ts:1102:          }
+  supabase\functions\workspace\index.ts:1103:
+> supabase\functions\workspace\index.ts:1104:          await db.rpc("direct_complete", {
+  supabase\functions\workspace\index.ts:1105:            job: job.id,
+  supabase\functions\workspace\index.ts:1106:            ticket: job.lease,
+  supabase\functions\workspace\index.ts:1107:            answer: "",
+  supabase\functions\workspace\index.ts:1108:            metrics: { chunks: embeddedChunks.length, dimensions: cfg.embedDimensions },
+  supabase\functions\workspace\index.ts:1109:            success: true,
+  supabase\functions\workspace\index.ts:1116:              id: job.id,
+  supabase\functions\workspace\index.ts:1117:              status: "ready",
+  supabase\functions\workspace\index.ts:1118:              chunks: embeddedChunks.length,
+> supabase\functions\workspace\index.ts:1119:              model: cfg.embedModel,
+  supabase\functions\workspace\index.ts:1120:              dimensions: cfg.embedDimensions,
+  supabase\functions\workspace\index.ts:1121:            },
+  supabase\functions\workspace\index.ts:1122:          });
+  supabase\functions\workspace\index.ts:1123:        } catch (err) {
+> supabase\functions\workspace\index.ts:1124:          const oe = err instanceof OllamaError
+  supabase\functions\workspace\index.ts:1125:            ? err
+> supabase\functions\workspace\index.ts:1126:            : new OllamaError("document_failed", 422, err instanceof Error ? err.message : "Document indexing failed.", false);
+  supabase\functions\workspace\index.ts:1127:          if (job) {
+> supabase\functions\workspace\index.ts:1128:            await safeRpc(db.rpc("direct_complete", {
+  supabase\functions\workspace\index.ts:1129:              job: job.id,
+  supabase\functions\workspace\index.ts:1130:              ticket: job.lease,
+  supabase\functions\workspace\index.ts:1131:              answer: "",
+  supabase\functions\workspace\index.ts:1132:              metrics: { error_message: oe.message },
+  supabase\functions\workspace\index.ts:1133:              success: false,
+  supabase\functions\workspace\index.ts:1159:          return reply({ error: "Message must contain 1–12,000 characters.", code: "invalid_message" }, 400);
+  supabase\functions\workspace\index.ts:1160:        }
+  supabase\functions\workspace\index.ts:1161:
+> supabase\functions\workspace\index.ts:1162:        const { data: routeCtx, error: routeErr } = await db.rpc("direct_route_context", {
+  supabase\functions\workspace\index.ts:1163:          conversation,
+  supabase\functions\workspace\index.ts:1164:          kind: action,
+  supabase\functions\workspace\index.ts:1165:        });
+  supabase\functions\workspace\index.ts:1166:        if (routeErr || !routeCtx) {
+  supabase\functions\workspace\index.ts:1167:          const mapped = mapSubmitError(routeErr?.message || "Conversation unavailable");
+  supabase\functions\workspace\index.ts:1170:
+  supabase\functions\workspace\index.ts:1171:        const skipThinking = (action === "retry" && b.skip_thinking === true) || action === "continue";
+  supabase\functions\workspace\index.ts:1172:        const routeHistory = Array.isArray(routeCtx.messages) ? routeCtx.messages : [];
+> supabase\functions\workspace\index.ts:1173:        let decision = routeReasoning({
+  supabase\functions\workspace\index.ts:1174:          message: prompt || "",
+  supabase\functions\workspace\index.ts:1175:          history: routeHistory,
+  supabase\functions\workspace\index.ts:1176:          kind: action,
+> supabase\functions\workspace\index.ts:1177:          hasAttachment: Boolean(prompt && (prompt.includes("\n\nFile: ") || prompt.startsWith("File: "))),
+  supabase\functions\workspace\index.ts:1178:          hasKnowledge: Boolean(routeCtx.has_knowledge),
+  supabase\functions\workspace\index.ts:1179:          projectName: typeof routeCtx.project_name === "string" ? routeCtx.project_name : null,
+  supabase\functions\workspace\index.ts:1180:          previousJob: routeCtx.previous_job || null,
+  supabase\functions\workspace\index.ts:1181:        });
+  supabase\functions\workspace\index.ts:1182:
+  supabase\functions\workspace\index.ts:1183:        const originalMode = decision.mode;
+  supabase\functions\workspace\index.ts:1184:        if (action === "retry" && b.skip_thinking === true) {
+  supabase\functions\workspace\index.ts:1185:          // Wait briefly/cleanly cancel any prior thinking job on this chat before starting concise response.
+> supabase\functions\workspace\index.ts:1186:          await safeRpc(db.rpc("direct_cancel_conversation_jobs", { p_conversation: conversation }));
+  supabase\functions\workspace\index.ts:1187:          decision = {
+  supabase\functions\workspace\index.ts:1188:            ...decision,
+  supabase\functions\workspace\index.ts:1189:            mode: "fast",
+  supabase\functions\workspace\index.ts:1190:            think: false,
+  supabase\functions\workspace\index.ts:1191:            numPredict: 480,
+> supabase\functions\workspace\index.ts:1192:            instruction: "Respond concisely and directly.",
+  supabase\functions\workspace\index.ts:1193:          };
+  supabase\functions\workspace\index.ts:1194:        }
+  supabase\functions\workspace\index.ts:1195:
+  supabase\functions\workspace\index.ts:1196:        const routingMeta = {
+  supabase\functions\workspace\index.ts:1197:          confidence: decision.confidence,
+  supabase\functions\workspace\index.ts:1219:          initialToolCheck.toolName !== "generate_pdf",
+  supabase\functions\workspace\index.ts:1220:        );
+  supabase\functions\workspace\index.ts:1221:
+> supabase\functions\workspace\index.ts:1222:        // Preserve optional Python worker fallback when direct Ollama is unconfigured or worker explicitly chosen.
+  supabase\functions\workspace\index.ts:1223:        const workerModels = await listWorkerModels(db);
+  supabase\functions\workspace\index.ts:1224:        const workerHasModel = workerModels.some((m) => m.name === selectedModel);
+  supabase\functions\workspace\index.ts:1225:        if ((!cfg.configured && workerHasModel) || (b.execution_mode === "worker" && workerHasModel)) {
+  supabase\functions\workspace\index.ts:1226:          const res = await db.rpc("workspace_submit", {
+  supabase\functions\workspace\index.ts:1227:            kind: action,
+  supabase\functions\workspace\index.ts:1228:            conversation,
+> supabase\functions\workspace\index.ts:1229:            selected_model: selectedModel,
+  supabase\functions\workspace\index.ts:1230:            prompt,
+> supabase\functions\workspace\index.ts:1231:            attachment: null,
+  supabase\functions\workspace\index.ts:1232:            mode: decision.mode,
+  supabase\functions\workspace\index.ts:1233:            routing_meta: routingMeta,
+  supabase\functions\workspace\index.ts:1234:          });
+  supabase\functions\workspace\index.ts:1235:          if (res.error) return reply({ error: "Operation unavailable. Check your worker, permissions, and usage limit." }, 409);
+  supabase\functions\workspace\index.ts:1236:          return reply({ data: res.data, execution_mode: "worker" });
+  supabase\functions\workspace\index.ts:1240:        try {
+  supabase\functions\workspace\index.ts:1241:          slotInfo = await acquireSlotWithInfo(db, action, 20, req.signal);
+  supabase\functions\workspace\index.ts:1242:        } catch (err) {
+> supabase\functions\workspace\index.ts:1243:          const oe = err instanceof OllamaError ? err : new OllamaError("busy", 429, "Inference engine busy.", true);
+> supabase\functions\workspace\index.ts:1244:          const curSlotRes = await safeRpc(db.rpc("direct_slot_status"));
+  supabase\functions\workspace\index.ts:1245:          const curSlot = (curSlotRes?.data as Record<string, unknown> | null) ?? null;
+  supabase\functions\workspace\index.ts:1246:          const retrySec = String(Number(curSlot?.retry_after_seconds || 5));
+  supabase\functions\workspace\index.ts:1247:          return reply(
+  supabase\functions\workspace\index.ts:1248:            { error: oe.message, code: oe.code, slot_status: curSlot },
+  supabase\functions\workspace\index.ts:1249:            oe.status,
+  supabase\functions\workspace\index.ts:1257:          ? b.idempotency_key
+  supabase\functions\workspace\index.ts:1258:          : null;
+  supabase\functions\workspace\index.ts:1259:
+> supabase\functions\workspace\index.ts:1260:        const { data: submitted, error: submitErr } = await db.rpc("direct_submit", {
+  supabase\functions\workspace\index.ts:1261:          kind: action,
+  supabase\functions\workspace\index.ts:1262:          conversation,
+> supabase\functions\workspace\index.ts:1263:          selected_model: selectedModel,
+  supabase\functions\workspace\index.ts:1264:          prompt,
+> supabase\functions\workspace\index.ts:1265:          attachment: null,
+  supabase\functions\workspace\index.ts:1266:          mode: decision.mode,
+  supabase\functions\workspace\index.ts:1267:          routing_meta: routingMeta,
+  supabase\functions\workspace\index.ts:1268:          p_idempotency_key: idempotencyKey,
+  supabase\functions\workspace\index.ts:1269:        });
+  supabase\functions\workspace\index.ts:1270:
+  supabase\functions\workspace\index.ts:1278:          );
+  supabase\functions\workspace\index.ts:1279:        }
+  supabase\functions\workspace\index.ts:1280:
+> supabase\functions\workspace\index.ts:1281:        const job = submitted as DirectJobRecord;
+  supabase\functions\workspace\index.ts:1282:        const slotRef: { ticket: string | null; acquiredAtIso?: string; waitMs?: number } = {
+  supabase\functions\workspace\index.ts:1283:          ticket: slotTicket,
+  supabase\functions\workspace\index.ts:1284:          acquiredAtIso: slotInfo.acquiredAtIso,
+  supabase\functions\workspace\index.ts:1285:          waitMs: slotInfo.waitMs,
+  supabase\functions\workspace\index.ts:1286:        };
+> supabase\functions\workspace\index.ts:1287:        await safeRpc(db.rpc("direct_bind_slot", { slot_ticket: slotRef.ticket, slot_job: job.id }));
+  supabase\functions\workspace\index.ts:1288:
+  supabase\functions\workspace\index.ts:1289:        if (!wantsStream) {
+  supabase\functions\workspace\index.ts:1290:          let nonStreamReleaseReason = "completed";
+  supabase\functions\workspace\index.ts:1291:          try {
+  supabase\functions\workspace\index.ts:1292:            const result = await runGeneration(
+  supabase\functions\workspace\index.ts:1309:            return reply({
+  supabase\functions\workspace\index.ts:1310:              data: job.id,
+  supabase\functions\workspace\index.ts:1311:              mode: job.mode,
+> supabase\functions\workspace\index.ts:1312:              model: job.model,
+  supabase\functions\workspace\index.ts:1313:              stats: result.stats,
+  supabase\functions\workspace\index.ts:1314:              artifacts: result.artifacts,
+  supabase\functions\workspace\index.ts:1315:            });
+  supabase\functions\workspace\index.ts:1316:          } catch (err) {
+> supabase\functions\workspace\index.ts:1317:            const oe = err instanceof OllamaError ? err : new OllamaError("generation_failed", 502, "Generation failed.", true);
+  supabase\functions\workspace\index.ts:1318:            nonStreamReleaseReason = oe.code;
+  supabase\functions\workspace\index.ts:1319:            const partialAnswer = oe.partialContent || "";
+  supabase\functions\workspace\index.ts:1320:            const hasPartial = partialAnswer.trim().length > 0;
+> supabase\functions\workspace\index.ts:1321:            await safeRpc(db.rpc("direct_complete", {
+  supabase\functions\workspace\index.ts:1322:              job: job.id,
+  supabase\functions\workspace\index.ts:1323:              ticket: job.lease,
+  supabase\functions\workspace\index.ts:1324:              answer: hasPartial ? partialAnswer : "",
+  supabase\functions\workspace\index.ts:1325:              metrics: { ...(oe.partialStats || {}), slot_acquired_at: slotRef.acquiredAtIso, slot_released_at: new Date().toISOString() },
+  supabase\functions\workspace\index.ts:1326:              success: false,
+  supabase\functions\workspace\index.ts:1338:          }
+  supabase\functions\workspace\index.ts:1339:        }
+  supabase\functions\workspace\index.ts:1340:
+> supabase\functions\workspace\index.ts:1341:        // Stream NDJSON directly; separate explicit user cancellation from passive client disconnect so upstream Ollama never overlaps.
+  supabase\functions\workspace\index.ts:1342:        const encoder = new TextEncoder();
+  supabase\functions\workspace\index.ts:1343:        const upstreamController = new AbortController();
+  supabase\functions\workspace\index.ts:1344:        let clientConnected = true;
+  supabase\functions\workspace\index.ts:1345:        let explicitCancelConfirmed = false;
+  supabase\functions\workspace\index.ts:1346:        const onClientAbort = () => {
+  supabase\functions\workspace\index.ts:1394:                  const chunk = pendingDelta;
+  supabase\functions\workspace\index.ts:1395:                  pendingDelta = "";
+  supabase\functions\workspace\index.ts:1396:                  if (slotRef.ticket) {
+> supabase\functions\workspace\index.ts:1397:                    await safeRpc(db.rpc("direct_renew_slot", { slot_ticket: slotRef.ticket, ttl_seconds: 25 }));
+  supabase\functions\workspace\index.ts:1398:                  }
+> supabase\functions\workspace\index.ts:1399:                  const { data: active } = await db.rpc("direct_progress", {
+  supabase\functions\workspace\index.ts:1400:                    job: job.id,
+  supabase\functions\workspace\index.ts:1401:                    ticket: job.lease,
+  supabase\functions\workspace\index.ts:1402:                    delta: chunk,
+  supabase\functions\workspace\index.ts:1403:                  });
+  supabase\functions\workspace\index.ts:1404:                  if (active === false) {
+  supabase\functions\workspace\index.ts:1415:              type: "job",
+  supabase\functions\workspace\index.ts:1416:              job_id: job.id,
+  supabase\functions\workspace\index.ts:1417:              kind: action,
+> supabase\functions\workspace\index.ts:1418:              model: job.model,
+  supabase\functions\workspace\index.ts:1419:              mode: job.mode,
+  supabase\functions\workspace\index.ts:1420:              think: action === "continue" ? false : decision.think,
+  supabase\functions\workspace\index.ts:1421:              skippable: action === "continue" ? false : skippableRequest,
+  supabase\functions\workspace\index.ts:1422:              skipped_thinking: skipThinking,
+  supabase\functions\workspace\index.ts:1423:              existing_partial_chars: basePartial.length,
+  supabase\functions\workspace\index.ts:1461:                  },
+  supabase\functions\workspace\index.ts:1462:                );
+  supabase\functions\workspace\index.ts:1463:                if (pendingDelta) {
+> supabase\functions\workspace\index.ts:1464:                  await safeRpc(db.rpc("direct_progress", { job: job.id, ticket: job.lease, delta: pendingDelta }));
+  supabase\functions\workspace\index.ts:1465:                }
+  supabase\functions\workspace\index.ts:1466:                emit({ type: "done" });
+  supabase\functions\workspace\index.ts:1467:              } catch (err) {
+> supabase\functions\workspace\index.ts:1468:                const oe = err instanceof OllamaError ? err : new OllamaError("generation_failed", 502, "Generation failed.", true);
+  supabase\functions\workspace\index.ts:1469:                releaseReason = oe.code;
+  supabase\functions\workspace\index.ts:1470:                const rawNew = (oe.partialContent && oe.partialContent.length > accumulatedNew.length)
+  supabase\functions\workspace\index.ts:1471:                  ? oe.partialContent
+  supabase\functions\workspace\index.ts:1472:                  : accumulatedNew;
+  supabase\functions\workspace\index.ts:1473:                const mergedPartial = action === "continue"
+  supabase\functions\workspace\index.ts:1486:                  const failMetrics = {
+  supabase\functions\workspace\index.ts:1487:                    ...(oe.partialStats || {}),
+  supabase\functions\workspace\index.ts:1488:                    mode: job.mode,
+> supabase\functions\workspace\index.ts:1489:                    model: job.model,
+  supabase\functions\workspace\index.ts:1490:                    continuation: action === "continue",
+  supabase\functions\workspace\index.ts:1491:                    slot_acquired_at: slotRef.acquiredAtIso,
+  supabase\functions\workspace\index.ts:1492:                    slot_released_at: new Date().toISOString(),
+  supabase\functions\workspace\index.ts:1493:                    termination_reason: termReason,
+  supabase\functions\workspace\index.ts:1494:                    interrupted: true,
+  supabase\functions\workspace\index.ts:1495:                    truncated: oe.code === "token_budget_exhausted",
+  supabase\functions\workspace\index.ts:1496:                  };
+> supabase\functions\workspace\index.ts:1497:                  await safeRpc(db.rpc("direct_complete", {
+  supabase\functions\workspace\index.ts:1498:                    job: job.id,
+  supabase\functions\workspace\index.ts:1499:                    ticket: job.lease,
+  supabase\functions\workspace\index.ts:1500:                    answer: hasPartial ? mergedPartial : "",
+  supabase\functions\workspace\index.ts:1501:                    metrics: failMetrics,
+  supabase\functions\workspace\index.ts:1502:                    success: false,
+  supabase\functions\workspace\index.ts:1553:
+  supabase\functions\workspace\index.ts:1554:      case "cancel": {
+  supabase\functions\workspace\index.ts:1555:        if (typeof b.conversation_id === "string" && b.conversation_id) {
+> supabase\functions\workspace\index.ts:1556:          const result = await db.rpc("direct_cancel_conversation_jobs", { p_conversation: b.conversation_id });
+  supabase\functions\workspace\index.ts:1557:          if (result.error) return reply({ error: "Unable to cancel conversation job." }, 409);
+  supabase\functions\workspace\index.ts:1558:          return reply({ data: result.data });
+  supabase\functions\workspace\index.ts:1559:        }
+  supabase\functions\workspace\index.ts:1560:        const result = await db.rpc("workspace_cancel", { job: b.job });
+  supabase\functions\workspace\index.ts:1561:        if (result.error) return reply({ error: "Unable to cancel job." }, 409);
+> supabase\functions\workspace\index.ts:1562:        const slotAfterCancel = await safeRpc(db.rpc("direct_slot_status"));
+  supabase\functions\workspace\index.ts:1563:        return reply({
+  supabase\functions\workspace\index.ts:1564:          data: {
+  supabase\functions\workspace\index.ts:1565:            cancelled: true,
+  supabase\functions\workspace\index.ts:1566:            slot_released: !slotAfterCancel?.data?.busy,
+  supabase\functions\workspace\index.ts:1567:            slot_status: slotAfterCancel?.data || null,
+  supabase\functions\workspace\index.ts:1574:          ? b.chat_id
+  supabase\functions\workspace\index.ts:1575:          : (typeof b.conversation_id === "string" ? b.conversation_id : "");
+  supabase\functions\workspace\index.ts:1576:        if (!conversationId) return reply({ error: "Conversation ID required." }, 400);
+> supabase\functions\workspace\index.ts:1577:        const { data: preview, error: prevErr } = await db.rpc("direct_conversation_delete_preview", {
+  supabase\functions\workspace\index.ts:1578:          p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:1579:        });
+  supabase\functions\workspace\index.ts:1580:        if (prevErr) return reply({ error: "Unable to inspect conversation files." }, 409);
+  supabase\functions\workspace\index.ts:1581:        return reply({ data: preview });
+  supabase\functions\workspace\index.ts:1582:      }
+  supabase\functions\workspace\index.ts:1588:        if (!conversationId) return reply({ error: "Conversation ID required." }, 400);
+  supabase\functions\workspace\index.ts:1589:        const deleteFiles = b.delete_files === true;
+  supabase\functions\workspace\index.ts:1590:
+> supabase\functions\workspace\index.ts:1591:        const { data: preview, error: prevErr } = await db.rpc("direct_conversation_delete_preview", {
+  supabase\functions\workspace\index.ts:1592:          p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:1593:        });
+  supabase\functions\workspace\index.ts:1594:        if (prevErr || !preview) {
+  supabase\functions\workspace\index.ts:1595:          return reply({ error: "Unable to verify conversation ownership.", code: "preview_failed" }, 409);
+  supabase\functions\workspace\index.ts:1596:        }
+  supabase\functions\workspace\index.ts:1607:        }
+  supabase\functions\workspace\index.ts:1608:
+  supabase\functions\workspace\index.ts:1609:        // Safely cancel any running generation on this conversation before deleting files/chat.
+> supabase\functions\workspace\index.ts:1610:        await safeRpc(db.rpc("direct_cancel_conversation_jobs", { p_conversation: conversationId }));
+  supabase\functions\workspace\index.ts:1611:
+  supabase\functions\workspace\index.ts:1612:        const exclusiveArtifacts = Array.isArray(preview.exclusive_artifacts) ? preview.exclusive_artifacts : [];
+> supabase\functions\workspace\index.ts:1613:        const exclusiveAttachments = Array.isArray(preview.exclusive_attachments) ? preview.exclusive_attachments : [];
+  supabase\functions\workspace\index.ts:1614:        const confirmedArtifactIds: string[] = [];
+> supabase\functions\workspace\index.ts:1615:        const confirmedAttachmentIds: string[] = [];
+  supabase\functions\workspace\index.ts:1616:        const failedFiles: Array<{ filename: string; reason: string }> = [];
+  supabase\functions\workspace\index.ts:1617:
+  supabase\functions\workspace\index.ts:1618:        if (deleteFiles) {
+  supabase\functions\workspace\index.ts:1619:          for (const art of exclusiveArtifacts as Array<{ id: string; filename: string; storage_bucket?: string; storage_path: string }>) {
+  supabase\functions\workspace\index.ts:1620:            const bucket = art.storage_bucket || "workspace-artifacts";
+  supabase\functions\workspace\index.ts:1625:              confirmedArtifactIds.push(art.id);
+  supabase\functions\workspace\index.ts:1626:            }
+  supabase\functions\workspace\index.ts:1627:          }
+> supabase\functions\workspace\index.ts:1628:          for (const att of exclusiveAttachments as Array<{ id: string; filename: string; storage_bucket?: string; storage_path: string }>) {
+  supabase\functions\workspace\index.ts:1629:            const bucket = att.storage_bucket || "workspace-files";
+  supabase\functions\workspace\index.ts:1630:            const { error: rmErr } = await db.storage.from(bucket).remove([att.storage_path]);
+  supabase\functions\workspace\index.ts:1631:            if (rmErr && !/not found|no such|404/i.test(rmErr.message || "")) {
+  supabase\functions\workspace\index.ts:1632:              failedFiles.push({ filename: att.filename || "file", reason: "storage_remove_failed" });
+  supabase\functions\workspace\index.ts:1633:            } else {
+> supabase\functions\workspace\index.ts:1634:              confirmedAttachmentIds.push(att.id);
+  supabase\functions\workspace\index.ts:1635:            }
+  supabase\functions\workspace\index.ts:1636:          }
+  supabase\functions\workspace\index.ts:1637:
+> supabase\functions\workspace\index.ts:1638:          if (confirmedArtifactIds.length > 0 || confirmedAttachmentIds.length > 0) {
+> supabase\functions\workspace\index.ts:1639:            await safeRpc(db.rpc("direct_delete_confirmed_files", {
+  supabase\functions\workspace\index.ts:1640:              p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:1641:              p_artifact_ids: confirmedArtifactIds,
+> supabase\functions\workspace\index.ts:1642:              p_attachment_ids: confirmedAttachmentIds,
+  supabase\functions\workspace\index.ts:1643:            }));
+  supabase\functions\workspace\index.ts:1644:          }
+  supabase\functions\workspace\index.ts:1645:
+  supabase\functions\workspace\index.ts:1646:          if (failedFiles.length > 0) {
+  supabase\functions\workspace\index.ts:1647:            return reply({
+  supabase\functions\workspace\index.ts:1648:              error: `Couldn't delete associated file${failedFiles.length === 1 ? "" : "s"} (${failedFiles.map((f) => f.filename).join(", ")}). The chat was kept so you can try again.`,
+  supabase\functions\workspace\index.ts:1649:              code: "storage_delete_failed",
+  supabase\functions\workspace\index.ts:1650:              failed_files: failedFiles,
+> supabase\functions\workspace\index.ts:1651:              deleted_files_count: confirmedArtifactIds.length + confirmedAttachmentIds.length,
+  supabase\functions\workspace\index.ts:1652:              preserved_shared_count: Number(preview.shared_count || 0),
+  supabase\functions\workspace\index.ts:1653:            }, 502);
+  supabase\functions\workspace\index.ts:1654:          }
+  supabase\functions\workspace\index.ts:1655:        }
+  supabase\functions\workspace\index.ts:1656:
+> supabase\functions\workspace\index.ts:1657:        const { data: delRes, error: delErr } = await db.rpc("direct_delete_conversation", {
+  supabase\functions\workspace\index.ts:1658:          p_conversation: conversationId,
+  supabase\functions\workspace\index.ts:1659:          p_delete_files: deleteFiles,
+  supabase\functions\workspace\index.ts:1660:        });
+  supabase\functions\workspace\index.ts:1661:        if (delErr || !delRes) {
+  supabase\functions\workspace\index.ts:1662:          return reply({
+  supabase\functions\workspace\index.ts:1670:            ok: true,
+  supabase\functions\workspace\index.ts:1671:            already_deleted: Boolean(delRes.already_deleted),
+  supabase\functions\workspace\index.ts:1672:            deleted_chat: Boolean(delRes.deleted_chat),
+> supabase\functions\workspace\index.ts:1673:            deleted_files_count: confirmedArtifactIds.length + confirmedAttachmentIds.length,
+  supabase\functions\workspace\index.ts:1674:            deleted_artifact_ids: confirmedArtifactIds,
+> supabase\functions\workspace\index.ts:1675:            deleted_attachment_ids: confirmedAttachmentIds,
+  supabase\functions\workspace\index.ts:1676:            preserved_shared_count: Number(preview.shared_count || 0),
+  supabase\functions\workspace\index.ts:1677:            preserved_artifacts_count: Number(delRes.preserved_artifacts_count || 0),
+> supabase\functions\workspace\index.ts:1678:            preserved_attachments_count: Number(delRes.preserved_attachments_count || 0),
+  supabase\functions\workspace\index.ts:1679:            shared_files: [
+  supabase\functions\workspace\index.ts:1680:              ...(Array.isArray(preview.shared_artifacts) ? preview.shared_artifacts : []),
+> supabase\functions\workspace\index.ts:1681:              ...(Array.isArray(preview.shared_attachments) ? preview.shared_attachments : []),
+  supabase\functions\workspace\index.ts:1682:            ],
+  supabase\functions\workspace\index.ts:1683:          },
+  supabase\functions\workspace\index.ts:1684:        });
+  supabase\functions\workspace\index.ts:1685:      }
+  supabase\functions\workspace\index.ts:1686:
+  supabase\functions\workspace\index.ts:1695:      }
+  supabase\functions\workspace\index.ts:1696:
+  supabase\functions\workspace\index.ts:1697:      case "slot_status": {
+> supabase\functions\workspace\index.ts:1698:        const { data, error } = await db.rpc("direct_slot_status");
+  supabase\functions\workspace\index.ts:1699:        if (error) return reply({ error: "Unable to read slot status." }, 409);
+  supabase\functions\workspace\index.ts:1700:        return reply({ data });
+  supabase\functions\workspace\index.ts:1701:      }
+  supabase\functions\workspace\index.ts:1702:
+  supabase\functions\workspace\index.ts:1703:      case "artifacts": {
+  supabase\functions\workspace\index.ts:1754:          return reply({ error: "Artifact file missing from storage." }, 404);
+  supabase\functions\workspace\index.ts:1755:        }
+  supabase\functions\workspace\index.ts:1756:        const safeName = String(art.filename || "document.pdf").replace(/["\r\n]/g, "");
+> supabase\functions\workspace\index.ts:1757:        const disposition = b.inline === true ? `inline; filename="${safeName}"` : `attachment; filename="${safeName}"`;
+  supabase\functions\workspace\index.ts:1758:        return new Response(blob, {
+  supabase\functions\workspace\index.ts:1759:          status: 200,
+  supabase\functions\workspace\index.ts:1760:          headers: {
+  supabase\functions\workspace\index.ts:1761:            ...headers,
+  supabase\functions\workspace\index.ts:1762:            "Content-Type": art.mime_type || "application/pdf",
+  supabase\functions\workspace\index.ts:1770:      case "artifact_delete": {
+  supabase\functions\workspace\index.ts:1771:        const artifactId = typeof b.artifact_id === "string" ? b.artifact_id : "";
+  supabase\functions\workspace\index.ts:1772:        if (!artifactId) return reply({ error: "Artifact ID required." }, 400);
+> supabase\functions\workspace\index.ts:1773:        const { data: deleted, error: delErr } = await db.rpc("direct_delete_artifact", { p_artifact: artifactId });
+  supabase\functions\workspace\index.ts:1774:        if (delErr || !deleted) return reply({ error: "Artifact unavailable." }, 404);
+  supabase\functions\workspace\index.ts:1775:        const rec = deleted as { storage_bucket?: string; storage_path?: string };
+  supabase\functions\workspace\index.ts:1776:        if (rec.storage_bucket && rec.storage_path) {
+  supabase\functions\workspace\index.ts:1777:          await db.storage.from(rec.storage_bucket).remove([rec.storage_path]).catch(() => {});
+  supabase\functions\workspace\index.ts:1778:        }
+  supabase\functions\workspace\index.ts:1786:      }
+  supabase\functions\workspace\index.ts:1787:
+  supabase\functions\workspace\index.ts:1788:      case "usage_summary": {
+> supabase\functions\workspace\index.ts:1789:        const { data, error } = await db.rpc("direct_usage_summary");
+  supabase\functions\workspace\index.ts:1790:        if (error) return reply({ error: "Unable to load usage summary." }, 409);
+  supabase\functions\workspace\index.ts:1791:        return reply({ data });
+  supabase\functions\workspace\index.ts:1792:      }
+  supabase\functions\workspace\index.ts:1793:
+  supabase\functions\workspace\index.ts:1794:      default:
+  supabase\functions\workspace\index.ts:1795:        return reply({ error: "Unknown operation" }, 400);
+  supabase\functions\workspace\index.ts:1796:    }
+  supabase\functions\workspace\index.ts:1797:  } catch (err) {
+> supabase\functions\workspace\index.ts:1798:    if (err instanceof OllamaError) {
+  supabase\functions\workspace\index.ts:1799:      return reply({ error: err.message, code: err.code }, err.status);
+  supabase\functions\workspace\index.ts:1800:    }
+  supabase\functions\workspace\index.ts:1801:    return reply({ error: "Invalid request" }, 400);
+  supabase\functions\workspace\index.ts:1802:  }
+  supabase\functions\workspace\index.ts:1803:});
+
+===== FRONTEND MODEL SELECTION =====
+  web\app.js:17:  config: null,
+  web\app.js:18:  modelLoading: false,
+> web\app.js:19:  lastSelectedModel: "",
+  web\app.js:20:  generationPhase: "",
+  web\app.js:21:  lastOutcome: "",
+  web\app.js:22:  fork: null,
+  web\app.js:23:  reconnectTimer: 0,
+  web\app.js:48:};
+  web\app.js:49:
+> web\app.js:50:function formatModelName(raw) {
+> web\app.js:51:  if (!raw) return "TFM-8B";
+> web\app.js:52:  if (/^tfm-8b(?::latest)?$/i.test(raw)) return "TFM-8B";
+  web\app.js:53:  return raw.replace(/:latest$/i, "");
+  web\app.js:54:}
+  web\app.js:55:
+  web\app.js:56:function mergeContinuationText(base, addition) {
+  web\app.js:721:  if (modeVal) rows.push(["Response mode", String(modeVal)]);
+  web\app.js:722:  const modelVal = rawStats.model || rawStats.model_name;
+> web\app.js:723:  if (modelVal) rows.push(["Model", formatModelName(String(modelVal))]);
+  web\app.js:724:  if (rawStats.skipped_thinking === true) {
+  web\app.js:725:    rows.push(["Thinking", "Skipped"]);
+  web\app.js:726:  } else if (Number.isFinite(rawStats.thinking_ms) && rawStats.thinking_ms > 0) {
+  web\app.js:727:    rows.push(["Thinking", (rawStats.thinking_ms / 1000).toFixed(2) + " s"]);
+  web\app.js:1291:    state.selected = id;
+  web\app.js:1292:    state.fork = null;
+> web\app.js:1293:    clearAttachment();
+  web\app.js:1294:    restoreDraft(id);
+  web\app.js:1295:    renderHistory();
+  web\app.js:1296:    showChat(chat);
+  web\app.js:1297:    status("");
+  web\app.js:1309:  state.selected = null;
+  web\app.js:1310:  state.fork = null;
+> web\app.js:1311:  clearAttachment();
+  web\app.js:1312:  messages.replaceChildren();
+  web\app.js:1313:  $("jump").hidden = true;
+  web\app.js:1314:  follow = true;
+  web\app.js:1315:  $("welcome").hidden = false;
+  web\app.js:1476:    const deletedFiles = Number(result?.deleted_files_count || 0);
+  web\app.js:1477:    const sharedKept = Number(result?.preserved_shared_count || 0);
+> web\app.js:1478:    const preservedLib = Number(result?.preserved_artifacts_count || 0) + Number(result?.preserved_attachments_count || 0);
+  web\app.js:1479:    let notice = "Chat deleted";
+  web\app.js:1480:    if (result?.already_deleted) {
+  web\app.js:1481:      notice = "Chat already deleted";
+  web\app.js:1482:    } else if (deleteFiles && deletedFiles > 0 && sharedKept > 0) {
+  web\app.js:1521:  );
+  web\app.js:1522:  const unavailable = state.busy || !state.online || !hasModel || Boolean(tunnelBlocked);
+> web\app.js:1523:  const emptyPrompt = !input.value.trim() && !attachment;
+  web\app.js:1524:
+  web\app.js:1525:  $("send").disabled = unavailable || emptyPrompt;
+  web\app.js:1526:  $("attach").disabled = state.busy;
+  web\app.js:1527:  $("remove-file").disabled = state.busy;
+  web\app.js:1589:  if ($("conn-detail-status")) $("conn-detail-status").textContent = label;
+  web\app.js:1590:  if ($("conn-detail-backend")) $("conn-detail-backend").textContent = backendText;
+> web\app.js:1591:  if ($("conn-detail-model")) $("conn-detail-model").textContent = $("model").value ? formatModelName($("model").value) : "Unavailable";
+  web\app.js:1592:  if ($("conn-detail-embed")) {
+  web\app.js:1593:    $("conn-detail-embed").textContent = state.embeddingModels.length
+> web\app.js:1594:      ? "Ready (" + state.embeddingModels.map(formatModelName).join(", ") + ")"
+  web\app.js:1595:      : "Not detected";
+  web\app.js:1596:  }
+  web\app.js:1597:}
+  web\app.js:1598:
+  web\app.js:1617:  const selector = $("model");
+  web\app.js:1618:  const previous = selector.value;
+> web\app.js:1619:  if (previous) state.lastSelectedModel = previous;
+  web\app.js:1620:  state.modelLoading = true;
+  web\app.js:1621:  syncIndicators();
+  web\app.js:1622:  updateControls();
+  web\app.js:1623:
+  web\app.js:1655:      const option = document.createElement("option");
+  web\app.js:1656:      option.value = name;
+> web\app.js:1657:      option.textContent = formatModelName(name);
+  web\app.js:1658:      selector.append(option);
+  web\app.js:1659:    }
+  web\app.js:1660:
+> web\app.js:1661:    const choice = [state.lastSelectedModel, saved, previous, data.default_model, state.config?.model].find(m => state.chatModels.includes(m));
+  web\app.js:1662:    selector.value = choice || state.chatModels[0];
+> web\app.js:1663:    state.lastSelectedModel = selector.value;
+  web\app.js:1664:    state.online = true;
+  web\app.js:1665:  } catch (error) {
+  web\app.js:1666:    if (!state.busy) {
+  web\app.js:1667:      state.chatModels = [];
+  web\app.js:1822:  if (state.busy) return;
+  web\app.js:1823:  let message = input.value.trim();
+> web\app.js:1824:  if (!message && !attachment) return;
+> web\app.js:1825:  const attachedMeta = attachment ? { name: attachment.name, text: attachment.text } : null;
+> web\app.js:1826:  if (attachment) {
+> web\app.js:1827:    message = [message, "File: " + attachment.name + "\n" + attachment.text].filter(Boolean).join("\n\n");
+  web\app.js:1828:  }
+  web\app.js:1829:  if (message.length > 12000) {
+> web\app.js:1830:    status("Message and attachment exceed 12,000 characters.", true);
+  web\app.js:1831:    return;
+  web\app.js:1832:  }
+  web\app.js:1833:  await runGeneration(message, false, attachedMeta);
+  web\app.js:1834:}
+  web\app.js:1932:      input.value = "";
+  web\app.js:1933:      resizeInput();
+> web\app.js:1934:      clearAttachment();
+  web\app.js:1935:    } else if (reqKind === "continue") {
+  web\app.js:1936:      const existingAssistantNodes = [...messages.querySelectorAll(".msg.assistant")];
+  web\app.js:1937:      const lastAssistantNode = existingAssistantNodes[existingAssistantNodes.length - 1];
+  web\app.js:1938:      if (lastAssistantNode) {
+  web\app.js:2531:$("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+  web\app.js:2532:$("model").addEventListener("change", () => {
+> web\app.js:2533:  state.lastSelectedModel = $("model").value;
+  web\app.js:2534:  try { localStorage.setItem("ai-app-model", $("model").value); } catch {}
+  web\app.js:2535:  syncIndicators();
+  web\app.js:2536:  updateControls();
+  web\app.js:2537:});
+  web\app.js:2585:  lastModalTrigger = document.activeElement;
+  web\app.js:2586:  closeFloatingMenus();
+> web\app.js:2587:  const discovered = state.chatModels.length ? state.chatModels.map(formatModelName).join(", ") : "None detected";
+  web\app.js:2588:  const backendLabel = $("conn-detail-backend")?.textContent || "Local backend";
+  web\app.js:2589:  $("model-summary").textContent = backendLabel + " · " + discovered;
+  web\app.js:2590:  $("preferences").showModal();
+  web\app.js:2591:  const firstFocus = $("preferences").querySelector("button, input, select");
+  web\app.js:2616:});
+  web\app.js:2617:
+> web\app.js:2618:let attachment = null;
+  web\app.js:2619:let fileVersion = 0;
+  web\app.js:2620:
+> web\app.js:2621:function clearAttachment() {
+  web\app.js:2622:  fileVersion++;
+> web\app.js:2623:  attachment = null;
+  web\app.js:2624:  $("file").value = "";
+> web\app.js:2625:  if ($("attachment-bar")) $("attachment-bar").hidden = true;
+> web\app.js:2626:  if ($("attachment-name")) $("attachment-name").textContent = "";
+  web\app.js:2627:  $("remove-file").hidden = true;
+  web\app.js:2628:  updateControls();
+  web\app.js:2629:}
+  web\app.js:2630:
+  web\app.js:2632:  const file = $("file").files[0];
+  web\app.js:2633:  const version = ++fileVersion;
+> web\app.js:2634:  if (!file) { clearAttachment(); return; }
+  web\app.js:2635:  if (file.size > 48000) {
+> web\app.js:2636:    clearAttachment();
+  web\app.js:2637:    status("Choose a text file under 48 KB.", true);
+  web\app.js:2638:    return;
+  web\app.js:2639:  }
+  web\app.js:2640:  try {
+  web\app.js:2642:    if (version !== fileVersion) return;
+  web\app.js:2643:    if (fileText.includes("\u0000")) {
+> web\app.js:2644:      clearAttachment();
+  web\app.js:2645:      status("Only UTF-8 text files are supported.", true);
+  web\app.js:2646:      return;
+  web\app.js:2647:    }
+> web\app.js:2648:    attachment = { name: file.name, text: fileText };
+> web\app.js:2649:    if ($("attachment-bar")) $("attachment-bar").hidden = false;
+> web\app.js:2650:    if ($("attachment-name")) $("attachment-name").textContent = file.name;
+  web\app.js:2651:    $("remove-file").hidden = false;
+  web\app.js:2652:    updateControls();
+  web\app.js:2653:  } catch (error) {
+> web\app.js:2654:    clearAttachment();
+  web\app.js:2655:    status(error.message, true);
+  web\app.js:2656:  }
+  web\app.js:2657:};
+  web\app.js:2658:
+> web\app.js:2659:$("remove-file").onclick = clearAttachment;
+  web\app.js:2660:$("attach").onclick = () => $("file").click();
+  web\app.js:2661:
+  web\app.js:2662:window.addEventListener("workspace-project", () => {
+  web\app.js:2663:  if (!state.busy) {
+  web\index.html:89:              <div class="popover-row"><span>Status</span><strong id="conn-detail-status">Connecting…</strong></div>
+  web\index.html:90:              <div class="popover-row"><span>Backend</span><strong id="conn-detail-backend">Local backend</strong></div>
+> web\index.html:91:              <div class="popover-row"><span>Chat model</span><strong id="conn-detail-model">TFM-8B</strong></div>
+  web\index.html:92:              <div class="popover-row"><span>Embeddings</span><strong id="conn-detail-embed">Checking…</strong></div>
+  web\index.html:93:            </div>
+  web\index.html:94:          </div>
+  web\index.html:95:          <button id="theme" class="icon theme" type="button" aria-label="Switch color theme" title="Switch color theme">
+  web\index.html:108:          </div>
+  web\index.html:109:          <h1 id="greeting">What can I help you with?</h1>
+> web\index.html:110:          <p class="welcome-subtitle">Ask a question, debug code, work through math, or analyze documents with TFM-8B.</p>
+  web\index.html:111:          <div class="suggestions" aria-label="Conversation starters">
+  web\index.html:112:            <button type="button" data-prompt="Write a clean, well-tested Python function that ">
+  web\index.html:113:              <span class="sug-icon" aria-hidden="true">&lt;/&gt;</span>
+  web\index.html:114:              <span>Write code</span>
+  web\index.html:137:        <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+  web\index.html:138:        <form id="composer" class="composer">
+> web\index.html:139:          <div id="attachment-bar" class="attachment-bar" hidden>
+> web\index.html:140:            <span id="attachment-name" class="attachment-name"></span>
+> web\index.html:141:            <button id="remove-file" class="remove-file" type="button" aria-label="Remove attachment" title="Remove attachment">×</button>
+  web\index.html:142:          </div>
+  web\index.html:143:          <label class="sr-only" for="message">Message ThinkFrame AI</label>
+  web\index.html:144:          <textarea id="message" placeholder="Ask anything..." rows="1" maxlength="12000" required></textarea>
+  web\index.html:145:          <input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js" hidden>
+  web\index.html:149:            </button>
+  web\index.html:150:            <label class="sr-only" for="model">AI model</label>
+> web\index.html:151:            <select title="AI model" id="model" class="model-select" disabled>
+  web\index.html:152:              <option>Loading models…</option>
+  web\index.html:153:            </select>
+  web\index.html:154:            <button type="button" id="refresh-models" class="icon composer-icon" aria-label="Refresh installed models" title="Refresh installed models">
+  web\index.html:155:              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>
+  web\index.html:211:      <p>Conversations are stored securely in the workspace database. Appearance and profile preferences are saved locally in this browser.</p>
+  web\index.html:212:      <h3>About</h3>
+> web\index.html:213:      <p>ThinkFrame AI connects this workspace to TFM-8B and your configured Ollama backend.</p>
+  web\index.html:214:    </div>
+  web\index.html:215:  </dialog>
+  web\index.html:216:
+  web\index.html:217:  <dialog id="artifact-preview" class="preview-dialog" aria-labelledby="preview-title">
+  cloud\client.js:173: const blob=new Blob([uploaded.text],{type:'text/plain;charset=utf-8'});
+  cloud\client.js:174: const size=Math.max(1,blob.size);
+> cloud\client.js:175: const att=unwrap(await db.from('attachments').insert({name:uploaded.name.slice(0,255),bytes:size,conversation_id:chatId,project_id:null}).select('id').single());
+  cloud\client.js:176: try{
+> cloud\client.js:177:  unwrap(await db.from('conversation_attachments').insert({conversation_id:chatId,attachment_id:att.id}));
+  cloud\client.js:178:  unwrap(await db.storage.from('workspace-files').upload(uid+'/'+att.id,blob,{contentType:'text/plain;charset=utf-8'}));
+  cloud\client.js:179: }catch(e){
+> cloud\client.js:180:  await db.from('attachments').delete().eq('id',att.id).then(()=>{},()=>{});
+  cloud\client.js:181:  throw e;
+  cloud\client.js:182: }
+  cloud\client.js:183:}
+  cloud\client.js:184:window.workspaceFetch=async(path,options={})=>{
+  cloud\client.js:185: try{
+  cloud\client.js:186: const b=options.body?JSON.parse(options.body):{}, method=options.method||'GET';
+> cloud\client.js:187: if(path==='/api/config'){unwrap(await db.from('profiles').select('owner_id').limit(1));return response({provider:'ollama',model:'tfm-8b:latest'})}
+  cloud\client.js:188: if(path==='/api/models')return response(await listModels());
+  cloud\client.js:189: if(path==='/api/tools')return response({tools:await edge('tools')});
+  cloud\client.js:190: if(path==='/api/slot-status')return response(await edge('slot_status'));
+  cloud\client.js:191: if(path==='/api/usage-summary')return response(await edge('usage_summary'));
+  cloud\client.js:274:  const activeChatId=document.querySelector('.chat-name[aria-current="true"]')?.closest('.chat-item')?.dataset.chatId||null;
+  cloud\client.js:275:  by('cloud-feedback').textContent='Indexing document…';
+> cloud\client.js:276:  const a=unwrap(await db.from('attachments').insert({name:f.name,bytes:f.size,conversation_id:activeChatId,project_id:activeChatId?null:project}).select('id').single());
+> cloud\client.js:277:  if(activeChatId){unwrap(await db.from('conversation_attachments').insert({conversation_id:activeChatId,attachment_id:a.id}))}
+  cloud\client.js:278:  unwrap(await db.storage.from('workspace-files').upload(uid+'/'+a.id,f,{contentType:'application/octet-stream'}));
+> cloud\client.js:279:  await edge('document',{attachment:a.id,model});by('cloud-feedback').textContent='Document indexed.';await refreshPanel();
+  cloud\client.js:280: });
+  cloud\client.js:281: const docs=node('ul');panel.append(docs);
+  cloud\client.js:282: const genHeading=node('h4','Generated files');genHeading.hidden=true;panel.append(genHeading);
+  cloud\client.js:283: const artList=node('ul');panel.append(artList);
+  cloud\client.js:299:  const selected=document.querySelector('.chat-name[aria-current="true"]')?.closest('.chat-item')?.dataset.chatId;
+  cloud\client.js:300:  summary.textContent=selected?(unwrap(await db.from('conversations').select('summary').eq('id',selected).maybeSingle())?.summary||''):'';
+> cloud\client.js:301:  const [ps,ms,attachments,documents,logs,artifacts]=await Promise.all([rows('projects'),rows('memories'),rows('attachments'),rows('documents'),edge('usage'),edge('artifacts',{}).catch(()=>[])]);
+  cloud\client.js:302:  projects.replaceChildren(new Option('All conversations',''),...ps.map(x=>new Option(x.name,x.id)));projects.value=project||'';
+  cloud\client.js:303:  stored=ms;memoryList.replaceChildren(new Option('New memory',''),...ms.map(x=>new Option(x.content.slice(0,40),x.id)));memory.value='';
+> cloud\client.js:304:  docs.replaceChildren();for(const a of attachments){const li=node('li',a.name+' · '+(documents.find(d=>d.attachment_id===a.id)?.status||'Pending indexing'));docs.append(li);
+  cloud\client.js:305:   action(li,'Download',async()=>{const blob=unwrap(await db.storage.from('workspace-files').download(uid+'/'+a.id));const link=node('a');link.href=URL.createObjectURL(blob);link.download=a.name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)})}
+  cloud\client.js:306:  artList.replaceChildren();const readyArts=(artifacts||[]).filter(x=>x.status==='ready');genHeading.hidden=!readyArts.length;
+  cloud\client.js:307:  for(const art of readyArts){const li=node('li',art.filename+' ('+Math.max(1,Math.round((art.size_bytes||0)/1024))+' KB)');artList.append(li);
+  cloud\client.js:308:   action(li,'Download',async()=>{const blob=unwrap(await db.storage.from(art.storage_bucket||'workspace-artifacts').download(art.storage_path));const 
+link=node('a');link.href=URL.createObjectURL(blob);link.download=art.filename;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)})}
+> cloud\client.js:309:  usage.textContent=attachments.reduce((s,x)=>s+x.bytes,0)+' bytes registered · '+logs.length+' recent completed jobs';
+  cloud\client.js:310: }
+  cloud\client.js:311: window.addEventListener('workspace-sync',()=>{if(dialog.open && !panel.contains(document.activeElement))refreshPanel().catch(e=>by('cloud-feedback').textContent=e.message)});
+  cloud\client.js:312: by('settings').addEventListener('click',()=>refreshPanel().catch(e=>by('cloud-feedback').textContent=e.message));
+  cloud\client.js:313:}
+
+

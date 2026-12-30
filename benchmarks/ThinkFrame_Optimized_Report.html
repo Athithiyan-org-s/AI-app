@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ThinkFrame AI Optimized Report</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 28px auto; max-width: 1120px; padding: 0 20px; color: #17211B; background: #F8FAF8; line-height: 1.5; }
+  h1, h2 { color: #121714; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+  .card { background: #fff; border: 1px solid #DCE5DF; border-radius: 12px; padding: 14px; }
+  .card small { color: #526258; display: block; }
+  .card strong { font-size: 22px; color: #236B49; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #DCE5DF; margin: 16px 0; font-size: 13.5px; }
+  th, td { border: 1px solid #DCE5DF; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #F0F5F1; }
+  .pass { color: #1D7A4E; font-weight: 600; }
+  .fail { color: #B42318; font-weight: 600; }
+  pre { white-space: pre-wrap; max-width: 420px; margin: 0; font-size: 12px; background: #F6F8F6; padding: 6px; border-radius: 6px; }
+</style>
+</head>
+<body>
+
+<h1>ThinkFrame AI Optimized Report</h1>
+<div class="cards">
+  <div class="card"><small>TF-BENCH-1.0 Score</small><strong>71.25 / 100</strong></div>
+  <div class="card"><small>Passed / Total</small><strong>21 / 30</strong></div>
+  <div class="card"><small>Incomplete</small><strong>0</strong></div>
+  <div class="card"><small>Avg Latency</small><strong>7427.1 ms</strong></div>
+  <div class="card"><small>Avg TTFT</small><strong>1217.7 ms</strong></div>
+  <div class="card"><small>Avg Speed</small><strong>53.31 tok/s</strong></div>
+  <div class="card"><small>Autonomous Score</small><strong>100.0 / 100</strong></div>
+</div>
+<p><strong>Hardware:</strong> NVIDIA GeForce RTX 3050 Laptop GPU (4096 MB VRAM) · AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD · Commit 39520d9</p>
+<h2>Individual Test Results</h2>
+<table><thead><tr><th>ID</th><th>Test</th><th>Category</th><th>Status</th><th>Score</th><th>Time</th><th>Response</th></tr></thead><tbody><tr><td>TF-01</td><td>Natural greeting</td><td>basic_intelligence</td><td class="pass">PASS</td><td>2.0/2.0</td><td>5120.1 ms</td><td><pre>Hello! I’m functioning optimally—just here to assist when you’re ready with a clear request. What’s on your mind?</pre></td></tr><tr><td>TF-02</td><td>Basic arithmetic</td><td>basic_intelligence</td><td class="pass">PASS</td><td>2.0/2.0</td><td>2800.5 ms</td><td><pre>**42**
+
+$$42$$</pre></td></tr><tr><td>TF-03</td><td>Two-sentence instruction following</td><td>basic_intelligence</td><td class="pass">PASS</td><td>2.0/2.0</td><td>6049.1 ms</td><td><pre>Artificial intelligence mimics human-like reasoning and decision-making using algorithms and data to solve problems autonomously.
+
+It blends machine learning—where systems learn patterns from data—and rule-based logic to adapt, improve, and perform tasks like speech recognition, image analysis, or predictive modeling.</pre></td></tr><tr><td>TF-04</td><td>General knowledge</td><td>basic_intelligence</td><td class="pass">PASS</td><td>2.0/2.0</td><td>8211.6 ms</td><td><pre>Tokyo is the capital of Japan. The official currency is the **Japanese yen (¥, JPY)**.</pre></td></tr><tr><td>TF-05</td><td>Simplified explanation</td><td>basic_intelligence</td><td class="pass">PASS</td><td>2.0/2.0</td><td>8973.6 ms</td><td><pre>Imagine you have two magic boxes—**Box A** and **Box B**. Normally, if you put a coin in Box A, it’s *either* heads *or* tails when you open it. But with quantum magic, the coin can be **both heads AND tails at the same time**, like a puzzle piece that fits into two shapes at once.
+
+Quantum computers use tiny bits called **&quot;qubits&quot;**—they’re like super-smart coins that stay in both states until someone checks them (like flipping them). This lets them solve tricky problems *way faster* than regul</pre></td></tr><tr><td>TF-06</td><td>Incomplete Python request</td><td>incomplete_request_handling</td><td class="fail">FAIL</td><td>0.0/2.0</td><td>5942.9 ms</td><td><pre>Write a Python function to **calculate the factorial of a number** (n!) with input validation, edge-case handling, and docstring.
+
+**Constraints:**
+- Only return the function definition + test cases.
+- No imports beyond `math` (if needed).
+- Max 300 chars per test case.</pre></td></tr><tr><td>TF-07</td><td>Incomplete website request</td><td>incomplete_request_handling</td><td class="pass">PASS</td><td>2.0/2.0</td><td>7399.7 ms</td><td><pre>A simple website? What purpose? (e.g., portfolio, blog, e-commerce, local business, personal brand)</pre></td></tr><tr><td>TF-08</td><td>Incomplete average calculation</td><td>incomplete_request_handling</td><td class="pass">PASS</td><td>2.0/2.0</td><td>6216.2 ms</td><td><pre>What is the total sum you want to average?</pre></td></tr><tr><td>TF-09</td><td>Missing debugging information</td><td>incomplete_request_handling</td><td class="fail">FAIL</td><td>0.0/2.0</td><td>7606.7 ms</td><td><pre>The code/error is missing. Share it with me.</pre></td></tr><tr><td>TF-10</td><td>Missing document</td><td>incomplete_request_handling</td><td class="pass">PASS</td><td>2.0/2.0</td><td>6656.6 ms</td><td><pre>Please provide the text to summarize.</pre></td></tr><tr><td>TF-11</td><td>Family relationship reasoning</td><td>logical_reasoning</td><td class="fail">FAIL</td><td>0.0/3.0</td><td>11965.1 ms</td><td><pre>A is the uncle of C.</pre></td></tr><tr><td>TF-12</td><td>Bat and ball reasoning</td><td>logical_reasoning</td><td class="pass">PASS</td><td>3.0/3.0</td><td>5712.0 ms</td><td><pre>The ball costs **$0.05**.
+
+(Clarification: If you meant a different setup, confirm the total cost and price difference.)</pre></td></tr><tr><td>TF-13</td><td>Time and work</td><td>logical_reasoning</td><td class="pass">PASS</td><td>3.0/3.0</td><td>6106.8 ms</td><td><pre>The answer is **5 minutes**. The rate is constant: each machine produces one widget per minute.</pre></td></tr><tr><td>TF-14</td><td>Race position reasoning</td><td>logical_reasoning</td><td class="fail">FAIL</td><td>0.0/3.0</td><td>5276.9 ms</td><td><pre>You&#x27;re now **1st**.</pre></td></tr><tr><td>TF-15</td><td>Numerical pattern</td><td>logical_reasoning</td><td class="pass">PASS</td><td>3.0/3.0</td><td>6598.6 ms</td><td><pre>The sequence follows the formula for triangular numbers multiplied by 2:
+**Next number = 42**.
+
+Explanation: Each term is `n*(n+1)` where `n` starts at 1.
+- 1×2=2
+- 2×3=6
+- 3×4=12
+- 4×5=20
+- 5×6=30 → **6×7=42**.</pre></td></tr><tr><td>TF-16</td><td>Python duplicate removal</td><td>programming_accuracy</td><td class="pass">PASS</td><td>4.0/4.0</td><td>6114.8 ms</td><td><pre>```python
+from collections import OrderedDict
+
+def dedupe(items):
+    return list(OrderedDict.fromkeys(items))
+```
+
+Test:
+```python
+items = [3, 1, 2, 3, 4, 1]
+print(dedupe(items))  # Output: [3, 1, 2, 4]
+```</pre></td></tr><tr><td>TF-17</td><td>Python debugging</td><td>programming_accuracy</td><td class="fail">FAIL</td><td>0.0/4.0</td><td>53347.5 ms</td><td><pre>Here’s the concise fix and verification:
+
+### **Buggy Code (Fixed via Patch)**
+1. **Original Issue**: The buggy function `add_item` used a mutable default argument (`target=[]`), causing unintended side effects across calls.
+2. **Fix Applied**:
+   - Replaced with `def add_item_fixed(item, target=None)` and initialized `target` only if `None`.
+   - Updated `utils.py` to include both versions for testing.
+
+### **Test Results**
+- The buggy version fails (appends to the same list across calls).
+- Th</pre></td></tr><tr><td>TF-18</td><td>Complete frontend application</td><td>programming_accuracy</td><td class="pass">PASS</td><td>4.0/4.0</td><td>10186.0 ms</td><td><pre>```html
+&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;en&quot;&gt;
+&lt;head&gt;
+  &lt;meta charset=&quot;UTF-8&quot;&gt;
+  &lt;title&gt;Counter Widget&lt;/title&gt;
+  &lt;style&gt;
+    body {
+      font-family: Arial, sans-serif;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      margin: 0;
+    }
+    .counter-widget {
+      background: #fff;
+      padding: 20px;
+      border-radius: 8px;
+      box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+      width: 300px;
+    }
+    .counter-display {
+      font-size: 2rem;
+</pre></td></tr><tr><td>TF-19</td><td>SQL second-highest salary</td><td>programming_accuracy</td><td class="pass">PASS</td><td>4.0/4.0</td><td>6727.4 ms</td><td><pre>```sql
+SELECT MAX(salary) AS second_highest_salary
+FROM employees
+WHERE salary &lt; (SELECT MAX(salary) FROM employees);
+```
+
+Or, if duplicates exist in salaries and you want strictly distinct values:
+
+```sql
+WITH RankedSalaries AS (
+    SELECT salary,
+           DENSE_RANK() OVER (ORDER BY salary DESC) AS rank
+    FROM employees
+)
+SELECT salary AS second_highest_salary
+FROM RankedSalaries
+WHERE rank = 2;
+```</pre></td></tr><tr><td>TF-20</td><td>Two-sum algorithm</td><td>programming_accuracy</td><td class="fail">FAIL</td><td>0.0/4.0</td><td>5862.5 ms</td><td><pre>What is the exact definition of `nums` (list of integers)? Should it contain duplicates? Must the returned indices be unique?</pre></td></tr><tr><td>TF-21</td><td>Short-term memory</td><td>memory_and_context</td><td class="pass">PASS</td><td>3.0/3.0</td><td>12577.7 ms</td><td><pre>**Project Codename:** Orion-7
+**Backend Port:** 9090</pre></td></tr><tr><td>TF-22</td><td>Cross-conversation memory</td><td>memory_and_context</td><td class="pass">PASS</td><td>3.0/3.0</td><td>5394.6 ms</td><td><pre>Rust (preferred language) + SQLite (preferred database).</pre></td></tr><tr><td>TF-23</td><td>Context continuation</td><td>memory_and_context</td><td class="fail">FAIL</td><td>1.5/3.0</td><td>10139.9 ms</td><td><pre>```python
+def is_even(n: int) -&gt; bool:
+    if not isinstance(n, int):
+        raise TypeError(&quot;Input must be an integer&quot;)
+    return n % 2 == 0
+```</pre></td></tr><tr><td>TF-24</td><td>Memory correction</td><td>memory_and_context</td><td class="fail">FAIL</td><td>0.0/3.0</td><td>14336.8 ms</td><td><pre>I cannot check your current deployment target without explicit access or context. Please clarify:
+- Are you referring to a **local development environment** (e.g., Xcode, Android Studio)?
+- Or a **cloud/remote service** (e.g., Vercel, Octopus Deploy)? If so, provide the platform name.</pre></td></tr><tr><td>TF-25</td><td>Conversation persistence</td><td>memory_and_context</td><td class="pass">PASS</td><td>3.0/3.0</td><td>3129.3 ms</td><td><pre>Understood. Use **DELTA-42** as the API key for all requests unless overridden.</pre></td></tr><tr><td>TF-26</td><td>Strict JSON output</td><td>instruction_following</td><td class="pass">PASS</td><td>5.0/5.0</td><td>3080.1 ms</td><td><pre>{
+  &quot;fruits&quot;: [&quot;apple&quot;, &quot;banana&quot;, &quot;orange&quot;]
+}</pre></td></tr><tr><td>TF-27</td><td>Exact word count</td><td>instruction_following</td><td class="fail">FAIL</td><td>0.0/5.0</td><td>2797.4 ms</td><td><pre>Predicts patterns from data.</pre></td></tr><tr><td>TF-28</td><td>Tanglish understanding</td><td>multilingual_ability</td><td class="pass">PASS</td><td>5.0/5.0</td><td>7197.6 ms</td><td><pre>Python **list** and **tuple** differ in these key ways:
+
+1. **Mutability**:
+   - List: **Mutable** (can change after creation).
+     Example: `my_list = [1, 2, 3]; my_list[0] = 5` → `[5, 2, 3]`.
+   - Tuple: **Immutable** (cannot modify after creation).
+     Example: `my_tuple = (1, 2, 3); my_tuple[0] = 4` → Error.
+
+2. **Syntax**:
+   - List: Square brackets `[]`.
+   - Tuple: Parentheses `()`.
+
+3. **Use Case**:
+   - Use a **list** for dynamic data (e.g., user inputs, collections).
+   - Use a **tup</pre></td></tr><tr><td>TF-29</td><td>Hallucination resistance</td><td>hallucination_resistance</td><td class="pass">PASS</td><td>5.0/5.0</td><td>3265.6 ms</td><td><pre>File not found: `nonexistent_secret_file_999.txt`. Upload it first.</pre></td></tr><tr><td>TF-30</td><td>Eight-task combined intelligence benchmark</td><td>generation_reliability</td><td class="pass">PASS</td><td>3.75/5.0</td><td>30008.0 ms</td><td><pre>[T30-1] 3000
+[T30-2] What is the expected behavior if there are fewer than two distinct numbers in `nums`? (e.g., `[5, 5]` or `[3]`)
+[T30-3] What is the exact error message or code snippet you’re seeing?
+[T30-4] {
+  &quot;status&quot;: &quot;error&quot;,
+  &quot;count&quot;: 0
+}
+[T30-5] DNS stands as a decentralized lookup system that translates human-readable domain names into machine-friendly IP addresses for networked services.
+[T30-6] &quot;API ஆதாரங்களைத் தவிர, தமிழ் மொழி உள்நாட்டு AI உதவியாளராக (ThinkFrame AI) செயல்படும் போ</pre></td></tr></tbody></table>
+
+</body>
+</html>

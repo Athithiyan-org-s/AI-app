@@ -155,12 +155,9 @@ test('manual thinking effort maps to supported modes, preserving auto and contin
   assert.equal(routeReasoning({...hard,kind:'summary',requestedEffort:'low'}).mode,'standard');
   assert.deepEqual(routeReasoning({...hard,requestedEffort:'extra-high'}),routeReasoning(hard));
 });
-test('thinking effort slider starts in auto and forwards explicit overrides', () => {
-  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+test('automatic routing stays default and preserves explicit effort forwarding when supplied', () => {
   const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   const edge = readFileSync(new URL('../supabase/functions/workspace/index.ts', import.meta.url), 'utf8');
-  assert.match(html, /id="thinking-effort-range" type="range" min="0" max="3" step="1" value="0"/);
-  assert.match(html, /aria-controls="thinking-effort-popover"/);
   assert.match(appJs, /thinkingEffort: 0/);
   assert.match(appJs, /payload\.thinking_effort = generationEffort/);
   assert.match(appJs, /generationEffort !== "auto"/);

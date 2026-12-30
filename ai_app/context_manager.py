@@ -1,0 +1,208 @@
+"""Token-aware adaptive context management using llama-server /tokenize."""
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+_TOKEN_CACHE_MAX = 512
+_TOKEN_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
+_TOKEN_CACHE_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                timeout=1.0,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            )
+        return _HTTP_CLIENT
+
+
+def _heuristic_token_count(text: str) -> int:
+    # Non-ASCII scripts (e.g. Tamil) tokenize at ~1.5-2 chars/token; ASCII at ~4 chars/token
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, (ascii_chars // 4) + (non_ascii // 2) + 1)
+
+
+@dataclass
+class ContextBudget:
+    context_limit: int  # 2048 | 4096 | 8192
+    reserved_output: int
+    available_input_tokens: int
+    used_input_tokens: int
+    compressed_turns: int
+
+
+def count_tokens(text: str, llama_url: str = "http://127.0.0.1:8081") -> int:
+    """Count tokens via cached keep-alive llama-server /tokenize with fast heuristic fallback."""
+    if not text:
+        return 0
+    if not llama_url:
+        return _heuristic_token_count(text)
+    key = (llama_url, hashlib.blake2b(text.encode("utf-8", errors="ignore"), digest_size=12).hexdigest())
+    with _TOKEN_CACHE_LOCK:
+        cached = _TOKEN_CACHE.get(key)
+        if cached is not None:
+            _TOKEN_CACHE.move_to_end(key)
+            return cached
+    try:
+        r = _get_http_client().post(f"{llama_url}/tokenize", json={"content": text})
+        if r.status_code == 200:
+            toks = r.json().get("tokens")
+            if isinstance(toks, list):
+                n = len(toks)
+                with _TOKEN_CACHE_LOCK:
+                    _TOKEN_CACHE[key] = n
+                    if len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+                        _TOKEN_CACHE.popitem(last=False)
+                return n
+    except Exception:
+        pass
+    return _heuristic_token_count(text)
+
+
+def select_context_limit(category: str, reasoning_effort: str, max_supported: int = 8192) -> int:
+    """Adaptive context allocation: 2048 simple single-turn, 4096 ordinary/coding, 8192 deep/complex."""
+    if category in ("conversation", "general_knowledge", "mathematics") and reasoning_effort == "fast":
+        return min(2048, max_supported)
+    if reasoning_effort == "deep" or category in ("software_engineering", "complex_reasoning", "coding_assistance", "general_assistance"):
+        return min(8192, max_supported)
+    return min(4096, max_supported)
+
+
+def _deduplicate_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    prev_sig: tuple[str, str] | None = None
+    for m in history:
+        role = str(m.get("role", "user"))
+        content = str(m.get("content", "")).strip()
+        if not content:
+            continue
+        sig = (role, re.sub(r"\s+", " ", content))
+        if sig == prev_sig:
+            continue
+        prev_sig = sig
+        cleaned.append({"role": role, "content": str(m.get("content", ""))})
+    return cleaned
+
+
+def pack_context_messages(
+    system_prompt: str,
+    history: list[dict[str, Any]],
+    *,
+    category: str = "general_assistance",
+    reasoning_effort: str = "standard",
+    reserved_output: int = 1024,
+    llama_url: str = "http://127.0.0.1:8081",
+    max_supported_ctx: int = 8192,
+    context_strategy: str = "standard",
+    context_relevance: str = "full",
+) -> tuple[list[dict[str, Any]], ContextBudget]:
+    """Pack system prompt + recent/summarized history within actual token budget."""
+    ctx_limit = select_context_limit(category, reasoning_effort, max_supported=max_supported_ctx)
+    cleaned_history = _deduplicate_history(history)
+
+    # Apply context relevance strategy
+    if context_relevance == "minimal" or context_strategy in ("greeting", "topic_change"):
+        # Minimal context: keep only the most recent user message + maybe last assistant response
+        kept_recent = []
+        for msg in reversed(cleaned_history):
+            if msg.get("role") == "user":
+                kept_recent = [msg]
+                break
+        # Add assistant response if it immediately follows
+        if cleaned_history and cleaned_history[-1].get("role") == "assistant":
+            kept_recent.append(cleaned_history[-1])
+        cleaned_history = list(reversed(kept_recent))
+    elif context_strategy == "follow_up" and context_relevance == "relevant":
+        # Keep recent turns but limit to ~4 exchanges for follow-up
+        cleaned_history = cleaned_history[-8:]
+    elif context_strategy == "continuation":
+        # Keep more history for continuation - up to 20 turns
+        cleaned_history = cleaned_history[-20:]
+
+    if len(cleaned_history) > 2 and ctx_limit < 4096:
+        ctx_limit = min(4096, max_supported_ctx)
+
+    sys_tokens = count_tokens(system_prompt, llama_url) + 12
+    latest_user_tokens = count_tokens(cleaned_history[-1]["content"], llama_url) + 8 if cleaned_history else 0
+    min_needed_input = sys_tokens + latest_user_tokens + 64
+
+    # Expand up to max_supported_ctx if system prompt + latest message + reserved output require more room
+    if min_needed_input + reserved_output > ctx_limit and ctx_limit < max_supported_ctx:
+        ctx_limit = max_supported_ctx
+
+    effective_reserved = min(reserved_output, max(256, ctx_limit - min_needed_input))
+    avail = max(sys_tokens + latest_user_tokens, ctx_limit - effective_reserved)
+
+    kept_recent: list[dict[str, Any]] = []
+    used = sys_tokens
+    compressed_count = 0
+
+    # Keep most recent messages first, always preserving the latest user message
+    for msg in reversed(cleaned_history):
+        c = msg["content"]
+        t = count_tokens(c, llama_url) + 8
+        if not kept_recent or (used + t) <= avail:
+            kept_recent.append(msg)
+            used += t
+        else:
+            compressed_count += 1
+
+    kept_recent.reverse()
+
+    # If older turns were dropped, summarize them preserving user requirements, overrides & decisions
+    if compressed_count > 0:
+        dropped = cleaned_history[:compressed_count]
+        override_re = re.compile(
+            r"\b(?:actually|instead|change|replace|remove|don't|do not|never|must|only|use|switch|require|constraint)\b",
+            re.IGNORECASE,
+        )
+        anchor = dropped[:2]
+        mod_turns = [m for m in dropped[2:] if m.get("role") == "user" and override_re.search(m.get("content", ""))]
+        tail_dropped = dropped[2:][-6:]
+        bullets: list[str] = []
+        seen_bullets: set[str] = set()
+        for m in anchor + mod_turns[-4:] + tail_dropped:
+            role = m.get("role", "user")
+            is_mod = role == "user" and bool(override_re.search(m.get("content", "")))
+            limit = 280 if is_mod else (200 if role == "user" else 110)
+            snippet = m.get("content", "").replace("\n", " ").strip()[:limit]
+            tag = " [MODIFICATION/CONSTRAINT]" if is_mod else ""
+            bullet = f"- {role}{tag}: {snippet}"
+            if bullet not in seen_bullets:
+                seen_bullets.add(bullet)
+                bullets.append(bullet)
+        summary_msg = {
+            "role": "system",
+            "content": "Prior conversation summary (newer modifications override conflicting older ones; retain unchanged constraints):\n" + "\n".join(bullets),
+        }
+        st = count_tokens(summary_msg["content"], llama_url) + 8
+        while used + st > avail and len(kept_recent) > 1:
+            evicted = kept_recent.pop(0)
+            used -= count_tokens(evicted.get("content", ""), llama_url) + 8
+            compressed_count += 1
+        if used + st <= avail:
+            kept_recent.insert(0, summary_msg)
+            used += st
+
+    packed = [{"role": "system", "content": system_prompt}] + kept_recent
+    budget = ContextBudget(
+        context_limit=ctx_limit,
+        reserved_output=effective_reserved,
+        available_input_tokens=avail,
+        used_input_tokens=used,
+        compressed_turns=compressed_count,
+    )
+    return packed, budget

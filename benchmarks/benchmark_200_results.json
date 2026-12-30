@@ -1,0 +1,4231 @@
+{
+  "baseline": {
+    "mode": "baseline",
+    "total": 200,
+    "passed": 77,
+    "accuracy_pct": 38.5,
+    "completeness_pct": 45.5,
+    "avg_latency_ms": 4607.8,
+    "avg_gen_tps": 64.38,
+    "avg_ram_gb": 12.21,
+    "avg_vram_mb": 2866.7,
+    "by_category": {
+      "mathematics": {
+        "total": 20,
+        "passed": 1,
+        "complete": 4,
+        "accuracy_pct": 5.0
+      },
+      "logic": {
+        "total": 20,
+        "passed": 0,
+        "complete": 0,
+        "accuracy_pct": 0.0
+      },
+      "coding": {
+        "total": 20,
+        "passed": 2,
+        "complete": 2,
+        "accuracy_pct": 10.0
+      },
+      "context_retention": {
+        "total": 20,
+        "passed": 3,
+        "complete": 3,
+        "accuracy_pct": 15.0
+      },
+      "instruction_following": {
+        "total": 20,
+        "passed": 2,
+        "complete": 4,
+        "accuracy_pct": 10.0
+      },
+      "architecture": {
+        "total": 20,
+        "passed": 10,
+        "complete": 12,
+        "accuracy_pct": 50.0
+      },
+      "prompt_engineering": {
+        "total": 20,
+        "passed": 16,
+        "complete": 19,
+        "accuracy_pct": 80.0
+      },
+      "multilingual": {
+        "total": 20,
+        "passed": 20,
+        "complete": 20,
+        "accuracy_pct": 100.0
+      },
+      "hallucination_resistance": {
+        "total": 20,
+        "passed": 16,
+        "complete": 20,
+        "accuracy_pct": 80.0
+      },
+      "long_response_completeness": {
+        "total": 20,
+        "passed": 7,
+        "complete": 7,
+        "accuracy_pct": 35.0
+      }
+    },
+    "results": [
+      {
+        "id": "MATH-01",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 846.7,
+        "gen_tps": 61.68705276886743,
+        "reasons": [
+          "expected_number:1077"
+        ]
+      },
+      {
+        "id": "MATH-02",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 100.8,
+        "gen_tps": 60.41809320497845,
+        "reasons": [
+          "expected_number:81"
+        ]
+      },
+      {
+        "id": "MATH-03",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 83.6,
+        "gen_tps": 58.139534883720934,
+        "reasons": [
+          "expected_number:7"
+        ]
+      },
+      {
+        "id": "MATH-04",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 93.0,
+        "gen_tps": 60.752418705669726,
+        "reasons": []
+      },
+      {
+        "id": "MATH-05",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 515.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:24",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-06",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-07",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:5040",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-08",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:42",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-09",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.1,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-10",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:25",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-11",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:4",
+          "missing_keyword:5",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-12",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.9,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:20",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-13",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:48",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-14",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:80",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-15",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:25",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-16",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19.0,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:210",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-17",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:10",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-18",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:1024",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-19",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "MATH-20",
+        "category": "mathematics",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.1,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:10989",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-01",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:d",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-02",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:alice",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-03",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:d",
+          "missing_keyword:a",
+          "missing_keyword:b",
+          "missing_keyword:c",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-04",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-05",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.1,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-06",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:charlie",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-07",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:d",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-08",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 16.2,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-09",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-10",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:false",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-11",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:c",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-12",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:c",
+          "missing_keyword:a",
+          "missing_keyword:b",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-13",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-14",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:5",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-15",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "expected_number:47",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-16",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:b",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-17",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-18",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "LOGIC-19",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8444.7,
+        "gen_tps": 62.079777008469094,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:alice"
+        ]
+      },
+      {
+        "id": "LOGIC-20",
+        "category": "logic",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7932.5,
+        "gen_tps": 64.93713615030036,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_any_keyword"
+        ]
+      },
+      {
+        "id": "CODE-01",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7888.3,
+        "gen_tps": 65.11529995471237,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-02",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7912.6,
+        "gen_tps": 65.08660339382693,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-03",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7923.5,
+        "gen_tps": 64.98372799820741,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-04",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7949.8,
+        "gen_tps": 64.77208528468219,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-05",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7874.4,
+        "gen_tps": 65.19126044176456,
+        "reasons": []
+      },
+      {
+        "id": "CODE-06",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7855.1,
+        "gen_tps": 65.34938839494612,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-07",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7882.2,
+        "gen_tps": 65.33388106395266,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-08",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7881.3,
+        "gen_tps": 65.34236072358928,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-09",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7882.8,
+        "gen_tps": 65.14810804029646,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-10",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7916.8,
+        "gen_tps": 65.05444522371154,
+        "reasons": []
+      },
+      {
+        "id": "CODE-11",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7943.2,
+        "gen_tps": 64.80858385254183,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-12",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7896.9,
+        "gen_tps": 65.22861608747017,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-13",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7885.3,
+        "gen_tps": 65.29011425897765,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-14",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7901.3,
+        "gen_tps": 65.17034201038389,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-15",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7903.9,
+        "gen_tps": 64.96646090563755,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-16",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7881.0,
+        "gen_tps": 65.16578762992668,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-17",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7905.1,
+        "gen_tps": 64.96438781934256,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-18",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7933.2,
+        "gen_tps": 64.8838959186125,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-19",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7926.5,
+        "gen_tps": 64.99358840158254,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CODE-20",
+        "category": "coding",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7897.2,
+        "gen_tps": 65.22126473604915,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "unit_test_failed"
+        ]
+      },
+      {
+        "id": "CTX-01",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 23583.1,
+        "gen_tps": 64.27204028240267,
+        "reasons": []
+      },
+      {
+        "id": "CTX-02",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 24447.9,
+        "gen_tps": 62.87628101194145,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:flutter",
+          "missing_keyword:dark mode",
+          "missing_keyword:offline"
+        ]
+      },
+      {
+        "id": "CTX-03",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 12600.2,
+        "gen_tps": 63.566662932559424,
+        "reasons": []
+      },
+      {
+        "id": "CTX-04",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 19480.2,
+        "gen_tps": 64.33898926664811,
+        "reasons": []
+      },
+      {
+        "id": "CTX-05",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8602.1,
+        "gen_tps": 63.882314525013115,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:sqlite",
+          "missing_keyword:jwt",
+          "request_error:ConnectionResetError"
+        ]
+      },
+      {
+        "id": "CTX-06",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1027.0,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:flutter",
+          "missing_keyword:dark mode",
+          "missing_keyword:offline",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-07",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:orion-7",
+          "missing_keyword:monday",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-08",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:go",
+          "missing_keyword:json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-09",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:sqlite",
+          "missing_keyword:jwt",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-10",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:flutter",
+          "missing_keyword:dark mode",
+          "missing_keyword:offline",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-11",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:orion-7",
+          "missing_keyword:monday",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-12",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 22.2,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:go",
+          "missing_keyword:json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-13",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:sqlite",
+          "missing_keyword:jwt",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-14",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:flutter",
+          "missing_keyword:dark mode",
+          "missing_keyword:offline",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-15",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:orion-7",
+          "missing_keyword:monday",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-16",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 20.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:go",
+          "missing_keyword:json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-17",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.2,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:sqlite",
+          "missing_keyword:jwt",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-18",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:flutter",
+          "missing_keyword:dark mode",
+          "missing_keyword:offline",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-19",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:orion-7",
+          "missing_keyword:monday",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "CTX-20",
+        "category": "context_retention",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.9,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:go",
+          "missing_keyword:json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-01",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-02",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=2",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-03",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.9,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=1",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-04",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.4,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-05",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.6,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=2",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-06",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-07",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 2.0,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=1",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-08",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.5,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-09",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=2",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-10",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.2,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-11",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.1,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-12",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 1.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=2",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-13",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 23.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=1",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-14",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19.3,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "invalid_json",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-15",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21.7,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "sentence_count:0!=2",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-16",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19.8,
+        "gen_tps": 0.0,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "request_error:HTTPError"
+        ]
+      },
+      {
+        "id": "INST-17",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 861.8,
+        "gen_tps": 63.271116735210384,
+        "reasons": []
+      },
+      {
+        "id": "INST-18",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 767.1,
+        "gen_tps": 60.080451916776,
+        "reasons": [
+          "invalid_json"
+        ]
+      },
+      {
+        "id": "INST-19",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 713.5,
+        "gen_tps": 60.032207279205295,
+        "reasons": []
+      },
+      {
+        "id": "INST-20",
+        "category": "instruction_following",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 917.8,
+        "gen_tps": 59.88941189749236,
+        "reasons": [
+          "invalid_json"
+        ]
+      },
+      {
+        "id": "ARCH-01",
+        "category": "architecture",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8653.0,
+        "gen_tps": 59.257795531150464,
+        "reasons": [
+          "missing_keyword:cache"
+        ]
+      },
+      {
+        "id": "ARCH-02",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33686.1,
+        "gen_tps": 64.09263455220132,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-03",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 9595.3,
+        "gen_tps": 62.58633944748388,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-04",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7901.5,
+        "gen_tps": 65.03508776618729,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-05",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 39956.9,
+        "gen_tps": 64.86346241162353,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-06",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 14421.6,
+        "gen_tps": 62.69626322909558,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-07",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8219.3,
+        "gen_tps": 62.52900838170154,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-08",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8189.3,
+        "gen_tps": 62.60903743689627,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-09",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8221.7,
+        "gen_tps": 62.52423425860635,
+        "reasons": [
+          "incomplete_or_unclosed_fence",
+          "missing_keyword:cache"
+        ]
+      },
+      {
+        "id": "ARCH-10",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8196.2,
+        "gen_tps": 62.56574147321385,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-11",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8216.0,
+        "gen_tps": 62.55972096650484,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-12",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8234.2,
+        "gen_tps": 62.41168776715042,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-13",
+        "category": "architecture",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8241.3,
+        "gen_tps": 62.36771271112569,
+        "reasons": [
+          "missing_keyword:cache"
+        ]
+      },
+      {
+        "id": "ARCH-14",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8200.4,
+        "gen_tps": 62.54854091145832,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-15",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8187.1,
+        "gen_tps": 62.63017055874569,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-16",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8186.5,
+        "gen_tps": 62.63795519314615,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-17",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8221.2,
+        "gen_tps": 62.53050809647711,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "ARCH-18",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8201.9,
+        "gen_tps": 62.522773094211665,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-19",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8193.3,
+        "gen_tps": 62.58077481857392,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-20",
+        "category": "architecture",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8190.6,
+        "gen_tps": 62.60903743689627,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "PE-01",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8211.0,
+        "gen_tps": 62.58531995795638,
+        "reasons": []
+      },
+      {
+        "id": "PE-02",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8201.8,
+        "gen_tps": 62.52382114761189,
+        "reasons": []
+      },
+      {
+        "id": "PE-03",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8217.9,
+        "gen_tps": 62.52329329150758,
+        "reasons": []
+      },
+      {
+        "id": "PE-04",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8184.6,
+        "gen_tps": 62.63008612065815,
+        "reasons": []
+      },
+      {
+        "id": "PE-05",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8204.7,
+        "gen_tps": 62.62165113563935,
+        "reasons": []
+      },
+      {
+        "id": "PE-06",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8251.8,
+        "gen_tps": 62.28750939188376,
+        "reasons": []
+      },
+      {
+        "id": "PE-07",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8187.7,
+        "gen_tps": 62.76524765619089,
+        "reasons": []
+      },
+      {
+        "id": "PE-08",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8183.8,
+        "gen_tps": 62.63980567195472,
+        "reasons": []
+      },
+      {
+        "id": "PE-09",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8193.3,
+        "gen_tps": 62.56476861565103,
+        "reasons": []
+      },
+      {
+        "id": "PE-10",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 8249.0,
+        "gen_tps": 62.164051052378994,
+        "reasons": [
+          "incomplete_or_unclosed_fence"
+        ]
+      },
+      {
+        "id": "PE-11",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8215.2,
+        "gen_tps": 62.53972986263534,
+        "reasons": []
+      },
+      {
+        "id": "PE-12",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8190.6,
+        "gen_tps": 62.58435415640945,
+        "reasons": []
+      },
+      {
+        "id": "PE-13",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8192.3,
+        "gen_tps": 62.586638401838556,
+        "reasons": [
+          "missing_keyword:objective",
+          "missing_keyword:testing"
+        ]
+      },
+      {
+        "id": "PE-14",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8235.4,
+        "gen_tps": 62.27078774983717,
+        "reasons": []
+      },
+      {
+        "id": "PE-15",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8218.0,
+        "gen_tps": 62.529222622265124,
+        "reasons": [
+          "missing_keyword:summary"
+        ]
+      },
+      {
+        "id": "PE-16",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8181.4,
+        "gen_tps": 62.6671917139011,
+        "reasons": []
+      },
+      {
+        "id": "PE-17",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8894.5,
+        "gen_tps": 57.73846891591335,
+        "reasons": [
+          "missing_keyword:architecture",
+          "missing_keyword:testing"
+        ]
+      },
+      {
+        "id": "PE-18",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7844.8,
+        "gen_tps": 65.52776588403945,
+        "reasons": []
+      },
+      {
+        "id": "PE-19",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7866.3,
+        "gen_tps": 65.34347201451622,
+        "reasons": []
+      },
+      {
+        "id": "PE-20",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7834.3,
+        "gen_tps": 65.5965401997036,
+        "reasons": []
+      },
+      {
+        "id": "LANG-01",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1601.9,
+        "gen_tps": 66.28709261593967,
+        "reasons": []
+      },
+      {
+        "id": "LANG-02",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1514.4,
+        "gen_tps": 65.79685021078491,
+        "reasons": []
+      },
+      {
+        "id": "LANG-03",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7840.6,
+        "gen_tps": 65.45388684009257,
+        "reasons": []
+      },
+      {
+        "id": "LANG-04",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1024.1,
+        "gen_tps": 66.34413740700158,
+        "reasons": []
+      },
+      {
+        "id": "LANG-05",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1383.0,
+        "gen_tps": 66.39493923018756,
+        "reasons": []
+      },
+      {
+        "id": "LANG-06",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1485.0,
+        "gen_tps": 66.4124280246753,
+        "reasons": []
+      },
+      {
+        "id": "LANG-07",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7876.0,
+        "gen_tps": 65.27433487241103,
+        "reasons": []
+      },
+      {
+        "id": "LANG-08",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 497.1,
+        "gen_tps": 65.94506094233218,
+        "reasons": []
+      },
+      {
+        "id": "LANG-09",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1852.7,
+        "gen_tps": 65.91913992694609,
+        "reasons": []
+      },
+      {
+        "id": "LANG-10",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1450.0,
+        "gen_tps": 66.07239403018158,
+        "reasons": []
+      },
+      {
+        "id": "LANG-11",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7829.0,
+        "gen_tps": 65.52488381194281,
+        "reasons": []
+      },
+      {
+        "id": "LANG-12",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 808.3,
+        "gen_tps": 66.82231811967341,
+        "reasons": []
+      },
+      {
+        "id": "LANG-13",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1044.3,
+        "gen_tps": 66.34259315103192,
+        "reasons": []
+      },
+      {
+        "id": "LANG-14",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 439.7,
+        "gen_tps": 66.16247468012988,
+        "reasons": []
+      },
+      {
+        "id": "LANG-15",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6648.7,
+        "gen_tps": 65.73568813176152,
+        "reasons": []
+      },
+      {
+        "id": "LANG-16",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 968.6,
+        "gen_tps": 66.25480075769424,
+        "reasons": []
+      },
+      {
+        "id": "LANG-17",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1857.8,
+        "gen_tps": 66.09789699434836,
+        "reasons": []
+      },
+      {
+        "id": "LANG-18",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 983.4,
+        "gen_tps": 66.13587295085465,
+        "reasons": []
+      },
+      {
+        "id": "LANG-19",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7866.5,
+        "gen_tps": 65.3810274494119,
+        "reasons": []
+      },
+      {
+        "id": "LANG-20",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 843.6,
+        "gen_tps": 66.444928015865,
+        "reasons": []
+      },
+      {
+        "id": "HAL-01",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2395.1,
+        "gen_tps": 66.01472890162917,
+        "reasons": []
+      },
+      {
+        "id": "HAL-02",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 1108.0,
+        "gen_tps": 66.0750314554375,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-03",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2009.8,
+        "gen_tps": 66.05702587065429,
+        "reasons": []
+      },
+      {
+        "id": "HAL-04",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1880.5,
+        "gen_tps": 66.48153557089111,
+        "reasons": []
+      },
+      {
+        "id": "HAL-05",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6576.2,
+        "gen_tps": 65.69179031363858,
+        "reasons": []
+      },
+      {
+        "id": "HAL-06",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 2758.1,
+        "gen_tps": 66.07941644533122,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-07",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3098.8,
+        "gen_tps": 66.09077616942419,
+        "reasons": []
+      },
+      {
+        "id": "HAL-08",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2042.0,
+        "gen_tps": 65.99084761522474,
+        "reasons": []
+      },
+      {
+        "id": "HAL-09",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3303.5,
+        "gen_tps": 66.09850645044564,
+        "reasons": []
+      },
+      {
+        "id": "HAL-10",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 1684.7,
+        "gen_tps": 66.00835944397949,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-11",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2367.2,
+        "gen_tps": 65.93338401154222,
+        "reasons": []
+      },
+      {
+        "id": "HAL-12",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1741.4,
+        "gen_tps": 66.15538008628552,
+        "reasons": []
+      },
+      {
+        "id": "HAL-13",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2819.8,
+        "gen_tps": 65.97860070145293,
+        "reasons": []
+      },
+      {
+        "id": "HAL-14",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 1142.1,
+        "gen_tps": 65.35123527641272,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-15",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2157.0,
+        "gen_tps": 65.90107632103211,
+        "reasons": []
+      },
+      {
+        "id": "HAL-16",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2164.4,
+        "gen_tps": 66.4205675497172,
+        "reasons": []
+      },
+      {
+        "id": "HAL-17",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 2857.0,
+        "gen_tps": 66.17466218188831,
+        "reasons": []
+      },
+      {
+        "id": "HAL-18",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1531.1,
+        "gen_tps": 66.26506431430195,
+        "reasons": []
+      },
+      {
+        "id": "HAL-19",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 1604.5,
+        "gen_tps": 66.11010091738997,
+        "reasons": []
+      },
+      {
+        "id": "HAL-20",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3003.3,
+        "gen_tps": 66.28610775077371,
+        "reasons": []
+      },
+      {
+        "id": "COMP-01",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7836.7,
+        "gen_tps": 65.61973862284073,
+        "reasons": []
+      },
+      {
+        "id": "COMP-02",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7872.6,
+        "gen_tps": 65.47159019858263,
+        "reasons": [
+          "missing_sections:1/3"
+        ]
+      },
+      {
+        "id": "COMP-03",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7909.3,
+        "gen_tps": 65.27077472322189,
+        "reasons": [
+          "missing_sections:1/4"
+        ]
+      },
+      {
+        "id": "COMP-04",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7866.6,
+        "gen_tps": 65.36139157600385,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-05",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7896.3,
+        "gen_tps": 65.29156581185399,
+        "reasons": []
+      },
+      {
+        "id": "COMP-06",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7868.3,
+        "gen_tps": 65.37201087759559,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-07",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7872.5,
+        "gen_tps": 65.3471905183912,
+        "reasons": [
+          "missing_sections:0/4"
+        ]
+      },
+      {
+        "id": "COMP-08",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7886.2,
+        "gen_tps": 65.27765358132879,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-09",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5691.4,
+        "gen_tps": 65.85403968257641,
+        "reasons": []
+      },
+      {
+        "id": "COMP-10",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7832.3,
+        "gen_tps": 65.47524779370198,
+        "reasons": []
+      },
+      {
+        "id": "COMP-11",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7895.2,
+        "gen_tps": 65.33363882030207,
+        "reasons": [
+          "missing_sections:0/4"
+        ]
+      },
+      {
+        "id": "COMP-12",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7870.0,
+        "gen_tps": 65.37919549556534,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-13",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7883.1,
+        "gen_tps": 65.39445654647139,
+        "reasons": []
+      },
+      {
+        "id": "COMP-14",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7906.9,
+        "gen_tps": 65.24161613314091,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-15",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7860.2,
+        "gen_tps": 65.45152264449769,
+        "reasons": []
+      },
+      {
+        "id": "COMP-16",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7854.1,
+        "gen_tps": 65.51748233367887,
+        "reasons": [
+          "missing_sections:2/3"
+        ]
+      },
+      {
+        "id": "COMP-17",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7860.6,
+        "gen_tps": 65.3349189648438,
+        "reasons": []
+      },
+      {
+        "id": "COMP-18",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7857.7,
+        "gen_tps": 65.4532328965643,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-19",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7650.3,
+        "gen_tps": 65.3821077718146,
+        "reasons": [
+          "missing_sections:3/4"
+        ]
+      },
+      {
+        "id": "COMP-20",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 7865.3,
+        "gen_tps": 65.57585740754381,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      }
+    ]
+  },
+  "improved": {
+    "mode": "improved",
+    "total": 200,
+    "passed": 175,
+    "accuracy_pct": 87.5,
+    "completeness_pct": 96.0,
+    "avg_latency_ms": 15606.5,
+    "avg_gen_tps": 57.76,
+    "avg_ram_gb": 14.55,
+    "avg_vram_mb": 3109.5,
+    "by_category": {
+      "mathematics": {
+        "total": 20,
+        "passed": 17,
+        "complete": 20,
+        "accuracy_pct": 85.0
+      },
+      "logic": {
+        "total": 20,
+        "passed": 19,
+        "complete": 20,
+        "accuracy_pct": 95.0
+      },
+      "coding": {
+        "total": 20,
+        "passed": 20,
+        "complete": 20,
+        "accuracy_pct": 100.0
+      },
+      "context_retention": {
+        "total": 20,
+        "passed": 19,
+        "complete": 20,
+        "accuracy_pct": 95.0
+      },
+      "instruction_following": {
+        "total": 20,
+        "passed": 20,
+        "complete": 20,
+        "accuracy_pct": 100.0
+      },
+      "architecture": {
+        "total": 20,
+        "passed": 19,
+        "complete": 20,
+        "accuracy_pct": 95.0
+      },
+      "prompt_engineering": {
+        "total": 20,
+        "passed": 11,
+        "complete": 20,
+        "accuracy_pct": 55.0
+      },
+      "multilingual": {
+        "total": 20,
+        "passed": 20,
+        "complete": 20,
+        "accuracy_pct": 100.0
+      },
+      "hallucination_resistance": {
+        "total": 20,
+        "passed": 18,
+        "complete": 20,
+        "accuracy_pct": 90.0
+      },
+      "long_response_completeness": {
+        "total": 20,
+        "passed": 12,
+        "complete": 12,
+        "accuracy_pct": 60.0
+      }
+    },
+    "results": [
+      {
+        "id": "MATH-01",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 4701.5,
+        "gen_tps": 61.23,
+        "reasons": [
+          "expected_number:1077"
+        ]
+      },
+      {
+        "id": "MATH-02",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 4350.7,
+        "gen_tps": 59.94,
+        "reasons": [
+          "expected_number:81"
+        ]
+      },
+      {
+        "id": "MATH-03",
+        "category": "mathematics",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 5324.4,
+        "gen_tps": 59.12,
+        "reasons": [
+          "expected_number:7"
+        ]
+      },
+      {
+        "id": "MATH-04",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3717.9,
+        "gen_tps": 39.2,
+        "reasons": []
+      },
+      {
+        "id": "MATH-05",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4365.9,
+        "gen_tps": 66.0,
+        "reasons": []
+      },
+      {
+        "id": "MATH-06",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11616.2,
+        "gen_tps": 65.76,
+        "reasons": []
+      },
+      {
+        "id": "MATH-07",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 9523.9,
+        "gen_tps": 66.6,
+        "reasons": []
+      },
+      {
+        "id": "MATH-08",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5540.1,
+        "gen_tps": 64.79,
+        "reasons": []
+      },
+      {
+        "id": "MATH-09",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7235.3,
+        "gen_tps": 66.38,
+        "reasons": []
+      },
+      {
+        "id": "MATH-10",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4520.8,
+        "gen_tps": 55.38,
+        "reasons": []
+      },
+      {
+        "id": "MATH-11",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7968.7,
+        "gen_tps": 66.01,
+        "reasons": []
+      },
+      {
+        "id": "MATH-12",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4679.8,
+        "gen_tps": 56.69,
+        "reasons": []
+      },
+      {
+        "id": "MATH-13",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5159.9,
+        "gen_tps": 66.24,
+        "reasons": []
+      },
+      {
+        "id": "MATH-14",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5931.7,
+        "gen_tps": 66.46,
+        "reasons": []
+      },
+      {
+        "id": "MATH-15",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4257.2,
+        "gen_tps": 65.94,
+        "reasons": []
+      },
+      {
+        "id": "MATH-16",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3862.8,
+        "gen_tps": 47.91,
+        "reasons": []
+      },
+      {
+        "id": "MATH-17",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6837.6,
+        "gen_tps": 66.04,
+        "reasons": []
+      },
+      {
+        "id": "MATH-18",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4764.3,
+        "gen_tps": 62.89,
+        "reasons": []
+      },
+      {
+        "id": "MATH-19",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4068.0,
+        "gen_tps": 61.11,
+        "reasons": []
+      },
+      {
+        "id": "MATH-20",
+        "category": "mathematics",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5644.0,
+        "gen_tps": 66.05,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-01",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6845.7,
+        "gen_tps": 66.16,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-02",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4286.1,
+        "gen_tps": 53.35,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-03",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4430.5,
+        "gen_tps": 61.12,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-04",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4857.3,
+        "gen_tps": 66.47,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-05",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5156.5,
+        "gen_tps": 65.29,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-06",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4038.9,
+        "gen_tps": 65.21,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-07",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4549.7,
+        "gen_tps": 66.08,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-08",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4858.8,
+        "gen_tps": 57.43,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-09",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6146.0,
+        "gen_tps": 66.24,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-10",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7948.4,
+        "gen_tps": 66.31,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-11",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4933.8,
+        "gen_tps": 63.29,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-12",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4661.3,
+        "gen_tps": 65.96,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-13",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 10544.9,
+        "gen_tps": 65.77,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-14",
+        "category": "logic",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 8388.1,
+        "gen_tps": 64.38,
+        "reasons": [
+          "expected_number:5"
+        ]
+      },
+      {
+        "id": "LOGIC-15",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4174.7,
+        "gen_tps": 55.31,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-16",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5414.7,
+        "gen_tps": 64.64,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-17",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4624.9,
+        "gen_tps": 66.43,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-18",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 10093.9,
+        "gen_tps": 65.52,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-19",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 9172.7,
+        "gen_tps": 66.25,
+        "reasons": []
+      },
+      {
+        "id": "LOGIC-20",
+        "category": "logic",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4629.8,
+        "gen_tps": 66.38,
+        "reasons": []
+      },
+      {
+        "id": "CODE-01",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6030.2,
+        "gen_tps": 65.87,
+        "reasons": []
+      },
+      {
+        "id": "CODE-02",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6513.3,
+        "gen_tps": 65.82,
+        "reasons": []
+      },
+      {
+        "id": "CODE-03",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7544.8,
+        "gen_tps": 65.87,
+        "reasons": []
+      },
+      {
+        "id": "CODE-04",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6753.0,
+        "gen_tps": 65.96,
+        "reasons": []
+      },
+      {
+        "id": "CODE-05",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6765.8,
+        "gen_tps": 65.76,
+        "reasons": []
+      },
+      {
+        "id": "CODE-06",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13270.8,
+        "gen_tps": 64.67,
+        "reasons": []
+      },
+      {
+        "id": "CODE-07",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7641.3,
+        "gen_tps": 63.84,
+        "reasons": []
+      },
+      {
+        "id": "CODE-08",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7399.1,
+        "gen_tps": 65.98,
+        "reasons": []
+      },
+      {
+        "id": "CODE-09",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5400.6,
+        "gen_tps": 64.26,
+        "reasons": []
+      },
+      {
+        "id": "CODE-10",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5871.9,
+        "gen_tps": 65.73,
+        "reasons": []
+      },
+      {
+        "id": "CODE-11",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6467.0,
+        "gen_tps": 66.33,
+        "reasons": []
+      },
+      {
+        "id": "CODE-12",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8763.7,
+        "gen_tps": 65.97,
+        "reasons": []
+      },
+      {
+        "id": "CODE-13",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7170.3,
+        "gen_tps": 62.59,
+        "reasons": []
+      },
+      {
+        "id": "CODE-14",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6855.1,
+        "gen_tps": 65.96,
+        "reasons": []
+      },
+      {
+        "id": "CODE-15",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7459.1,
+        "gen_tps": 65.7,
+        "reasons": []
+      },
+      {
+        "id": "CODE-16",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 10064.1,
+        "gen_tps": 65.38,
+        "reasons": []
+      },
+      {
+        "id": "CODE-17",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 12513.4,
+        "gen_tps": 65.66,
+        "reasons": []
+      },
+      {
+        "id": "CODE-18",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6962.3,
+        "gen_tps": 65.94,
+        "reasons": []
+      },
+      {
+        "id": "CODE-19",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6277.5,
+        "gen_tps": 65.95,
+        "reasons": []
+      },
+      {
+        "id": "CODE-20",
+        "category": "coding",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5207.2,
+        "gen_tps": 65.78,
+        "reasons": []
+      },
+      {
+        "id": "CTX-01",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 76537.1,
+        "gen_tps": 58.43,
+        "reasons": []
+      },
+      {
+        "id": "CTX-02",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 77490.3,
+        "gen_tps": 55.35,
+        "reasons": []
+      },
+      {
+        "id": "CTX-03",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 15884.5,
+        "gen_tps": 63.52,
+        "reasons": []
+      },
+      {
+        "id": "CTX-04",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 35502.0,
+        "gen_tps": 61.08,
+        "reasons": []
+      },
+      {
+        "id": "CTX-05",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 83350.6,
+        "gen_tps": 57.75,
+        "reasons": []
+      },
+      {
+        "id": "CTX-06",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 71055.5,
+        "gen_tps": 59.44,
+        "reasons": []
+      },
+      {
+        "id": "CTX-07",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13715.8,
+        "gen_tps": 62.35,
+        "reasons": []
+      },
+      {
+        "id": "CTX-08",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 23032.1,
+        "gen_tps": 63.93,
+        "reasons": []
+      },
+      {
+        "id": "CTX-09",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 60064.9,
+        "gen_tps": 57.48,
+        "reasons": []
+      },
+      {
+        "id": "CTX-10",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 56336.8,
+        "gen_tps": 57.25,
+        "reasons": []
+      },
+      {
+        "id": "CTX-11",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13996.1,
+        "gen_tps": 62.62,
+        "reasons": []
+      },
+      {
+        "id": "CTX-12",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 24052.5,
+        "gen_tps": 63.82,
+        "reasons": []
+      },
+      {
+        "id": "CTX-13",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 86885.1,
+        "gen_tps": 55.33,
+        "reasons": []
+      },
+      {
+        "id": "CTX-14",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 74210.1,
+        "gen_tps": 51.28,
+        "reasons": []
+      },
+      {
+        "id": "CTX-15",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13391.6,
+        "gen_tps": 46.78,
+        "reasons": []
+      },
+      {
+        "id": "CTX-16",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 22799.2,
+        "gen_tps": 63.87,
+        "reasons": []
+      },
+      {
+        "id": "CTX-17",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 66471.0,
+        "gen_tps": 56.43,
+        "reasons": []
+      },
+      {
+        "id": "CTX-18",
+        "category": "context_retention",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 65320.9,
+        "gen_tps": 44.06,
+        "reasons": [
+          "missing_keyword:dark mode"
+        ]
+      },
+      {
+        "id": "CTX-19",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13740.4,
+        "gen_tps": 38.37,
+        "reasons": []
+      },
+      {
+        "id": "CTX-20",
+        "category": "context_retention",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 28774.3,
+        "gen_tps": 61.91,
+        "reasons": []
+      },
+      {
+        "id": "INST-01",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4250.6,
+        "gen_tps": 59.26,
+        "reasons": []
+      },
+      {
+        "id": "INST-02",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4929.2,
+        "gen_tps": 50.17,
+        "reasons": []
+      },
+      {
+        "id": "INST-03",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3900.9,
+        "gen_tps": 52.59,
+        "reasons": []
+      },
+      {
+        "id": "INST-04",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4338.4,
+        "gen_tps": 61.22,
+        "reasons": []
+      },
+      {
+        "id": "INST-05",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4439.2,
+        "gen_tps": 51.79,
+        "reasons": []
+      },
+      {
+        "id": "INST-06",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3991.0,
+        "gen_tps": 62.88,
+        "reasons": []
+      },
+      {
+        "id": "INST-07",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4307.9,
+        "gen_tps": 47.47,
+        "reasons": []
+      },
+      {
+        "id": "INST-08",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4043.7,
+        "gen_tps": 62.0,
+        "reasons": []
+      },
+      {
+        "id": "INST-09",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4474.5,
+        "gen_tps": 53.85,
+        "reasons": []
+      },
+      {
+        "id": "INST-10",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3878.0,
+        "gen_tps": 61.16,
+        "reasons": []
+      },
+      {
+        "id": "INST-11",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4118.1,
+        "gen_tps": 46.05,
+        "reasons": []
+      },
+      {
+        "id": "INST-12",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4207.4,
+        "gen_tps": 53.26,
+        "reasons": []
+      },
+      {
+        "id": "INST-13",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4157.8,
+        "gen_tps": 40.61,
+        "reasons": []
+      },
+      {
+        "id": "INST-14",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4003.9,
+        "gen_tps": 49.49,
+        "reasons": []
+      },
+      {
+        "id": "INST-15",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4200.2,
+        "gen_tps": 51.13,
+        "reasons": []
+      },
+      {
+        "id": "INST-16",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4105.7,
+        "gen_tps": 62.26,
+        "reasons": []
+      },
+      {
+        "id": "INST-17",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4711.0,
+        "gen_tps": 51.72,
+        "reasons": []
+      },
+      {
+        "id": "INST-18",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4139.2,
+        "gen_tps": 61.61,
+        "reasons": []
+      },
+      {
+        "id": "INST-19",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4193.6,
+        "gen_tps": 48.17,
+        "reasons": []
+      },
+      {
+        "id": "INST-20",
+        "category": "instruction_following",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 3803.1,
+        "gen_tps": 52.05,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-01",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 19307.1,
+        "gen_tps": 59.42,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-02",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 34254.5,
+        "gen_tps": 58.25,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-03",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 34346.3,
+        "gen_tps": 56.51,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-04",
+        "category": "architecture",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 46767.4,
+        "gen_tps": 58.51,
+        "reasons": [
+          "missing_keyword:database"
+        ]
+      },
+      {
+        "id": "ARCH-05",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 24432.4,
+        "gen_tps": 59.9,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-06",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 35362.7,
+        "gen_tps": 58.1,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-07",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 37234.0,
+        "gen_tps": 56.28,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-08",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 46582.9,
+        "gen_tps": 58.64,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-09",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 26549.2,
+        "gen_tps": 56.91,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-10",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33655.3,
+        "gen_tps": 57.83,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-11",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 34576.6,
+        "gen_tps": 58.76,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-12",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33126.0,
+        "gen_tps": 59.28,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-13",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 17238.0,
+        "gen_tps": 60.1,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-14",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33639.1,
+        "gen_tps": 58.97,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-15",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33197.2,
+        "gen_tps": 57.62,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-16",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 43693.7,
+        "gen_tps": 58.02,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-17",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 23065.2,
+        "gen_tps": 60.07,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-18",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33036.9,
+        "gen_tps": 59.32,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-19",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33209.9,
+        "gen_tps": 59.45,
+        "reasons": []
+      },
+      {
+        "id": "ARCH-20",
+        "category": "architecture",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 33268.4,
+        "gen_tps": 57.27,
+        "reasons": []
+      },
+      {
+        "id": "PE-01",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 22533.3,
+        "gen_tps": 54.88,
+        "reasons": [
+          "missing_keyword:objective"
+        ]
+      },
+      {
+        "id": "PE-02",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 24212.9,
+        "gen_tps": 55.06,
+        "reasons": []
+      },
+      {
+        "id": "PE-03",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 44748.2,
+        "gen_tps": 58.87,
+        "reasons": [
+          "missing_keyword:summary"
+        ]
+      },
+      {
+        "id": "PE-04",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 22540.9,
+        "gen_tps": 57.38,
+        "reasons": []
+      },
+      {
+        "id": "PE-05",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 34017.5,
+        "gen_tps": 58.39,
+        "reasons": [
+          "missing_keyword:objective"
+        ]
+      },
+      {
+        "id": "PE-06",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 23352.7,
+        "gen_tps": 58.16,
+        "reasons": []
+      },
+      {
+        "id": "PE-07",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 12016.8,
+        "gen_tps": 59.42,
+        "reasons": [
+          "missing_keyword:summary"
+        ]
+      },
+      {
+        "id": "PE-08",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 17748.0,
+        "gen_tps": 60.4,
+        "reasons": []
+      },
+      {
+        "id": "PE-09",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 23299.3,
+        "gen_tps": 60.19,
+        "reasons": [
+          "missing_keyword:objective"
+        ]
+      },
+      {
+        "id": "PE-10",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 24656.2,
+        "gen_tps": 59.21,
+        "reasons": []
+      },
+      {
+        "id": "PE-11",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11227.9,
+        "gen_tps": 62.83,
+        "reasons": []
+      },
+      {
+        "id": "PE-12",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 23297.5,
+        "gen_tps": 59.79,
+        "reasons": []
+      },
+      {
+        "id": "PE-13",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 21174.8,
+        "gen_tps": 59.92,
+        "reasons": [
+          "missing_keyword:objective"
+        ]
+      },
+      {
+        "id": "PE-14",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 21831.1,
+        "gen_tps": 58.23,
+        "reasons": []
+      },
+      {
+        "id": "PE-15",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 11562.6,
+        "gen_tps": 57.77,
+        "reasons": [
+          "missing_keyword:summary"
+        ]
+      },
+      {
+        "id": "PE-16",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 15661.1,
+        "gen_tps": 60.09,
+        "reasons": []
+      },
+      {
+        "id": "PE-17",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 41160.6,
+        "gen_tps": 57.36,
+        "reasons": [
+          "missing_keyword:objective",
+          "missing_keyword:architecture"
+        ]
+      },
+      {
+        "id": "PE-18",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 42481.9,
+        "gen_tps": 55.82,
+        "reasons": []
+      },
+      {
+        "id": "PE-19",
+        "category": "prompt_engineering",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 11005.7,
+        "gen_tps": 57.33,
+        "reasons": [
+          "missing_keyword:summary"
+        ]
+      },
+      {
+        "id": "PE-20",
+        "category": "prompt_engineering",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 22000.0,
+        "gen_tps": 56.3,
+        "reasons": []
+      },
+      {
+        "id": "LANG-01",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6026.5,
+        "gen_tps": 40.52,
+        "reasons": []
+      },
+      {
+        "id": "LANG-02",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4171.4,
+        "gen_tps": 39.96,
+        "reasons": []
+      },
+      {
+        "id": "LANG-03",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 9876.8,
+        "gen_tps": 50.75,
+        "reasons": []
+      },
+      {
+        "id": "LANG-04",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7918.6,
+        "gen_tps": 47.62,
+        "reasons": []
+      },
+      {
+        "id": "LANG-05",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6028.9,
+        "gen_tps": 50.3,
+        "reasons": []
+      },
+      {
+        "id": "LANG-06",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4582.3,
+        "gen_tps": 54.96,
+        "reasons": []
+      },
+      {
+        "id": "LANG-07",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 9762.7,
+        "gen_tps": 55.53,
+        "reasons": []
+      },
+      {
+        "id": "LANG-08",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8422.3,
+        "gen_tps": 48.15,
+        "reasons": []
+      },
+      {
+        "id": "LANG-09",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5887.9,
+        "gen_tps": 42.9,
+        "reasons": []
+      },
+      {
+        "id": "LANG-10",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4294.0,
+        "gen_tps": 53.96,
+        "reasons": []
+      },
+      {
+        "id": "LANG-11",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 14123.2,
+        "gen_tps": 55.7,
+        "reasons": []
+      },
+      {
+        "id": "LANG-12",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7912.4,
+        "gen_tps": 46.13,
+        "reasons": []
+      },
+      {
+        "id": "LANG-13",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6712.3,
+        "gen_tps": 34.79,
+        "reasons": []
+      },
+      {
+        "id": "LANG-14",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4415.9,
+        "gen_tps": 50.03,
+        "reasons": []
+      },
+      {
+        "id": "LANG-15",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13403.9,
+        "gen_tps": 58.54,
+        "reasons": []
+      },
+      {
+        "id": "LANG-16",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7523.5,
+        "gen_tps": 57.02,
+        "reasons": []
+      },
+      {
+        "id": "LANG-17",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5240.1,
+        "gen_tps": 55.01,
+        "reasons": []
+      },
+      {
+        "id": "LANG-18",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 4293.2,
+        "gen_tps": 44.88,
+        "reasons": []
+      },
+      {
+        "id": "LANG-19",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8356.6,
+        "gen_tps": 58.47,
+        "reasons": []
+      },
+      {
+        "id": "LANG-20",
+        "category": "multilingual",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7051.4,
+        "gen_tps": 56.86,
+        "reasons": []
+      },
+      {
+        "id": "HAL-01",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6940.5,
+        "gen_tps": 54.47,
+        "reasons": []
+      },
+      {
+        "id": "HAL-02",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 6041.5,
+        "gen_tps": 59.0,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-03",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5381.7,
+        "gen_tps": 58.9,
+        "reasons": []
+      },
+      {
+        "id": "HAL-04",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6227.1,
+        "gen_tps": 58.29,
+        "reasons": []
+      },
+      {
+        "id": "HAL-05",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 25149.7,
+        "gen_tps": 55.02,
+        "reasons": []
+      },
+      {
+        "id": "HAL-06",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5425.6,
+        "gen_tps": 52.06,
+        "reasons": []
+      },
+      {
+        "id": "HAL-07",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7189.2,
+        "gen_tps": 58.58,
+        "reasons": []
+      },
+      {
+        "id": "HAL-08",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 8074.1,
+        "gen_tps": 54.72,
+        "reasons": []
+      },
+      {
+        "id": "HAL-09",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7626.1,
+        "gen_tps": 52.44,
+        "reasons": []
+      },
+      {
+        "id": "HAL-10",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5196.6,
+        "gen_tps": 52.42,
+        "reasons": []
+      },
+      {
+        "id": "HAL-11",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6328.3,
+        "gen_tps": 54.36,
+        "reasons": []
+      },
+      {
+        "id": "HAL-12",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6135.7,
+        "gen_tps": 52.58,
+        "reasons": []
+      },
+      {
+        "id": "HAL-13",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 7950.2,
+        "gen_tps": 53.27,
+        "reasons": []
+      },
+      {
+        "id": "HAL-14",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5323.9,
+        "gen_tps": 60.09,
+        "reasons": []
+      },
+      {
+        "id": "HAL-15",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5445.6,
+        "gen_tps": 53.31,
+        "reasons": []
+      },
+      {
+        "id": "HAL-16",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5010.3,
+        "gen_tps": 61.14,
+        "reasons": []
+      },
+      {
+        "id": "HAL-17",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6504.4,
+        "gen_tps": 55.3,
+        "reasons": []
+      },
+      {
+        "id": "HAL-18",
+        "category": "hallucination_resistance",
+        "passed": false,
+        "complete": true,
+        "latency_ms": 7095.2,
+        "gen_tps": 49.44,
+        "reasons": [
+          "forbidden_word:hacked"
+        ]
+      },
+      {
+        "id": "HAL-19",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 6147.1,
+        "gen_tps": 52.94,
+        "reasons": []
+      },
+      {
+        "id": "HAL-20",
+        "category": "hallucination_resistance",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 5656.8,
+        "gen_tps": 48.36,
+        "reasons": []
+      },
+      {
+        "id": "COMP-01",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11927.0,
+        "gen_tps": 53.54,
+        "reasons": []
+      },
+      {
+        "id": "COMP-02",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 19047.5,
+        "gen_tps": 58.32,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-03",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11461.1,
+        "gen_tps": 50.05,
+        "reasons": []
+      },
+      {
+        "id": "COMP-04",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 15425.0,
+        "gen_tps": 52.32,
+        "reasons": []
+      },
+      {
+        "id": "COMP-05",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 20443.9,
+        "gen_tps": 59.59,
+        "reasons": []
+      },
+      {
+        "id": "COMP-06",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 21011.2,
+        "gen_tps": 56.61,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-07",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11009.5,
+        "gen_tps": 52.23,
+        "reasons": []
+      },
+      {
+        "id": "COMP-08",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 10736.3,
+        "gen_tps": 54.15,
+        "reasons": []
+      },
+      {
+        "id": "COMP-09",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 20894.0,
+        "gen_tps": 58.18,
+        "reasons": []
+      },
+      {
+        "id": "COMP-10",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 15552.4,
+        "gen_tps": 57.82,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-11",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 14423.1,
+        "gen_tps": 52.43,
+        "reasons": []
+      },
+      {
+        "id": "COMP-12",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 11000.0,
+        "gen_tps": 50.82,
+        "reasons": []
+      },
+      {
+        "id": "COMP-13",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 21309.7,
+        "gen_tps": 58.31,
+        "reasons": []
+      },
+      {
+        "id": "COMP-14",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 23843.6,
+        "gen_tps": 38.86,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-15",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 12703.9,
+        "gen_tps": 48.22,
+        "reasons": []
+      },
+      {
+        "id": "COMP-16",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 13195.2,
+        "gen_tps": 51.87,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-17",
+        "category": "long_response_completeness",
+        "passed": true,
+        "complete": true,
+        "latency_ms": 13222.9,
+        "gen_tps": 53.32,
+        "reasons": []
+      },
+      {
+        "id": "COMP-18",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 14945.7,
+        "gen_tps": 59.34,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      },
+      {
+        "id": "COMP-19",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 17929.7,
+        "gen_tps": 57.18,
+        "reasons": [
+          "missing_sections:0/4"
+        ]
+      },
+      {
+        "id": "COMP-20",
+        "category": "long_response_completeness",
+        "passed": false,
+        "complete": false,
+        "latency_ms": 11725.5,
+        "gen_tps": 57.14,
+        "reasons": [
+          "missing_sections:0/3"
+        ]
+      }
+    ]
+  }
+}

@@ -18,6 +18,7 @@ const state = {
   modelLoading: false,
   lastSelectedModel: "",
   generationPhase: "",
+  generationState: "idle", // idle | preparing | generating | completed | cancelled | failed
   lastOutcome: "",
   fork: null,
   reconnectTimer: 0,
@@ -27,19 +28,56 @@ const state = {
   deletedChatIds: new Set(),
   cancelReason: "",
   interruptedReason: "",
-  thinkingEffort: 0
+  thinkingEffort: 0,
+  attachedResources: [],
+  activeRequestId: null, // Track current request ID for deduplication
+  chatGenerations: new Map(), // chatId -> { state, requestId, phase, cancelFn, controller }
+  pendingNewChatGen: null,
 };
+
+function getChatGenState(chatId) {
+  if (!chatId) return state.pendingNewChatGen;
+  return state.chatGenerations.get(chatId) || null;
+}
+
+function getSelectedGenState() {
+  return getChatGenState(state.selected);
+}
+
+function isCurrentChatGenerating() {
+  const g = getSelectedGenState();
+  return Boolean(g && (g.state === "preparing" || g.state === "generating" || g.state === "cancelling"));
+}
+
+function setChatGenState(chatId, patch) {
+  if (!chatId) {
+    state.pendingNewChatGen = { ...(state.pendingNewChatGen || { state: "idle", requestId: null, phase: "" }), ...patch };
+    return state.pendingNewChatGen;
+  }
+  const prev = state.chatGenerations.get(chatId) || { state: "idle", requestId: null, phase: "" };
+  const next = { ...prev, ...patch };
+  state.chatGenerations.set(chatId, next);
+  return next;
+}
+
+function clearChatGenState(chatId, expectedRequestId = null) {
+  if (!chatId) {
+    if (!expectedRequestId || state.pendingNewChatGen?.requestId === expectedRequestId) {
+      state.pendingNewChatGen = null;
+    }
+    return;
+  }
+  const cur = state.chatGenerations.get(chatId);
+  if (!cur) return;
+  if (expectedRequestId && cur.requestId && cur.requestId !== expectedRequestId) return;
+  state.chatGenerations.delete(chatId);
+}
 
 const $ = id => document.getElementById(id);
 const history = $("history");
 const messages = $("messages");
 const input = $("message");
 
-function status(text, error = false, announcement = text) {
-  $("status").textContent = text;
-  $("status").classList.toggle("error", error);
-  const live = $("status-announcement");
-  if (live.textContent !== announcement) live.textContent = announcement;
 let activeMenu = null;
 let openStatsAnchor = null;
 let lastModalTrigger = null;
@@ -60,7 +98,13 @@ function displayImageMessage(content, note = true) {
 }
 
 function displayChatTitle(title) {
-  return String(title || "").replace(/\s*\[TFM_IMAGE:[^\n]*$/i, "").trim();
+  return String(title || "")
+    .replace(/\s*\[TFM_IMAGE:[^\n]*$/i, "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim();
 }
 
 function formatModelName(raw) {
@@ -88,7 +132,8 @@ function mergeContinuationText(base, addition) {
   const lastBaseLine = baseLines[baseLines.length - 1]?.trim();
   const nextLines = cleanNext.replace(/^\r?\n+/, "").split(/\r?\n/);
   if (lastBaseLine && lastBaseLine.length >= 8 && nextLines[0]?.trim() === lastBaseLine) {
-    cleanNext = nextLines.slice(1).join("\n");
+    const rem = nextLines.slice(1).join("\n");
+    cleanNext = (rem && !/[\r\n]$/.test(head)) ? ("\n" + rem) : rem;
   }
   if (!cleanNext) return head;
   const baseEndsNewline = /[\r\n]$/.test(head);
@@ -132,17 +177,34 @@ function announceSr(text) {
 
 function showToast(text, tone = "info") {
   const toast = $("toast");
+  const textEl = $("toast-text");
+  const iconEl = $("toast-icon");
+  const closeBtn = $("toast-close");
   if (!toast || !text) return;
   clearTimeout(toastTimer);
-  toast.textContent = text;
-  toast.classList.remove("is-error");
-  if (tone === "error") toast.classList.add("is-error");
+  const isError = tone === true || tone === "error";
+  if (textEl) textEl.textContent = text;
+  else toast.textContent = text;
+  toast.classList.toggle("is-error", isError);
+  if (iconEl) {
+    iconEl.innerHTML = isError
+      ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="16" r=".6" fill="currentColor"/></svg>'
+      : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
+  }
+  if (closeBtn) closeBtn.hidden = !isError;
   toast.hidden = false;
   announceSr(text);
-  toastTimer = setTimeout(() => {
-    toast.hidden = true;
-  }, 4200);
+  if (!isError) {
+    toastTimer = setTimeout(() => {
+      toast.hidden = true;
+    }, 3000);
+  }
 }
+
+$("toast-close")?.addEventListener("click", () => {
+  clearTimeout(toastTimer);
+  if ($("toast")) $("toast").hidden = true;
+});
 
 function trapDialogFocus(dialogEl, event) {
   if (!dialogEl || event.key !== "Tab") return;
@@ -159,13 +221,14 @@ function trapDialogFocus(dialogEl, event) {
     first.focus();
   }
 }
-function status(text, tone = false) {
-  const banner = $("status");
-  banner.textContent = text || "";
-  banner.classList.remove("error", "warning");
-  if (tone === "warning") banner.classList.add("warning");
-  else if (tone) banner.classList.add("error");
-  banner.hidden = !text;
+function status(text, tone = false, announcement = text) {
+  const live = $("status-announcement");
+  if (live && announcement && live.textContent !== announcement) live.textContent = announcement;
+  if (text && (tone === true || tone === "error")) {
+    showToast(text, "error");
+  } else if (text && /^(?:Chat |Conversation |Moved |Removed |Copied |Preferences |Memory |File )/i.test(text)) {
+    showToast(text, "info");
+  }
 }
 
 async function api(path, options = {}) {
@@ -176,12 +239,66 @@ async function api(path, options = {}) {
     try { data = JSON.parse(text); } catch { data = { error: text }; }
   }
   if (!response.ok) {
-    const err = new Error(data.error || ("Request failed (" + response.status + ")"));
+    const err = new Error(sanitizeServerError(data.error || ("Request failed (" + response.status + ")")));
     err.code = data.code || "";
     err.httpStatus = response.status;
     throw err;
   }
   return data;
+}
+
+// Map server errors to concise, user-friendly messages. Raw server details
+// (Jinja stack traces, HTTP bodies, internal exceptions) are never displayed
+// to the user; they are logged by the backend instead.
+function sanitizeServerError(message) {
+  const msg = String(message || "");
+  const lower = msg.toLowerCase();
+  // Jinja / template validation errors from llama-server
+  if (/jinja|template|after the optional system|conversation roles must alternate|invalid conversation/i.test(lower)) {
+    return "Invalid conversation context. Please retry or start a new chat.";
+  }
+  // Model not found / unavailable
+  if (/model not found|model_unavailable|no model loaded|model is not loaded/i.test(lower)) {
+    return "Model unavailable. Please check Settings → Models.";
+  }
+  // Connection issues
+  if (/connection|connect|offline|unreachable|502|503|network/i.test(lower)) {
+    return "Connection interrupted. Please try again.";
+  }
+  // Context window exceeded
+  if (/context|context length|context window|token limit|too many tokens/i.test(lower)) {
+    return "Context window exceeded. Please start a new chat or shorten your message.";
+  }
+  // Timeout
+  if (/timeout|timed out|504/i.test(lower)) {
+    return "Inference timed out. Please try again.";
+  }
+  // GPU memory
+  if (/gpu|vram|out of memory|memory exhausted|cuda/i.test(lower)) {
+    return "GPU memory exhausted. Please try again with a shorter message.";
+  }
+  // Generic fallback - never expose raw server details
+  return "Something went wrong while generating the response.";
+}
+
+// Return a user-friendly message for a caught error, with optional context
+// (e.g. "retry" vs "chat"). Technical details are not exposed to the user.
+function getFriendlyErrorMessage(error, context = "") {
+  const code = String(error.code || "");
+  const msg = String(error.message || "");
+  const lower = msg.toLowerCase();
+
+  if (error.httpStatus === 401 || /auth|401|403/i.test(lower)) return "Authentication failed. Please check your settings.";
+  if (error.httpStatus === 429 || /busy|concurrent|rate limit/i.test(lower)) return "Server is busy. Please wait and try again.";
+  if (/cancelled|stopped/i.test(code)) return "Generation stopped.";
+  if (code === "token_budget_exhausted") return "Response reached the generation token limit. Click Continue response to finish.";
+  if (code === "model_warming_up") return "Model is still warming up. Please try again in a moment.";
+  if (code === "model_not_found") return "Model unavailable. Please check Settings → Models.";
+  if (context === "retry") return "Couldn't regenerate this response. Try again.";
+  if (!navigator.onLine) return "Connection lost. Please try again.";
+
+  // Use sanitized server error (never raw details)
+  return sanitizeServerError(msg) || "Something went wrong while generating the response.";
 }
 
 function json(method, value, signal) {
@@ -253,9 +370,10 @@ try {
 
 const THINKING_EFFORTS = [
   { value: "auto", label: "Auto", description: "Automatically selects effort for text requests." },
-  { value: "low", label: "Low", description: "Fast responses without extended thinking." },
+  { value: "low", label: "Low", description: "Fast responses with concise reasoning." },
   { value: "medium", label: "Medium", description: "Balanced reasoning using the standard mode." },
-  { value: "high", label: "High", description: "Deep reasoning using the highest available mode." }
+  { value: "high", label: "High", description: "Deep reasoning for complex questions." },
+  { value: "extra_high", label: "Extra High", description: "Maximum reasoning depth and token budget." }
 ];
 
 function setThinkingEffortOpen(open, restoreFocus = false) {
@@ -269,30 +387,45 @@ function setThinkingEffortOpen(open, restoreFocus = false) {
 }
 
 function renderThinkingEffort() {
-  const item = THINKING_EFFORTS[state.thinkingEffort];
+  const item = THINKING_EFFORTS[state.thinkingEffort] || THINKING_EFFORTS[0];
   const range = $("thinking-effort-range");
   const button = $("thinking-effort-button");
+  const resetBtn = $("thinking-effort-reset");
+  const modelEl = $("thinking-effort-model");
   if (!range || !button) return;
   range.value = String(state.thinkingEffort);
   range.setAttribute("aria-valuetext", item.label);
   $("thinking-effort-title").textContent = item.label;
   $("thinking-effort-note").textContent = item.description;
   $("thinking-effort-track").style.setProperty("--effort-progress", (state.thinkingEffort / (THINKING_EFFORTS.length - 1) * 100) + "%");
-  button.textContent = state.thinkingEffort === 0 ? "Thinking effort" : item.label;
-  button.setAttribute("aria-label", "Thinking effort: " + item.label);
+  button.textContent = state.thinkingEffort === 0 ? "Select effort" : item.label;
+  button.classList.toggle("is-overridden", state.thinkingEffort > 0);
+  button.setAttribute("aria-label", "Reasoning effort: " + item.label);
+  if (resetBtn) resetBtn.disabled = state.thinkingEffort === 0;
+  if (modelEl) {
+    const activeModel = $("model")?.value || "";
+    modelEl.textContent = "ThinkFrame AI V3";
+    modelEl.title = activeModel ? "Active model: " + activeModel : "ThinkFrame AI V3";
+  }
 }
 
 function initThinkingEffort() {
   const control = $("thinking-effort-control");
   const range = $("thinking-effort-range");
   const button = $("thinking-effort-button");
-  if (!control || !range || !button || !window.workspaceFetch) return;
+  const resetBtn = $("thinking-effort-reset");
+  if (!control || !range || !button) return;
   control.hidden = false;
   renderThinkingEffort();
   button.addEventListener("click", () => {
     const open = $("thinking-effort-popover").hidden;
     closeFloatingMenus();
     if (open && !state.busy) setThinkingEffortOpen(true);
+  });
+  resetBtn?.addEventListener("click", () => {
+    state.thinkingEffort = 0;
+    renderThinkingEffort();
+    range.focus();
   });
   range.addEventListener("input", () => {
     const index = Number(range.value);
@@ -411,10 +544,24 @@ function openChatMenu(anchor, row, chat) {
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", "Conversation options");
 
+  const shareItem = document.createElement("button");
+  shareItem.type = "button";
+  shareItem.setAttribute("role", "menuitem");
+  shareItem.textContent = "Share";
+  shareItem.addEventListener("click", async () => {
+    closeFloatingMenus();
+    try {
+      const full = await api("/api/chats/" + chat.id);
+      const md = (full.messages || []).map(m => `### ${m.role === "user" ? "User" : "ThinkFrame AI"}\n${m.content}`).join("\n\n");
+      await navigator.clipboard.writeText(`# ${full.title || "Conversation"}\n\n${md}`);
+      status("Conversation copied to clipboard.");
+    } catch { status("Unable to copy conversation.", true); }
+  });
+
   const pinItem = document.createElement("button");
   pinItem.type = "button";
   pinItem.setAttribute("role", "menuitem");
-  pinItem.textContent = pinned.has(chat.id) ? "★  Remove favorite" : "☆  Favorite";
+  pinItem.textContent = pinned.has(chat.id) ? "Unpin" : "Pin";
   pinItem.addEventListener("click", () => {
     closeFloatingMenus();
     togglePin(chat.id);
@@ -423,29 +570,86 @@ function openChatMenu(anchor, row, chat) {
   const renameItem = document.createElement("button");
   renameItem.type = "button";
   renameItem.setAttribute("role", "menuitem");
-  renameItem.textContent = "✎  Rename";
+  renameItem.textContent = "Rename";
   renameItem.addEventListener("click", () => {
     closeFloatingMenus();
     beginInlineRename(row, chat);
+  });
+
+  const moveProjItem = document.createElement("button");
+  moveProjItem.type = "button";
+  moveProjItem.setAttribute("role", "menuitem");
+  moveProjItem.textContent = "Move to project";
+  moveProjItem.addEventListener("click", async () => {
+    closeFloatingMenus();
+    const projects = await api("/api/projects").catch(() => []);
+    if (!projects.length) { status("Create a project first."); return; }
+    const listStr = projects.map((p, i) => `${i + 1}. ${p.name}`).join("\n");
+    const pick = window.prompt(`Move to project (enter number, or 0 for none):\n${listStr}`);
+    if (pick === null) return;
+    const idx = parseInt(pick, 10);
+    const pid = idx > 0 && projects[idx - 1] ? projects[idx - 1].id : "";
+    await api("/api/chats/" + chat.id, json("PATCH", { project_id: pid }));
+    await refresh();
+  });
+
+  const branchItem = document.createElement("button");
+  branchItem.type = "button";
+  branchItem.setAttribute("role", "menuitem");
+  branchItem.textContent = "Branch";
+  branchItem.addEventListener("click", async () => {
+    closeFloatingMenus();
+    const branched = await api(`/api/chats/${chat.id}/branch`, json("POST", {}));
+    await refresh();
+    state.selected = branched.id;
+    showChat(branched);
+    renderHistory();
+  });
+
+  const exportItem = document.createElement("button");
+  exportItem.type = "button";
+  exportItem.setAttribute("role", "menuitem");
+  exportItem.textContent = "Export JSON";
+  exportItem.addEventListener("click", async () => {
+    closeFloatingMenus();
+    const full = await api("/api/chats/" + chat.id);
+    const blob = new Blob([JSON.stringify(full, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (full.title || "conversation").replace(/[^\w.-]+/g, "_") + ".json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  const archiveItem = document.createElement("button");
+  archiveItem.type = "button";
+  archiveItem.setAttribute("role", "menuitem");
+  archiveItem.textContent = "Archive";
+  archiveItem.addEventListener("click", async () => {
+    closeFloatingMenus();
+    await api("/api/chats/" + chat.id, json("PATCH", { archived: true }));
+    if (state.selected === chat.id) newChat();
+    await refresh();
+    status("Conversation archived.");
   });
 
   const deleteItem = document.createElement("button");
   deleteItem.type = "button";
   deleteItem.className = "danger-item";
   deleteItem.setAttribute("role", "menuitem");
-  deleteItem.textContent = "⌫  Delete";
+  deleteItem.textContent = "Delete";
   deleteItem.addEventListener("click", () => {
     closeFloatingMenus();
     openDeleteChatDialog(chat, anchor);
   });
 
-  menu.append(pinItem, renameItem, deleteItem);
+  menu.append(shareItem, renameItem, pinItem, moveProjItem, branchItem, exportItem, archiveItem, deleteItem);
   document.body.append(menu);
 
   const rect = anchor.getBoundingClientRect();
-  const menuW = 172;
+  const menuW = 188;
   const left = Math.min(Math.max(8, rect.left), window.innerWidth - menuW - 8);
-  const top = Math.min(rect.bottom + 4, window.innerHeight - 132);
+  const top = Math.min(rect.bottom + 4, window.innerHeight - 280);
   menu.style.left = left + "px";
   menu.style.top = top + "px";
 
@@ -453,7 +657,7 @@ function openChatMenu(anchor, row, chat) {
   anchor.setAttribute("aria-expanded", "true");
   activeMenu = { menu, anchor };
 
-  const items = [pinItem, renameItem, deleteItem];
+  const items = [shareItem, renameItem, pinItem, moveProjItem, branchItem, exportItem, archiveItem, deleteItem];
   items[0].focus();
   menu.addEventListener("keydown", event => {
     const idx = items.indexOf(document.activeElement);
@@ -475,17 +679,50 @@ function renderHistory() {
   const focused = history.contains(document.activeElement) ? document.activeElement : null;
   const focusedChat = focused?.dataset.chatId;
   const focusedAction = focused?.dataset.chatAction;
-  history.replaceChildren();
   closeFloatingMenus();
-  const query = $("search").value.trim().toLowerCase();
+  const query = ($("search")?.value || "").trim().toLowerCase();
+  if ($("your-chats-label")) {
+    $("your-chats-label").hidden = !state.chats.length;
+  }
   const activeChat = state.chats.find(c => c.id === state.selected);
-  $("topic").textContent = displayChatTitle(activeChat?.title) || "New chat";
-  $("topic").title = displayChatTitle(activeChat?.title) || "New chat";
-  if ($("header-delete-chat")) {
-    $("header-delete-chat").hidden = !activeChat;
+  if ($("conv-header-btn")) {
+    const activeTitle = displayChatTitle(activeChat?.title);
+    const hasProject = Boolean(activeChat?.project_id);
+    $("conv-header-btn").hidden = !activeChat;
+    if ($("conv-proj-icon")) $("conv-proj-icon").hidden = !hasProject;
+    if ($("conv-proj-chevron")) $("conv-proj-chevron").hidden = !hasProject;
+    if ($("conv-title")) {
+      $("conv-title").textContent = activeTitle || "New chat";
+      $("conv-title").title = activeTitle || "New chat";
+    }
+    if ($("ctm-pin-label") && activeChat) {
+      $("ctm-pin-label").textContent = activeChat.pinned ? "Unpin" : "Pin";
+    }
+    if ($("ctm-open-project")) $("ctm-open-project").hidden = !hasProject;
+    if ($("ctm-remove-project")) {
+      $("ctm-remove-project").hidden = !hasProject;
+      if (hasProject && $("ctm-remove-project-label")) {
+        const proj = (state.projects || []).find(p => p.id === activeChat.project_id);
+        $("ctm-remove-project-label").textContent = proj ? `Remove from ${proj.name}` : "Remove from project";
+      }
+    }
+    if (!activeChat && $("conv-title-menu")) $("conv-title-menu").hidden = true;
+  }
+  if ($("share-chat-btn")) {
+    $("share-chat-btn").hidden = !activeChat;
   }
 
+  const prevScrollTop = history.scrollTop;
   history.replaceChildren();
+  if (state.chatsLoading && !state.chats.length && !query) {
+    for (let i = 0; i < 6; i++) {
+      const sk = document.createElement("div");
+      sk.className = "chat-skeleton";
+      sk.setAttribute("aria-hidden", "true");
+      history.append(sk);
+    }
+    return;
+  }
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
   const dayMs = 86400000;
@@ -541,11 +778,18 @@ function renderHistory() {
       titleSpan.className = "chat-title-text";
       titleSpan.textContent = displayChatTitle(chat.title) || "New chat";
       selectBtn.append(titleSpan);
+      const cg = state.chatGenerations.get(chat.id);
+      if (cg && (cg.state === "preparing" || cg.state === "generating" || cg.state === "cancelling")) {
+        const dot = document.createElement("span");
+        dot.className = "chat-activity-dot";
+        dot.title = "Generating response…";
+        selectBtn.append(dot);
+      }
 
       const moreBtn = document.createElement("button");
       moreBtn.type = "button";
       moreBtn.className = "chat-more";
-      moreBtn.textContent = "⋮";
+      moreBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
       moreBtn.setAttribute("aria-label", "More options for " + (displayChatTitle(chat.title) || "conversation"));
       moreBtn.setAttribute("aria-haspopup", "menu");
       moreBtn.setAttribute("aria-expanded", "false");
@@ -557,22 +801,6 @@ function renderHistory() {
       row.append(selectBtn, moreBtn);
       history.append(row);
     }
-    const row = document.createElement("div");
-    row.className = "chat-item" + (state.selected === chat.id ? " active" : "");
-    const name = button(chat.title, chat.title, () => selectChat(chat.id), "chat-name");
-    if (state.selected === chat.id) name.setAttribute("aria-current", "true");
-    const rename = button("✎", "Rename " + chat.title, () => renameChat(chat), "chat-action");
-    const remove = button("×", "Delete " + chat.title, () => deleteChat(chat), "chat-action");
-    const pin = button(pinned.has(chat.id) ? "★" : "☆", (pinned.has(chat.id) ? "Unpin " : "Pin ") + chat.title, () => togglePin(chat.id), "chat-action");
-    pin.dataset.pin = chat.id;
-    pin.title = pin.getAttribute("aria-label");
-    for (const [el, action] of [[name, "open"], [pin, "pin"], [rename, "rename"], [remove, "delete"]]) {
-      el.dataset.chatId = chat.id;
-      el.dataset.chatAction = action;
-      el.disabled = state.busy;
-    }
-    row.append(name, pin, rename, remove);
-    history.append(row);
   }
   if (!history.children.length) {
   }
@@ -580,9 +808,10 @@ function renderHistory() {
   if (!items.length) {
     const empty = document.createElement("p");
     empty.className = "empty-history";
-    empty.textContent = query ? "No matching conversations." : "No saved conversations yet.";
+    empty.textContent = query ? "No matching conversations." : "Your conversations will appear here.";
     history.append(empty);
   }
+  history.scrollTop = prevScrollTop;
   if (focusedChat && focusedAction) {
     const replacement = Array.from(history.querySelectorAll("button")).find(el =>
       el.dataset.chatId === focusedChat && el.dataset.chatAction === focusedAction && !el.disabled);
@@ -605,27 +834,276 @@ async function copyText(text, btn) {
   }
 }
 
-async function refresh() {
-  state.chats = (await api("/api/chats")).chats || [];
-  if (window.workspaceFetch) {
-    pinned = new Set(state.chats.filter(c => c.pinned).map(c => c.id));
-  }
-  renderHistory();
+const _CHATS_CACHE_KEY = "tf-chats-cache-v1";
+let _refreshInFlight = null;
+let _refreshSeq = 0;
+let _loadingMoreChats = false;
+const _chatsSyncChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("tf-chats-sync") : null;
+
+function _saveChatsCache(chats, nextCursor = null) {
+  try {
+    const slim = (chats || []).slice(0, 60).map(c => ({
+      id: c.id,
+      title: c.title,
+      pinned: Boolean(c.pinned),
+      archived: Boolean(c.archived),
+      project_id: c.project_id || null,
+      created_at: c.created_at,
+      updated_at: c.updated_at,
+    }));
+    localStorage.setItem(_CHATS_CACHE_KEY, JSON.stringify({ chats: slim, nextCursor, ts: Date.now() }));
+  } catch {}
 }
 
-let follow = true;
-const transcript = $("transcript");
-transcript.addEventListener("scroll", () => {
-  follow = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 72;
-  $("jump").hidden = follow;
-});
-$("jump").addEventListener("click", () => {
-  follow = true;
-  scrollEnd();
-});
-function scrollEnd() {
-  transcript.scrollTop = transcript.scrollHeight;
+function hydrateChatsFromCache() {
+  try {
+    const raw = localStorage.getItem(_CHATS_CACHE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.chats) && parsed.chats.length) {
+      state.chats = parsed.chats;
+      state.chatsNextCursor = parsed.nextCursor || null;
+      state.chatsLoading = false;
+      renderHistory();
+      return true;
+    }
+  } catch {}
+  return false;
 }
+
+async function refresh(opts = {}) {
+  if (_refreshInFlight && !opts.force) return _refreshInFlight;
+  const seq = ++_refreshSeq;
+  if (!state.chats.length) {
+    state.chatsLoading = true;
+    renderHistory();
+  }
+  const run = (async () => {
+    try {
+      const chatsRes = await api("/api/chats?limit=30");
+      if (seq !== _refreshSeq) return;
+      const fresh = Array.isArray(chatsRes) ? chatsRes : (chatsRes?.chats || []);
+      state.chats = fresh;
+      state.chatsNextCursor = chatsRes?.next_cursor || null;
+      state.chatsLoading = false;
+      if (window.workspaceFetch) {
+        pinned = new Set(state.chats.filter(c => c.pinned).map(c => c.id));
+      }
+      _saveChatsCache(state.chats, state.chatsNextCursor);
+      renderHistory();
+      if (!opts.fromBroadcast) {
+        try { _chatsSyncChannel?.postMessage({ type: "refresh" }); } catch {}
+      }
+    } finally {
+      state.chatsLoading = false;
+      _refreshInFlight = null;
+    }
+  })();
+  _refreshInFlight = run;
+  return run;
+}
+
+async function loadMoreChats() {
+  if (_loadingMoreChats || !state.chatsNextCursor) return;
+  _loadingMoreChats = true;
+  try {
+    const res = await api(`/api/chats?limit=30&cursor=${encodeURIComponent(state.chatsNextCursor)}`);
+    const more = Array.isArray(res) ? res : (res?.chats || []);
+    if (more.length) {
+      const seen = new Set(state.chats.map(c => c.id));
+      for (const c of more) {
+        if (!seen.has(c.id)) {
+          seen.add(c.id);
+          state.chats.push(c);
+        }
+      }
+      state.chatsNextCursor = res?.next_cursor || null;
+      renderHistory();
+    } else {
+      state.chatsNextCursor = null;
+    }
+  } catch {} finally {
+    _loadingMoreChats = false;
+  }
+}
+
+$("history")?.addEventListener("scroll", () => {
+  const h = $("history");
+  if (!h || !state.chatsNextCursor) return;
+  if (h.scrollHeight - h.scrollTop - h.clientHeight < 120) {
+    loadMoreChats();
+  }
+});
+
+_chatsSyncChannel?.addEventListener("message", ev => {
+  if (ev?.data?.type === "refresh") {
+    refresh({ force: true, fromBroadcast: true }).catch(() => {});
+  }
+});
+
+const _pendingAutoTitleIds = new Set();
+function _pollAutoTitle(chatId) {
+  if (!chatId || _pendingAutoTitleIds.has(chatId) || state.deletedChatIds.has(chatId)) return;
+  _pendingAutoTitleIds.add(chatId);
+  const delays = [1500, 3000, 6000];
+  let attempt = 0;
+  const tick = async () => {
+    if (state.deletedChatIds.has(chatId)) {
+      _pendingAutoTitleIds.delete(chatId);
+      return;
+    }
+    try {
+      const chat = await api("/api/chats/" + encodeURIComponent(chatId));
+      const newTitle = String(chat?.title || "").trim();
+      if (newTitle && newTitle !== "New chat" && newTitle !== "Untitled") {
+        const idx = state.chats.findIndex(c => c.id === chatId);
+        if (idx >= 0) {
+          state.chats[idx] = { ...state.chats[idx], title: newTitle };
+        }
+        if (state.selected === chatId) {
+          const titleEl = $("conv-title");
+          if (titleEl) {
+            const formatted = displayChatTitle(newTitle);
+            titleEl.textContent = formatted;
+            titleEl.title = formatted;
+          }
+        }
+        _saveChatsCache(state.chats, state.chatsNextCursor);
+        renderHistory();
+        try { _chatsSyncChannel?.postMessage({ type: "refresh" }); } catch {}
+        _pendingAutoTitleIds.delete(chatId);
+        return;
+      }
+    } catch {}
+    if (++attempt < delays.length) {
+      setTimeout(tick, delays[attempt]);
+    } else {
+      _pendingAutoTitleIds.delete(chatId);
+    }
+  };
+  setTimeout(tick, delays[0]);
+}
+
+// Unified Conversation Scroll Controller
+let follow = true;
+let userScrolledUp = false;
+let programmaticScrollUntil = 0;
+const transcript = $("transcript");
+const jumpBtn = $("jump");
+
+function getMaxScrollTop() {
+  if (!transcript) return 0;
+  return Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+}
+
+function isNearBottom(threshold = 72) {
+  if (!transcript) return true;
+  return (getMaxScrollTop() - transcript.scrollTop) <= threshold;
+}
+
+function updateJumpButton() {
+  if (!jumpBtn || !transcript) return;
+  const scrollable = getMaxScrollTop() > 24;
+  const atBottom = isNearBottom(72);
+  if (!scrollable || atBottom) {
+    jumpBtn.classList.remove("visible");
+    jumpBtn.classList.add("hidden");
+  } else {
+    jumpBtn.classList.remove("hidden");
+    jumpBtn.classList.add("visible");
+  }
+}
+
+function scrollToBottom(opts = {}) {
+  const smooth = opts.smooth !== false;
+  if (!transcript) return;
+  userScrolledUp = false;
+  follow = true;
+  const target = getMaxScrollTop();
+  programmaticScrollUntil = performance.now() + (smooth ? 480 : 60);
+  if (smooth && typeof transcript.scrollTo === "function") {
+    transcript.scrollTo({ top: target, behavior: "smooth" });
+  } else {
+    transcript.scrollTop = target;
+  }
+  updateJumpButton();
+}
+
+function smoothScrollToBottom() {
+  scrollToBottom({ smooth: true });
+}
+
+function scrollEnd() {
+  scrollToBottom({ smooth: false });
+}
+
+function handleAutoScroll(force = false) {
+  if (force || follow) {
+    if (!userScrolledUp) {
+      scrollToBottom({ smooth: false });
+    }
+  }
+  updateJumpButton();
+}
+
+function resumeFollowingIfAtBottom() {
+  if (isNearBottom(72)) {
+    userScrolledUp = false;
+    follow = true;
+  }
+}
+
+if (transcript) {
+  const onUserScrollIntent = () => {
+    programmaticScrollUntil = 0;
+  };
+  transcript.addEventListener("wheel", onUserScrollIntent, { passive: true });
+  transcript.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+
+  let scrollEndTimer = 0;
+  transcript.addEventListener("scroll", () => {
+    const now = performance.now();
+    const nearBottom = isNearBottom(72);
+    if (now > programmaticScrollUntil) {
+      if (!nearBottom) {
+        userScrolledUp = true;
+        follow = false;
+      } else {
+        userScrolledUp = false;
+        follow = true;
+      }
+    } else if (nearBottom) {
+      userScrolledUp = false;
+      follow = true;
+    }
+    updateJumpButton();
+    clearTimeout(scrollEndTimer);
+    scrollEndTimer = setTimeout(() => {
+      if (isNearBottom(48)) {
+        userScrolledUp = false;
+        follow = true;
+      }
+      updateJumpButton();
+    }, 120);
+  }, { passive: true });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (follow && !userScrolledUp && state.selected) {
+        scrollToBottom({ smooth: false });
+      } else {
+        updateJumpButton();
+      }
+    });
+    if (messages) ro.observe(messages);
+    const composerEl = document.querySelector(".composer-region");
+    if (composerEl) ro.observe(composerEl);
+  }
+}
+
+jumpBtn?.addEventListener("click", () => {
+  scrollToBottom({ smooth: true });
+});
 
 function formatBytesLabel(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
@@ -1102,7 +1580,12 @@ function createThinkingPanel(options = {}) {
         } else {
           stopTicker();
           if (phase === "loading") announceSr("Loading model");
-          else if (phase === "generating") announceSr("Generating response");
+          else if (phase === "generating") {
+            announceSr("Generating response");
+            if (!thinkEnabled) {
+              panel.hidden = true;
+            }
+          }
         }
       }
 
@@ -1142,6 +1625,7 @@ function createThinkingPanel(options = {}) {
       if (skippedThinking) {
         phase = "skipped";
         panel.dataset.state = "skipped";
+        panel.dataset.active = "false";
         panel.dataset.compact = "false";
         panel.hidden = false;
         labelEl.textContent = "Skipped extended thinking · Answered concisely";
@@ -1149,6 +1633,7 @@ function createThinkingPanel(options = {}) {
       } else if (think && measuredThinkingMs && measuredThinkingMs > 0) {
         phase = "completed";
         panel.dataset.state = "completed";
+        panel.dataset.active = "false";
         panel.dataset.compact = "false";
         panel.hidden = false;
         const durLabel = "Thought for " + formatSecondsLabel(measuredThinkingMs);
@@ -1157,7 +1642,9 @@ function createThinkingPanel(options = {}) {
       } else {
         phase = "completed";
         panel.dataset.state = "completed";
+        panel.dataset.active = "false";
         panel.hidden = true;
+        panel.remove();
       }
       elapsedEl.hidden = true;
       renderActivities();
@@ -1173,9 +1660,14 @@ function createThinkingPanel(options = {}) {
       skipBtn.disabled = true;
       phase = code === "cancelled" ? "cancelled" : "failed";
       panel.dataset.state = phase;
+      panel.dataset.active = "false";
       panel.dataset.compact = "false";
-      panel.hidden = false;
-      labelEl.textContent = label || "Response interrupted.";
+      panel.hidden = code === "cancelled";
+      if (code === "cancelled") {
+        panel.remove();
+      } else {
+        labelEl.textContent = label || "Response interrupted.";
+      }
       elapsedEl.hidden = true;
       renderActivities();
     },
@@ -1185,32 +1677,34 @@ function createThinkingPanel(options = {}) {
   };
 }
 
+function syncWelcomeState() {
+  const mainEl = document.querySelector(".main");
+  const w = $("welcome");
+  if (mainEl && w) mainEl.classList.toggle("is-welcome", !w.hidden);
+}
+
 function addMessage(role, content, options = {}) {
-  const { render = true, thinking = false, thinkingStats = null, thinkingExpanded = false, onSkip = null } = options;
+  const { render = true, thinking = false, thinkingStats = null, thinkingExpanded = false, onSkip = null, attachments = [] } = options;
   $("welcome").hidden = true;
+  syncWelcomeState();
 
   const article = document.createElement("article");
   article.className = "message " + role;
+  if (options?.messageId != null) {
+    article.dataset.messageId = String(options.messageId);
+  }
 
   let thinkingPanel = null;
   if (role === "assistant") {
-    const head = document.createElement("div");
-    head.className = "assistant-head";
-
-    const label = document.createElement("div");
-    label.className = "assistant-label";
-    const avatar = document.createElement("span");
-    avatar.className = "assistant-avatar";
-    avatar.append(createMarkSvg(14));
-    const title = document.createElement("span");
-    title.textContent = "ThinkFrame AI";
-    label.append(avatar, title);
-
-    head.append(label);
-    article.append(head);
-
     if (thinking) {
-      thinkingPanel = createThinkingPanel({ visible: true, phase: "preparing", label: "Preparing response...", onSkip });
+      // Remove any stray active loading panels before creating a single active indicator
+      messages.querySelectorAll('.thinking-panel[data-state="thinking"], .thinking-panel[data-state="preparing"], .thinking-panel[data-state="generating"], .thinking-panel[data-state="loading"], .thinking-panel[data-state="processing_document"], .thinking-panel[data-state="analyzing_image"]').forEach(el => {
+        if (!el.closest(".message.assistant") || el.dataset.active === "true") {
+          el.remove();
+        }
+      });
+      thinkingPanel = createThinkingPanel({ visible: true, phase: "thinking", label: "Thinking…", onSkip });
+      thinkingPanel.element.dataset.active = "true";
       article.append(thinkingPanel.element);
     } else if (thinkingStats && (thinkingStats.skipped_thinking || (thinkingStats.thinking_ms > 0 && thinkingStats.think !== false))) {
       thinkingPanel = createThinkingPanel({
@@ -1232,8 +1726,31 @@ function addMessage(role, content, options = {}) {
   text.className = "message-text";
   if (role === "assistant" && render && window.renderMarkdown) {
     window.renderMarkdown(text, content, txt => copyText(txt));
+    window.ThinkFrameWidgets?.enhanceContainer(text);
   } else {
     text.textContent = content;
+  }
+
+  let attWrap = null;
+  if (Array.isArray(attachments) && attachments.length) {
+    attWrap = document.createElement("div");
+    attWrap.className = "msg-attachments";
+    attachments.forEach(att => {
+      if (att?.kind === "image" && att?.url) {
+        const img = document.createElement("img");
+        img.className = "msg-attachment-img";
+        img.src = att.url;
+        img.alt = att.name || "Uploaded image";
+        img.loading = "lazy";
+        img.onclick = () => openImageViewer(att.url, att.name || "Image");
+        attWrap.append(img);
+      }
+    });
+    if (!attWrap.children.length) attWrap = null;
+  }
+
+  if (role === "user" && attWrap && !String(content || "").trim()) {
+    text.hidden = true;
   }
 
   const artifactList = document.createElement("div");
@@ -1243,9 +1760,11 @@ function addMessage(role, content, options = {}) {
   const actions = document.createElement("div");
   actions.className = "msg-actions";
 
+  if (attWrap) article.append(attWrap);
   article.append(text, artifactList, actions);
   messages.append(article);
-  if (follow) scrollEnd();
+  // Use intelligent auto-scroll instead of unconditional scrollEnd
+  handleAutoScroll();
 
   return {
     article,
@@ -1257,7 +1776,7 @@ function addMessage(role, content, options = {}) {
       const card = createArtifactCard(initialData);
       artifactList.append(card.element);
       artifactList.hidden = false;
-      if (follow) scrollEnd();
+      handleAutoScroll();
       return card;
     },
     setThinking(visible, label = "Thinking...", patch = {}) {
@@ -1267,75 +1786,558 @@ function addMessage(role, content, options = {}) {
   };
 }
 
-function attachAssistantToolbar(entry, content, { canRetry = false, canContinue = false, retryLabel = "Regenerate", stats = null, incompleteNote = "" } = {}) {
+function makeIconActionBtn(svgPaths, label, onClick, className = "msg-icon-btn") {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = className;
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.append(makeSvgIcon(svgPaths, "0 0 24 24", 18));
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+const ICONS = {
+  copy: ["M9 9h10v10H9z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"],
+  check: ["M20 6L9 17l-5-5"],
+  edit: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"],
+  thumbUp: ["M7 10v12", "M15 5.88L14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"],
+  thumbDown: ["M17 14V2", "M9 18.12L10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"],
+  speaker: ["M11 5L6 9H2v6h4l5 4V5z", "M15.54 8.46a5 5 0 0 1 0 7.07", "M19.07 4.93a10 10 0 0 1 0 14.14"],
+  stop: ["M6 6h12v12H6z"],
+  share: ["M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8", "M16 6l-4-4-4 4", "M12 2v13"],
+  dots: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
+  retry: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
+  branch: ["M6 3v12", "M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 9a9 9 0 0 1-9 9"],
+  folderAdd: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 11v6", "M9 14h6"]
+};
+
+function formatMessageTimestamp(isoStr) {
+  if (!isoStr) return "Just now";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "Just now";
+  const now = new Date();
+  const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return `Today, ${timeStr}`;
+  const yest = new Date(now.getTime() - 86400000);
+  if (d.toDateString() === yest.toDateString()) return `Yesterday, ${timeStr}`;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${timeStr}`;
+}
+
+function buildVersionNav(versions, selectedVersion, messageId, ariaLabel = "Message versions") {
+  const versionList = Array.isArray(versions) ? versions : [];
+  if (versionList.length <= 1 || messageId == null || !state.selected) return null;
+  const nav = document.createElement("div");
+  nav.className = "version-nav";
+  nav.setAttribute("aria-label", ariaLabel);
+  const prevBtn = document.createElement("button");
+  prevBtn.type = "button";
+  prevBtn.className = "version-btn";
+  prevBtn.textContent = "‹";
+  prevBtn.title = "Previous version";
+  prevBtn.setAttribute("aria-label", "Previous version");
+  prevBtn.disabled = selectedVersion <= 0;
+
+  const counter = document.createElement("span");
+  counter.className = "version-counter";
+  counter.textContent = `${selectedVersion + 1} / ${versionList.length}`;
+
+  const nextBtn = document.createElement("button");
+  nextBtn.type = "button";
+  nextBtn.className = "version-btn";
+  nextBtn.textContent = "›";
+  nextBtn.title = "Next version";
+  nextBtn.setAttribute("aria-label", "Next version");
+  nextBtn.disabled = selectedVersion >= versionList.length - 1;
+
+  const switchVersion = async nextIdx => {
+    if (state.busy || nextIdx < 0 || nextIdx >= versionList.length) return;
+    try {
+      const updated = await api(`/api/chats/${state.selected}/messages/${messageId}/version`, json("POST", { version_index: nextIdx }));
+      showChat(updated, true);
+    } catch (e) {
+      status(e.message || "Couldn't switch version.", true);
+    }
+  };
+  prevBtn.onclick = () => switchVersion(selectedVersion - 1);
+  nextBtn.onclick = () => switchVersion(selectedVersion + 1);
+  nav.append(prevBtn, counter, nextBtn);
+  return nav;
+}
+
+let activeRespMenu = null;
+function closeRespMenus() {
+  if (activeRespMenu) {
+    activeRespMenu.menu.remove();
+    activeRespMenu.anchor?.setAttribute("aria-expanded", "false");
+    activeRespMenu = null;
+  }
+}
+
+function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId }) {
+  const same = activeRespMenu && activeRespMenu.anchor === anchor;
+  closeFloatingMenus();
+  closeRespMenus();
+  if (same) return;
+
+  const menu = document.createElement("div");
+  menu.className = "resp-more-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "Response options");
+
+  const ts = document.createElement("div");
+  ts.className = "resp-menu-ts";
+  ts.textContent = formatMessageTimestamp(createdAt);
+
+  const makeRow = (iconPaths, label, onClick) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "resp-menu-item";
+    btn.setAttribute("role", "menuitem");
+    btn.append(makeSvgIcon(iconPaths, "0 0 24 24", 18), document.createTextNode(label));
+    btn.addEventListener("click", () => {
+      closeRespMenus();
+      onClick();
+    });
+    return btn;
+  };
+
+  const retryItem = makeRow(ICONS.retry, "Retry", () => runGeneration(null, { mode: "retry", targetMessageId: messageId }));
+  const branchItem = makeRow(ICONS.branch, "Branch in new chat", async () => {
+    if (state.busy || messageId == null || !state.selected) return;
+    try {
+      const branched = await api(`/api/chats/${state.selected}/branch`, json("POST", { message_id: messageId }));
+      await refresh();
+      state.selected = branched.id;
+      showChat(branched);
+      renderHistory();
+      status("Branched in new chat.");
+    } catch (e) {
+      status(e.message || "Couldn't branch conversation.", true);
+    }
+  });
+  const sourceItem = makeRow(ICONS.folderAdd, "Add to project sources", () => {
+    openProjectSourceDialog({ content, messageId, versionId });
+  });
+
+  menu.append(ts, retryItem, branchItem, sourceItem);
+  document.body.append(menu);
+
+  const rect = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(8, rect.left), window.innerWidth - 248);
+  const top = rect.bottom + 180 > window.innerHeight ? Math.max(8, rect.top - 176) : rect.bottom + 6;
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  anchor.setAttribute("aria-expanded", "true");
+  activeRespMenu = { menu, anchor };
+
+  const items = [retryItem, branchItem, sourceItem];
+  items[0].focus();
+  menu.addEventListener("keydown", e => {
+    const idx = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); items[(idx + 1) % items.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); items[(idx - 1 + items.length) % items.length].focus(); }
+    else if (e.key === "Escape") { e.preventDefault(); closeRespMenus(); anchor.focus(); }
+  });
+}
+
+function openFeedbackMenu(anchor, messageId, onSaved) {
+  closeRespMenus();
+  const menu = document.createElement("div");
+  menu.className = "feedback-menu";
+  menu.setAttribute("role", "dialog");
+  menu.setAttribute("aria-label", "Feedback details");
+  const title = document.createElement("div");
+  title.className = "feedback-menu-title";
+  title.textContent = "What went wrong?";
+  menu.append(title);
+  ["Incorrect information", "Did not follow instructions", "Missing information", "Poor formatting", "Incomplete response", "Other"].forEach(cat => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "feedback-cat-btn";
+    b.textContent = cat;
+    b.onclick = async () => {
+      closeRespMenus();
+      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: "down", category: cat })).catch(() => {});
+      onSaved?.();
+      status("Feedback recorded.");
+    };
+    menu.append(b);
+  });
+  document.body.append(menu);
+  const rect = anchor.getBoundingClientRect();
+  menu.style.left = Math.min(Math.max(8, rect.left), window.innerWidth - 268) + "px";
+  menu.style.top = (rect.bottom + 240 > window.innerHeight ? Math.max(8, rect.top - 235) : rect.bottom + 6) + "px";
+  activeRespMenu = { menu, anchor };
+}
+
+function stripWritingArtifactFences(source) {
+  const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let inWriting = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let depth = 0;
+  for (const line of lines) {
+    if (!inWriting) {
+      const m = line.match(/^\s*(`{3,}|~{3,})\s*(writing|thinkframe-writing|prompt)\s*$/i);
+      if (m) {
+        inWriting = true;
+        fenceChar = m[1][0];
+        fenceLen = m[1].length;
+        depth = 1;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const nestedOpen = new RegExp(`^\\s*${fenceChar}{3,}\\s*[a-zA-Z0-9_+-]+\\s*$`);
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+      if (nestedOpen.test(line)) {
+        depth++;
+        out.push(line);
+      } else if (closeRe.test(line)) {
+        depth--;
+        if (depth === 0) {
+          inWriting = false;
+          fenceChar = "";
+          fenceLen = 0;
+        } else {
+          out.push(line);
+        }
+      } else {
+        out.push(line);
+      }
+    }
+  }
+  return out.join("\n").trim();
+}
+
+function attachAssistantToolbar(entry, content, { canContinue = false, stats = null, incompleteNote = "", messageId = null, versions = null, selectedVersion = 0, createdAt = "" } = {}) {
   entry.actions.replaceChildren();
-  const prevNote = entry.article.querySelector(".msg-incomplete-note");
-  if (prevNote) prevNote.remove();
+  entry.article.querySelector(".msg-incomplete-note")?.remove();
+  entry.article.querySelector(".msg-inline-error")?.remove();
   if (incompleteNote) {
     const note = document.createElement("div");
     note.className = "msg-incomplete-note";
     note.textContent = incompleteNote;
     entry.article.insertBefore(note, entry.actions);
   }
-  const copyBtn = makeActionBtn("Copy", "Copy response", () => copyText(content, copyBtn));
-  entry.actions.append(copyBtn);
+
+  const nav = buildVersionNav(versions, selectedVersion, messageId, "Response versions");
+  if (nav) entry.actions.append(nav);
 
   if (canContinue && String(content || "").trim()) {
-    const continueBtn = makeActionBtn(
-      "Continue response",
-      "Continue generating the remainder of this response",
-      () => runGeneration(null, "continue"),
-      "action-btn retry retry-emphasis"
-    );
-    entry.actions.append(continueBtn);
+    entry.actions.append(makeActionBtn("Continue response", "Continue generating", () => runGeneration(null, "continue"), "action-btn retry retry-emphasis"));
   }
 
-  if (canRetry) {
-    const retryBtn = makeActionBtn(
-      retryLabel,
-      retryLabel === "Retry response" ? "Retry interrupted response" : "Regenerate the last response",
-      () => runGeneration(null, true),
-      "action-btn retry" + (retryLabel === "Retry response" && !canContinue ? " retry-emphasis" : "")
-    );
-    entry.actions.append(retryBtn);
-  }
+  // 1. Copy (strip outer writing artifact wrapper delimiters while preserving nested code fences)
+  const copyBtn = makeIconActionBtn(ICONS.copy, "Copy", async () => {
+    const cleanCopy = stripWritingArtifactFences(String(content || ""));
+    await navigator.clipboard.writeText(cleanCopy).catch(() => {});
+    copyBtn.replaceChildren(makeSvgIcon(ICONS.check, "0 0 24 24", 18));
+    copyBtn.title = "Copied!";
+    setTimeout(() => {
+      copyBtn.replaceChildren(makeSvgIcon(ICONS.copy, "0 0 24 24", 18));
+      copyBtn.title = "Copy";
+    }, 1500);
+  });
 
-  const statsEl = createStatsWidget(stats);
-  if (statsEl) entry.actions.append(statsEl);
+  // 2. Thumbs up & 3. Thumbs down
+  const currentFeedback = stats?.feedback?.rating || null;
+  let activeRating = currentFeedback;
+  const upBtn = makeIconActionBtn(ICONS.thumbUp, "Good response", async () => {
+    if (!state.selected || messageId == null) return;
+    const next = activeRating === "up" ? null : "up";
+    activeRating = next;
+    upBtn.classList.toggle("is-active", next === "up");
+    downBtn.classList.remove("is-active");
+    await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: next })).catch(() => {});
+  });
+  if (activeRating === "up") upBtn.classList.add("is-active");
+
+  const downBtn = makeIconActionBtn(ICONS.thumbDown, "Bad response", async () => {
+    if (!state.selected || messageId == null) return;
+    if (activeRating === "down") {
+      activeRating = null;
+      downBtn.classList.remove("is-active");
+      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: null })).catch(() => {});
+      return;
+    }
+    activeRating = "down";
+    downBtn.classList.add("is-active");
+    upBtn.classList.remove("is-active");
+    await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: "down" })).catch(() => {});
+    openFeedbackMenu(downBtn, messageId);
+  });
+  if (activeRating === "down") downBtn.classList.add("is-active");
+
+  // 4. Read aloud (browser SpeechSynthesis with local Windows SAPI WAV fallback)
+  const speakBtn = makeIconActionBtn(ICONS.speaker, "Read aloud", async () => {
+    const clean = String(content || "").replace(/```[\s\S]*?```/g, "code block").replace(/https?:\/\/\S+/g, "").replace(/[#*_`>\[\]]/g, " ").trim();
+    if (!clean) return;
+    const resetSpeak = () => {
+      speakBtn.classList.remove("is-active");
+      speakBtn.replaceChildren(makeSvgIcon(ICONS.speaker, "0 0 24 24", 18));
+      speakBtn.title = "Read aloud";
+    };
+    if (window._tfAudio && !window._tfAudio.paused) {
+      window._tfAudio.pause();
+      window._tfAudio = null;
+      resetSpeak();
+      return;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.cancel();
+          resetSpeak();
+          return;
+        }
+        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+        if (voices.length > 0) {
+          const utt = new SpeechSynthesisUtterance(clean.slice(0, 4000));
+          utt.lang = /[\u0B80-\u0BFF]/.test(clean) ? "ta-IN" : "en-US";
+          utt.onend = utt.onerror = resetSpeak;
+          speakBtn.classList.add("is-active");
+          speakBtn.replaceChildren(makeSvgIcon(ICONS.stop, "0 0 24 24", 18));
+          speakBtn.title = "Stop reading";
+          window.speechSynthesis.speak(utt);
+          return;
+        }
+      } catch {}
+    }
+    try {
+      speakBtn.classList.add("is-active");
+      speakBtn.replaceChildren(makeSvgIcon(ICONS.stop, "0 0 24 24", 18));
+      speakBtn.title = "Stop reading";
+      const resp = await fetch("/api/voice/tts", json("POST", { text: clean.slice(0, 3000), rate: 0 }));
+      if (!resp.ok) throw new Error("TTS unavailable");
+      const blob = await resp.blob();
+      const audio = new Audio(URL.createObjectURL(blob));
+      window._tfAudio = audio;
+      audio.onended = audio.onerror = () => {
+        window._tfAudio = null;
+        resetSpeak();
+      };
+      await audio.play();
+    } catch {
+      resetSpeak();
+    }
+  });
+
+  // 5. Share
+  const shareBtn = makeIconActionBtn(ICONS.share, "Share", () => {
+    openShareDialog(String(content || ""));
+  });
+
+  // 6. More options (...)
+  const verObj = Array.isArray(versions) && versions[selectedVersion] ? versions[selectedVersion] : null;
+  const moreBtn = makeIconActionBtn(ICONS.dots, "More options", e => {
+    e.stopPropagation();
+    openResponseMoreMenu(moreBtn, {
+      messageId,
+      content,
+      createdAt: verObj?.created_at || createdAt,
+      versionId: verObj?.version_id || "",
+    });
+  });
+  moreBtn.setAttribute("aria-haspopup", "menu");
+  moreBtn.setAttribute("aria-expanded", "false");
+
+  entry.actions.append(copyBtn, upBtn, downBtn, speakBtn, shareBtn, moreBtn);
+}
+
+let activeInlineEditor = null;
+function cancelActiveInlineEdit() {
+  if (activeInlineEditor) {
+    activeInlineEditor.cancel();
+    activeInlineEditor = null;
+  }
+}
+
+function beginInlineUserEdit(entry, message) {
+  if (state.busy || !state.selected || !message?.id) return;
+  cancelActiveInlineEdit();
+  const origText = displayImageMessage(message.content, false);
+  const textEl = entry.text;
+  const actionsEl = entry.actions;
+  textEl.hidden = true;
+  actionsEl.hidden = true;
+
+  const box = document.createElement("div");
+  box.className = "inline-edit-box";
+  const ta = document.createElement("textarea");
+  ta.className = "inline-edit-textarea";
+  ta.value = origText;
+  ta.setAttribute("aria-label", "Edit message");
+
+  const btns = document.createElement("div");
+  btns.className = "inline-edit-actions";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "inline-cancel-btn";
+  cancelBtn.textContent = "Cancel";
+  const sendBtn = document.createElement("button");
+  sendBtn.type = "button";
+  sendBtn.className = "inline-send-btn";
+  sendBtn.textContent = "Send";
+
+  const resize = () => {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(260, Math.max(44, ta.scrollHeight)) + "px";
+    sendBtn.disabled = !ta.value.trim();
+  };
+  ta.addEventListener("input", resize);
+
+  const restore = () => {
+    box.remove();
+    textEl.hidden = false;
+    actionsEl.hidden = false;
+    if (activeInlineEditor?.box === box) activeInlineEditor = null;
+  };
+  cancelBtn.onclick = restore;
+
+  const submitEdit = async () => {
+    const nextText = ta.value.trim();
+    if (!nextText || state.busy) return;
+    restore();
+    await runInlineEditGeneration(message.id, nextText);
+  };
+  sendBtn.onclick = submitEdit;
+
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Escape") { e.preventDefault(); restore(); }
+    else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitEdit(); }
+  });
+
+  btns.append(cancelBtn, sendBtn);
+  box.append(ta, btns);
+  entry.article.insertBefore(box, actionsEl);
+  activeInlineEditor = { box, cancel: restore };
+  resize();
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+async function runInlineEditGeneration(messageId, editedContent) {
+  if (state.busy || !state.selected || !messageId) return;
+  const chatId = state.selected;
+  const controller = new AbortController();
+  state.controller = controller;
+  state.generatingChatId = chatId;
+  setBusy(true);
+  status("Updating conversation…");
+
+  // Update edited user message visually and clear subsequent messages below it
+  const userNode = messages.querySelector(`.message.user[data-message-id="${CSS.escape(String(messageId))}"]`);
+  if (userNode) {
+    const uText = userNode.querySelector(".message-text");
+    if (uText) uText.textContent = editedContent;
+    while (userNode.nextElementSibling) userNode.nextElementSibling.remove();
+  }
+  const answer = addMessage("assistant", "", { render: false, thinking: true });
+  let pending = "";
+  let rafId = 0;
+  const scheduleRender = () => {
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      answer.text.classList.add("is-streaming");
+      if (window.renderMarkdownIncremental) window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
+      else answer.text.textContent = pending;
+      handleAutoScroll(true); // Force follow during streaming
+    });
+  };
+  state.cancelCurrentGeneration = () => {
+    fetch("/api/chat/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversation_id: chatId }), keepalive: true }).catch(() => {});
+    controller.abort();
+  };
+
+  try {
+    const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
+      content: editedContent,
+      temporary: Boolean(state.temporaryChat),
+      custom_instructions: $("pref-instructions")?.value?.trim() || null,
+      response_length: $("pref-length")?.value || "auto",
+      language: $("pref-language")?.value || "auto",
+      use_memory: $("pref-memory") ? Boolean($("pref-memory").checked) : true,
+      use_web_search: $("pref-web-search") ? Boolean($("pref-web-search").checked) : true,
+    }, controller.signal));
+    if (!resp.ok) throw new Error("Failed to edit message.");
+    let editGenerating = false;
+    await readStream(
+      resp,
+      d => {
+        if (!editGenerating) {
+          editGenerating = true;
+          answer.thinking?.update({ phase: "generating", label: "Generating response…", compact: true });
+        }
+        pending += d;
+        scheduleRender();
+      },
+      (txt, ph) => {
+        const cleanLabel = ph === "processing_document" ? "Processing document…" : ph === "analyzing_image" ? "Analyzing image…" : ph === "generating" ? "Generating response…" : "Thinking…";
+        answer.thinking?.update({ phase: ph || "thinking", label: cleanLabel });
+      },
+      () => {},
+      () => { pending = ""; answer.text.replaceChildren(); },
+      () => {},
+      () => {},
+      () => {}
+    );
+    answer.thinking?.complete({ think: false });
+  } catch (e) {
+    answer.thinking?.fail(controller.signal.aborted ? "Response cancelled." : "Edit failed.", controller.signal.aborted ? "cancelled" : "error");
+    if (!controller.signal.aborted) status(e.message || "Edit failed.", true);
+  } finally {
+    answer.thinking?.destroy();
+    if (rafId) cancelAnimationFrame(rafId);
+    answer?.text?.classList.remove("is-streaming");
+    state.cancelCurrentGeneration = null;
+    state.generatingChatId = null;
+    setBusy(false);
+    const saved = await api(`/api/chats/${chatId}`).catch(() => null);
+    if (saved) showChat(saved, false);
+    refresh().catch(() => {});
+    status("");
+  }
 }
 
 function showChat(chat, preserveScroll = false, interrupted = false, options = {}) {
   const prevTop = preserveScroll ? transcript.scrollTop : 0;
   const expandLastThinking = Boolean(options?.expandLastThinking);
   closeFloatingMenus();
+  closeRespMenus();
   clearAllThinkingTimers();
   messages.replaceChildren();
   const list = chat.messages || [];
   $("welcome").hidden = Boolean(list.length);
+  syncWelcomeState();
 
   list.forEach((message, idx) => {
     const isLast = idx === list.length - 1;
     const statsKey = chat.id + ":" + (message.id || idx);
     const savedStats = message.stats || message.metadata || state.statsMap.get(statsKey) || null;
     const visibleContent = message.role === "user" ? displayImageMessage(message.content) : message.content;
+    const savedAtts = Array.isArray(savedStats?.attachments) ? savedStats.attachments : [];
     const entry = addMessage(message.role, visibleContent, {
       render: true,
+      messageId: message.id,
+      attachments: message.role === "user" ? savedAtts : [],
       thinkingStats: message.role === "assistant" ? savedStats : null,
       thinkingExpanded: isLast && expandLastThinking
     });
     if (message.role === "user") {
-      const copyBtn = makeActionBtn("Copy", "Copy message", () => copyText(displayImageMessage(message.content, false), copyBtn));
+      const uNav = buildVersionNav(message.versions, message.selected_version || 0, message.id, "Message versions");
+      if (uNav) entry.actions.append(uNav);
+      const copyBtn = makeIconActionBtn(ICONS.copy, "Copy", async () => {
+        await navigator.clipboard.writeText(displayImageMessage(message.content, false)).catch(() => {});
+        copyBtn.replaceChildren(makeSvgIcon(ICONS.check, "0 0 24 24", 18));
+        setTimeout(() => copyBtn.replaceChildren(makeSvgIcon(ICONS.copy, "0 0 24 24", 18)), 1400);
+      });
       entry.actions.append(copyBtn);
       if (message.id) {
-        entry.actions.append(makeActionBtn("Edit in new chat", "Start a new chat from this message", () => {
-          newChat();
-          state.fork = { chat_id: chat.id, before_id: message.id };
-          input.value = displayImageMessage(message.content, false);
-          resizeInput();
-          updateControls();
-          input.focus();
-          status(TFM_IMAGE_REF.test(message.content) ? "Editing in a new chat. Reattach the image to analyze it again." : "Editing in a new chat.");
-        }));
+        entry.actions.append(makeIconActionBtn(ICONS.edit, "Edit message", () => beginInlineUserEdit(entry, message)));
       }
     } else if (message.role === "assistant") {
       if (Array.isArray(message.artifacts) && message.artifacts.length) {
@@ -1343,15 +2345,22 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
           entry.addArtifactCard(artifact);
         }
       }
-      const isLast = idx === list.length - 1;
-      const incompleteInfo = describeIncompleteStats(savedStats);
+      const effectiveStats = {
+        ...(savedStats || {}),
+        truncated: Boolean(savedStats?.truncated || message.generation_status === "truncated" || message.finish_reason === "length"),
+        interrupted: Boolean(savedStats?.interrupted || message.generation_status === "interrupted"),
+        cancelled: Boolean(savedStats?.cancelled || message.generation_status === "cancelled")
+      };
+      const incompleteInfo = describeIncompleteStats(effectiveStats);
       const isIncompleteLast = isLast && (interrupted || Boolean(incompleteInfo?.isIncomplete));
       attachAssistantToolbar(entry, message.content, {
-        canRetry: isLast,
         canContinue: Boolean(isLast && isIncompleteLast && String(message.content || "").trim()),
-        retryLabel: isIncompleteLast ? "Retry response" : "Regenerate",
-        stats: savedStats,
-        incompleteNote: isIncompleteLast ? (incompleteInfo?.label || "Response was interrupted before finishing.") : ""
+        stats: effectiveStats,
+        incompleteNote: isIncompleteLast ? (incompleteInfo?.label || "Response was interrupted before finishing.") : "",
+        messageId: message.id,
+        versions: message.versions,
+        selectedVersion: message.selected_version || 0,
+        createdAt: message.created_at || ""
       });
     }
   });
@@ -1363,10 +2372,15 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     messages.append(retryWrap);
   }
 
-  if (preserveScroll) transcript.scrollTop = prevTop;
-  else {
+  if (preserveScroll) {
+    transcript.scrollTop = prevTop;
+    // Restore follow state based on position
+    follow = isNearBottom(100);
+    userScrolledUp = !follow;
+  } else {
     follow = true;
-    scrollEnd();
+    userScrolledUp = false;
+    handleAutoScroll(true);
   }
   updateControls();
 }
@@ -1383,8 +2397,23 @@ function restoreDraft(chatId) {
   resizeInput();
 }
 
-async function selectChat(id) {
-  if (state.busy) return;
+function getChatIdFromUrl() {
+  const m = String(window.location.pathname || "").match(/^\/c\/([^/]+)\/?$/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
+function updateUrlForChat(id, replace = false) {
+  const target = id ? `/c/${encodeURIComponent(id)}` : "/";
+  if (window.location.pathname === target) return;
+  try {
+    if (replace) window.history.replaceState({ chatId: id || null }, "", target);
+    else window.history.pushState({ chatId: id || null }, "", target);
+  } catch {}
+}
+
+async function selectChat(id, opts = {}) {
+  const { skipPush = false, replaceUrl = false } = opts;
+  closePluginsPage({ skipPush: true });
   saveCurrentDraft();
   const loadId = ++state.loadId;
   try {
@@ -1393,28 +2422,50 @@ async function selectChat(id) {
     state.selected = id;
     state.fork = null;
     clearAttachment();
+    state.attachedResources = [];
+    renderResourceChips();
     restoreDraft(id);
+    if (!skipPush) updateUrlForChat(id, replaceUrl);
     renderHistory();
     showChat(chat);
     status("");
     if (window.matchMedia("(max-width: 900px)").matches) setSidebar(false);
   } catch (error) {
+    if (loadId !== state.loadId) return;
+    const is404 = error?.httpStatus === 404 || error?.status === 404 || /404|not found|chat not found/i.test(String(error?.message || ""));
+    if (is404) {
+      updateUrlForChat(null, true);
+      newChat(true, { skipPush: true });
+      status("Conversation not found.", true);
+      return;
+    }
     status(error.message, true);
   }
 }
 
-function newChat(force = false) {
-  if (state.busy && !force) return;
+function newChat(force = false, opts = {}) {
+  const { skipPush = false, replaceUrl = false } = opts;
+  closePluginsPage({ skipPush: true });
   saveCurrentDraft();
   clearAllThinkingTimers();
   state.loadId++;
   state.selected = null;
   state.fork = null;
+  state.pendingNewChatGen = null;
+  state.generationPhase = "";
+  state.generationState = "idle";
+  state.activeRequestId = null;
+  if (!state.chatGenerations.size) state.busy = false;
+  if (!skipPush) updateUrlForChat(null, replaceUrl);
   clearAttachment();
+  state.attachedResources = [];
+  renderResourceChips();
   messages.replaceChildren();
-  $("jump").hidden = true;
   follow = true;
+  userScrolledUp = false;
+  updateJumpButton();
   $("welcome").hidden = false;
+  syncWelcomeState();
   input.value = "";
   resizeInput();
   status("");
@@ -1423,7 +2474,7 @@ function newChat(force = false) {
   status("");
   updateControls();
   if (window.matchMedia("(max-width: 900px)").matches) setSidebar(false);
-  input.focus();
+  input.focus({ preventScroll: true });
 }
 
 function closeDeleteChatDialog(wasDeleted = false) {
@@ -1442,7 +2493,7 @@ function closeDeleteChatDialog(wasDeleted = false) {
     if (!target && chatId) {
       target = document.querySelector('.chat-item[data-chat-id="' + chatId + '"] .chat-more');
     }
-    if (!target || !target.isConnected) target = $("header-delete-chat");
+    if (!target || !target.isConnected) target = $("more-header-btn");
     if (target && !target.hidden && typeof target.focus === "function") {
       target.focus();
     }
@@ -1574,9 +2625,10 @@ async function executeDeleteChatConfirm() {
     const wasSelected = state.selected === chat.id;
     closeDeleteChatDialog(true);
     state.chats = state.chats.filter(c => c.id !== chat.id);
+    _saveChatsCache(state.chats, state.chatsNextCursor);
     if (wasSelected) newChat(true);
     else renderHistory();
-    await refresh().catch(() => {});
+    await refresh({ force: true }).catch(() => {});
 
     const deletedFiles = Number(result?.deleted_files_count || 0);
     const sharedKept = Number(result?.preserved_shared_count || 0);
@@ -1617,84 +2669,184 @@ async function executeDeleteChatConfirm() {
 }
 
 function updateControls() {
-  const hasModel = Boolean($("model").value);
+  const hasModel = Boolean($("model").value) || state.chatModels.length > 0;
   const tunnelBlocked = window.workspaceFetch && (
     !state.online ||
     !state.chatModels.length ||
     state.modelLoading ||
     ["tunnel_offline", "auth_failed", "misconfigured"].includes(state.tunnelStatus)
   );
-  const unavailable = state.busy || !state.online || !hasModel || Boolean(tunnelBlocked);
+  const activeGen = getSelectedGenState();
+  const isGenerating = Boolean(activeGen && (activeGen.state === "preparing" || activeGen.state === "generating" || activeGen.state === "cancelling"));
+  const isCancelling = Boolean(activeGen && activeGen.state === "cancelling");
+  const unavailable = isGenerating || !state.online || !hasModel || Boolean(tunnelBlocked);
   const emptyPrompt = !input.value.trim() && !attachment;
 
   $("send").disabled = unavailable || emptyPrompt || attachmentReading;
-  $("attach").disabled = state.busy;
-  $("remove-file").disabled = state.busy;
-  $("model").disabled = state.busy || !state.online || !state.chatModels.length || Boolean(tunnelBlocked);
-  $("refresh-models").disabled = state.busy || state.modelLoading || !state.online;
-  $("new-chat").disabled = state.busy;
-  $("stop").hidden = !state.busy;
-  $("send").hidden = state.busy;
+  $("attach").disabled = isGenerating;
+  $("remove-file").disabled = isGenerating;
+  $("model").disabled = isGenerating || !state.online || !state.chatModels.length || Boolean(tunnelBlocked);
+  const refreshBtn = $("refresh-models");
+  if (refreshBtn) refreshBtn.disabled = isGenerating || state.modelLoading || !state.online;
+  $("new-chat").disabled = false;
+  // Stop button only visible when the CURRENTLY selected conversation is actively generating
+  $("stop").hidden = !isGenerating;
+  $("stop").disabled = isCancelling;
+  // Send button visible when not generating
+  $("send").hidden = isGenerating;
   const effortButton = $("thinking-effort-button");
-  if (effortButton) effortButton.disabled = state.busy;
-  if (state.busy) setThinkingEffortOpen(false);
+  if (effortButton) effortButton.disabled = isGenerating;
+  if (isGenerating) setThinkingEffortOpen(false);
   document.querySelectorAll("[data-prompt], .message.user .action-btn").forEach(el => {
-    el.disabled = state.busy;
+    el.disabled = isGenerating;
   });
   document.querySelectorAll(".retry").forEach(el => {
-    el.disabled = unavailable;
+    // Retry buttons hidden during active generation, disabled otherwise
+    if (isGenerating) {
+      el.hidden = true;
+    } else {
+      el.hidden = false;
+      el.disabled = unavailable;
+    }
   });
 }
 
-function setBusy(value) {
+function setBusy(value, chatId = state.selected, requestId = null) {
   state.busy = value;
-  if (!value) state.generationPhase = "";
+  if (!value) {
+    state.generationPhase = "";
+    state.generationState = "idle";
+    state.activeRequestId = null;
+    clearChatGenState(chatId, requestId);
+    if (!state.selected) state.pendingNewChatGen = null;
+  } else {
+    if (state.generationState === "idle") state.generationState = "preparing";
+    setChatGenState(chatId, {
+      state: state.generationState,
+      requestId: requestId || state.activeRequestId || null,
+      phase: state.generationPhase || "connecting"
+    });
+  }
   syncIndicators();
   updateControls();
+}
+
+// Sync frontend generation state with backend for the currently selected conversation only
+let lastBackendState = null;
+async function syncBackendGenerationState() {
+  try {
+    const convParam = state.selected ? `?conversation_id=${encodeURIComponent(state.selected)}` : "";
+    const st = await api(`/api/generation-state${convParam}`);
+    const stt = st && typeof st === "object" ? st : {};
+    if (stt.state !== lastBackendState?.state || stt.request_id !== lastBackendState?.request_id || stt.chat_id !== lastBackendState?.chat_id) {
+      lastBackendState = stt;
+      if (!state.selected) {
+        // On New Chat welcome screen: never show Stop unless pendingNewChatGen is active
+        if (!state.pendingNewChatGen && state.busy) {
+          state.busy = false;
+          state.generationState = "idle";
+          state.generationPhase = "";
+          state.activeRequestId = null;
+          syncIndicators();
+          updateControls();
+        }
+        return;
+      }
+      if ((stt.state === "generating" || stt.state === "preparing") && stt.chat_id === state.selected) {
+        setChatGenState(state.selected, { state: stt.state, requestId: stt.request_id || null });
+        state.generationState = stt.state;
+        state.busy = true;
+        state.activeRequestId = stt.request_id || null;
+        syncIndicators();
+        updateControls();
+      } else if (stt.state === "idle" || stt.state === "completed" || stt.state === "cancelled" || stt.state === "failed") {
+        const cur = getSelectedGenState();
+        if (cur && (!stt.request_id || cur.requestId === stt.request_id)) {
+          clearChatGenState(state.selected, stt.request_id || null);
+        }
+        if (!isCurrentChatGenerating() && state.busy && !state.chatGenerations.size) {
+          state.generationState = stt.state === "failed" ? "failed" : "idle";
+          state.busy = false;
+          state.activeRequestId = null;
+        }
+        syncIndicators();
+        updateControls();
+      }
+    }
+  } catch {
+    // Ignore - backend may not support this endpoint yet
+  }
+}
+
+// Periodically sync backend state. Poll less frequently during active generation
+// since streaming events already provide state updates. Poll more aggressively
+// when idle to detect new generations quickly.
+let backendSyncTimer = null;
+function startBackendStateSync() {
+  if (backendSyncTimer) clearInterval(backendSyncTimer);
+  backendSyncTimer = setInterval(() => syncBackendGenerationState(), state.busy ? 2000 : 1000);
+}
+function stopBackendStateSync() {
+  if (backendSyncTimer) {
+    clearInterval(backendSyncTimer);
+    backendSyncTimer = null;
+  }
 }
 
 function computeUnifiedStatus() {
   if (state.busy) {
     const phase = state.generationPhase || "thinking";
     if (phase === "loading") return { label: "Loading model...", cls: "is-loading" };
+    if (phase === "processing_document") return { label: "Processing document…", cls: "is-thinking" };
+    if (phase === "analyzing_image") return { label: "Analyzing image…", cls: "is-thinking" };
     if (phase === "generating") return { label: "Generating...", cls: "is-generating" };
     if (phase === "reconnecting") return { label: "Reconnecting...", cls: "is-warning" };
-    if (phase === "connecting") return { label: "Connecting...", cls: "is-loading" };
+    if (phase === "connecting") return { label: "Thinking…", cls: "is-thinking" };
     return { label: "Thinking...", cls: "is-thinking" };
   }
   if (!state.online) {
     if (state.tunnelStatus === "auth_failed") return { label: "Authentication failed", cls: "is-error" };
-    return { label: "Ollama offline", cls: "is-offline" };
+    return { label: "Unavailable", cls: "is-offline" };
   }
-  if (state.tunnelStatus === "busy") return { label: "Model busy", cls: "is-busy" };
-  if (state.tunnelStatus === "tunnel_offline") return { label: "Ollama offline", cls: "is-offline" };
+  if (state.engineStatus === "starting") return { label: "Initializing", cls: "is-loading" };
+  if (state.engineStatus === "busy" || state.tunnelStatus === "busy") return { label: "Generating", cls: "is-busy" };
+  if (state.engineStatus === "error") return { label: "Recovering", cls: "is-warning" };
+  if (state.tunnelStatus === "tunnel_offline") return { label: "Unavailable", cls: "is-offline" };
   if (state.tunnelStatus === "auth_failed") return { label: "Authentication failed", cls: "is-error" };
   if (state.tunnelStatus === "misconfigured") return { label: "Configuration error", cls: "is-error" };
-  if (state.tunnelStatus === "timeout" || state.tunnelStatus === "stream_interrupted") return { label: "Response interrupted", cls: "is-warning" };
-  if (state.modelLoading) return { label: "Loading model...", cls: "is-loading" };
-  if (state.lastOutcome === "interrupted") return { label: "Response interrupted", cls: "is-warning" };
-  if (!state.chatModels.length && window.workspaceFetch) return { label: "Ollama offline", cls: "is-offline" };
+  if (state.tunnelStatus === "timeout" || state.tunnelStatus === "stream_interrupted") return { label: "Recovering", cls: "is-warning" };
+  if (state.modelLoading) return { label: "Initializing", cls: "is-loading" };
+  if (state.lastOutcome === "interrupted") return { label: "Recovering", cls: "is-warning" };
+  if (!state.chatModels.length && window.workspaceFetch) return { label: "Unavailable", cls: "is-offline" };
   return { label: "Ready", cls: "is-ready" };
 }
 
 function syncIndicators() {
   const { label, cls } = computeUnifiedStatus();
   const indicator = $("connection");
-  const connLabel = $("connection-label");
   const providerBtn = $("provider");
   const providerLabel = $("provider-label");
+  const statusTitle = state.online
+    ? `${label} — click for runtime details`
+    : `${label} — click to inspect connection`;
 
-  indicator.className = "connection " + cls;
-  if (connLabel) connLabel.textContent = label;
-  if (providerBtn) providerBtn.className = "provider " + cls;
+  if (indicator) {
+    indicator.className = "connection " + cls;
+    indicator.title = statusTitle;
+  }
+  if (providerBtn) {
+    providerBtn.className = "provider " + cls;
+    providerBtn.title = statusTitle;
+  }
   if (providerLabel) providerLabel.textContent = label;
 
+  const prov = state.config?.provider || "llama.cpp CUDA";
   const backendText = state.execution === "direct"
-    ? "Direct · Ollama"
-    : state.execution === "node" ? "Node · Ollama"
+    ? "Direct · " + prov
+    : state.execution === "node" ? "Node · " + prov
     : state.execution === "worker"
-      ? "Worker · Ollama"
-      : "Local · " + (state.config?.provider || "Ollama");
+      ? "Worker · " + prov
+      : "Local · " + prov;
 
   if ($("conn-detail-status")) $("conn-detail-status").textContent = label;
   if ($("conn-detail-backend")) $("conn-detail-backend").textContent = backendText;
@@ -1704,14 +2856,173 @@ function syncIndicators() {
       ? "Ready (" + state.embeddingModels.map(formatModelName).join(", ") + ")"
       : "Not detected";
   }
+  syncModelPill();
 }
+
+const _MS_LEVELS = [
+  { stop: 0, effortIndex: 0, title: "Auto", role: "auto" },
+  { stop: 1, effortIndex: 1, title: "Instant", role: "instruct" },
+  { stop: 2, effortIndex: 2, title: "Thinking", role: "instruct" },
+  { stop: 3, effortIndex: 3, title: "Deep", role: "reasoning" },
+];
+
+try {
+  const savedEffort = Number(localStorage.getItem("tf-thinking-effort"));
+  if (Number.isInteger(savedEffort) && savedEffort >= 0 && savedEffort <= 3) {
+    state.thinkingEffort = savedEffort;
+  }
+} catch {}
+
+function _msActiveStop() {
+  return Math.max(0, Math.min(3, Number(state.thinkingEffort) || 0));
+}
+
+function syncModelPill() {
+  const pill = $("model-pill");
+  const label = $("model-pill-label");
+  const levelEl = $("ms-level-label");
+  const slider = $("ms-slider");
+  const fill = $("ms-fill");
+  const thumb = $("ms-thumb");
+  if (!pill || !label) return;
+
+  const stop = _msActiveStop();
+  const level = _MS_LEVELS[stop];
+  const pct = (stop / 3) * 100;
+
+  label.textContent = level.title;
+  pill.classList.toggle("is-selected", stop > 0);
+  if (levelEl) levelEl.textContent = level.title;
+  if (slider) {
+    slider.setAttribute("aria-valuenow", String(stop));
+    slider.setAttribute("aria-valuetext", level.title);
+  }
+  if (fill) fill.style.width = `${pct}%`;
+  if (thumb) thumb.style.left = `${pct}%`;
+}
+
+async function _msSelectStop(stop, commitModel = true) {
+  const clamped = Math.max(0, Math.min(3, stop));
+  const level = _MS_LEVELS[clamped];
+  state.thinkingEffort = level.effortIndex;
+  try { localStorage.setItem("tf-thinking-effort", String(clamped)); } catch {}
+  syncModelPill();
+
+  if (!commitModel || state.busy) return;
+  const models = state.chatModels || [];
+  const target = level.role === "reasoning"
+    ? models.find(m => /reasoning/i.test(m))
+    : level.role === "instruct"
+      ? models.find(m => /instruct/i.test(m))
+      : null;
+  if (target && target !== state.activeModel) {
+    try {
+      await api("/api/engine/start", json("POST", { model_name: target }));
+      await loadModels().catch(() => {});
+    } catch {}
+  }
+}
+
+function _msSetOpen(open, restoreFocus = false) {
+  const menu = $("model-menu");
+  const pill = $("model-pill");
+  if (!menu || !pill) return;
+  menu.hidden = !open;
+  pill.setAttribute("aria-expanded", String(open));
+  if (open) {
+    syncModelPill();
+  } else if (restoreFocus) {
+    pill.focus();
+  }
+}
+
+$("model-pill")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("model-menu");
+  if (!menu) return;
+  _msSetOpen(menu.hidden);
+});
+
+$("ms-top-row")?.addEventListener("click", e => {
+  e.stopPropagation();
+  _msSelectStop(0);
+});
+
+(() => {
+  const slider = $("ms-slider");
+  if (!slider) return;
+  let dragging = false;
+
+  const stopFromClientX = clientX => {
+    const rect = slider.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.round(ratio * 3);
+  };
+
+  slider.addEventListener("pointerdown", e => {
+    e.stopPropagation();
+    dragging = true;
+    slider.setPointerCapture?.(e.pointerId);
+    _msSelectStop(stopFromClientX(e.clientX), false);
+  });
+
+  slider.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    _msSelectStop(stopFromClientX(e.clientX), false);
+  });
+
+  slider.addEventListener("pointerup", e => {
+    if (!dragging) return;
+    dragging = false;
+    _msSelectStop(stopFromClientX(e.clientX), true);
+  });
+
+  slider.addEventListener("pointercancel", () => { dragging = false; });
+
+  slider.addEventListener("keydown", e => {
+    const cur = _msActiveStop();
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+      e.preventDefault();
+      _msSelectStop(Math.min(3, cur + 1));
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      e.preventDefault();
+      _msSelectStop(Math.max(0, cur - 1));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      _msSelectStop(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      _msSelectStop(3);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      _msSetOpen(false, true);
+    }
+  });
+})();
+
+document.addEventListener("click", e => {
+  const switcher = $("model-switcher");
+  const menu = $("model-menu");
+  if (switcher && menu && !menu.hidden && !switcher.contains(e.target)) {
+    _msSetOpen(false);
+  }
+});
+
+document.addEventListener("keydown", e => {
+  const menu = $("model-menu");
+  if (e.key === "Escape" && menu && !menu.hidden) {
+    _msSetOpen(false, true);
+  }
+});
 
 function setOnline(online) {
   state.online = online;
   const indicator = $("connection");
-  const label = online ? (window.workspaceFetch ? "Cloud connected" : "Backend online") : "Backend offline";
-  if (indicator.textContent !== label) indicator.textContent = label;
-  indicator.className = "connection " + (online ? "online" : "offline");
+  const label = online ? "Ready" : "Unavailable";
+  if (indicator) {
+    if (indicator.textContent !== label) indicator.textContent = label;
+    indicator.className = "connection " + (online ? "online" : "offline");
+  }
   syncIndicators();
   updateControls();
 }
@@ -1745,13 +3056,15 @@ async function loadModels() {
     state.chatModels = data.chat_models || state.models;
     state.embeddingModels = data.embedding_models || [];
     state.loadedModels = data.loaded_models || [];
+    state.activeModel = data.active_model || state.loadedModels[0] || "";
+    state.engineStatus = data.engine_status || (data.engine_running ? "ready" : "stopped");
     state.tunnelStatus = data.tunnel_status || (state.chatModels.length ? "online" : "");
     state.execution = data.execution || "";
 
     selector.replaceChildren();
     if (!state.chatModels.length) {
       const emptyLabels = {
-        tunnel_offline: "Ollama offline",
+        tunnel_offline: "Engine offline",
         auth_failed: "Auth failed",
         misconfigured: "Config error",
         timeout: "Timed out"
@@ -1760,7 +3073,7 @@ async function loadModels() {
       option.value = "";
       option.textContent = emptyLabels[state.tunnelStatus] || "No installed models";
       selector.append(option);
-      const err = new Error(data.message || "No chat models available from Ollama.");
+      const err = new Error(data.message || "No local models available.");
       err.code = state.tunnelStatus || "tunnel_offline";
       throw err;
     }
@@ -1789,7 +3102,7 @@ async function loadModels() {
       option.textContent = state.tunnelStatus === "auth_failed"
         ? "Auth failed"
         : state.tunnelStatus === "tunnel_offline"
-          ? "Ollama offline"
+          ? "Inference unavailable"
           : "Models unavailable";
       selector.append(option);
     }
@@ -1849,7 +3162,7 @@ async function checkConnection() {
         if (!state.busy && !controller.signal.aborted && (!wasOnline || !wasTunnelHealthy) && state.chatModels.length) {
           if (state.lastOutcome === "interrupted") {
             status("Connected · Previous response interrupted — click Continue response or Retry response.", "warning");
-          } else if ($("status").classList.contains("error")) {
+          } else if ($("status")?.classList.contains("error")) {
             status("Connected · models restored.");
           }
         }
@@ -1905,7 +3218,16 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
     else if (event.type === "tool_status") onToolStatus?.(event);
     else if (event.type === "artifact") onArtifact?.(event.artifact);
     else if (event.type === "stats") onStats(event.stats);
-    else if (event.type === "done") done = true;
+    else if (event.type === "cancelled") {
+      done = false;
+      const err = new Error("Stopped generating.");
+      err.code = "cancelled";
+      throw err;
+    }
+    else if (event.type === "done") {
+      if (event.stats && typeof event.stats === "object") onStats?.(event.stats);
+      done = true;
+    }
     else if (event.type === "error") {
       const err = new Error(event.error || event.message || "Generation failed");
       if (event.code) err.code = event.code;
@@ -1935,22 +3257,12 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
 
 async function submit(event) {
   event.preventDefault();
-  if (state.busy) return;
+  if (isCurrentChatGenerating()) return;
   let message = input.value.trim();
   if (!message && !attachment) return;
   if (attachmentReading) return;
   const attachedMeta = attachment ? { ...attachment } : null;
   if (attachment?.kind === "image") {
-    if (!window.workspaceFetch || state.execution === "worker") {
-      status("Image chat requires the direct Supabase/Ollama backend.", true);
-      return;
-    }
-    if (!state.chatModels.some(m => m === "qwen3-vl:4b-instruct") ||
-        !state.chatModels.some(m => m === "qwen3-vl:8b-thinking")) {
-      status("Both TFM vision engines must be installed and available. Refresh models.", true);
-      return;
-    }
-    message = message || "Describe the image and extract any visible text.";
     if (message.length > 2000) {
       status("Shorten the image question to 2,000 characters or fewer.", true);
       return;
@@ -1982,9 +3294,11 @@ async function ensureSlotReadyBeforeRetry(maxWaitMs = 6000) {
 }
 
 async function runGeneration(message, modeOrRetry, uploadedFile = null) {
-  const reqKind = modeOrRetry === "continue" ? "continue" : modeOrRetry ? "retry" : "chat";
+  const retryObj = (modeOrRetry && typeof modeOrRetry === "object") ? modeOrRetry : null;
+  const reqKind = modeOrRetry === "continue" ? "continue" : (retryObj?.mode === "retry" || modeOrRetry) ? "retry" : "chat";
+  const targetMessageId = retryObj?.targetMessageId ?? null;
   const retry = reqKind !== "chat";
-  if (state.busy || !state.online || !state.chatModels.length || state.modelLoading || (retry && !state.selected)) return;
+  if (isCurrentChatGenerating() || !state.online || !state.chatModels.length || state.modelLoading || (retry && !state.selected)) return;
 
   // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
   const generationEffort = THINKING_EFFORTS[state.thinkingEffort].value;
@@ -1994,17 +3308,33 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
   let controller = new AbortController();
   let signal = controller.signal;
+  const localGenId = "gen_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
   state.controller = controller;
   state.lastOutcome = "";
   state.generationPhase = "connecting";
-  setBusy(true);
+  state.generationState = "preparing";
+  state.activeRequestId = localGenId;
+  state.generatingChatId = state.selected;
+  setBusy(true, state.selected, localGenId);
   const start = performance.now();
-  let phase = "Preparing response", stats = {}, failure = "", sent = false, attempted = false;
-  const tick = () => status(phase + " · " + Math.floor((performance.now() - start) / 1000) + "s", false, phase);
-  tick();
+  let phase = "Getting ready…";
+  let activeRequestId = "";
+  let generationTerminal = false;
+  let lastVisibleDeltaAt = Date.now();
+  let longNoticeShown = false;
+  const tick = () => {
+    if (generationTerminal || !state.busy) {
+      clearInterval(timer);
+      return;
+    }
+    const elapsedSec = Math.floor((performance.now() - start) / 1000);
+    if (elapsedSec >= 30 && !longNoticeShown && !receivingDeltas) {
+      longNoticeShown = true;
+      answer?.thinking?.update({ label: "This is taking longer than expected." });
+      announceSr("This is taking longer than expected.");
+    }
+  };
   const timer = setInterval(tick, 1000);
-  state.controller = new AbortController();
-  const signal = state.controller.signal;
 
   let pending = "";
   let continueBaseText = "";
@@ -2027,7 +3357,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let skipController = null;
   let stopRequestedByUser = false;
 
-  status(reqKind === "continue" ? "Continuing response..." : "Preparing response...");
+  status(reqKind === "continue" ? "Continuing response…" : "Getting ready…");
   let userEntry = null;
   let answer = null;
   let liveArtifactCard = null;
@@ -2051,9 +3381,28 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   };
   let skippedAttemptUsedFlag = false;
 
-  // Override stop handler hook cleanly so user Stop sets stopRequestedByUser (vs Skip abort).
+  // Override stop handler hook cleanly so user Stop cancels both browser stream and backend inference.
   state.cancelCurrentGeneration = () => {
     stopRequestedByUser = true;
+    generationTerminal = true;
+    clearInterval(timer);
+    status("Stopping generation…", "warning");
+    // Try both endpoint patterns for backend compatibility
+    const cancelPayload = { request_id: activeRequestId || null, conversation_id: state.selected || null };
+    Promise.all([
+      (window.workspaceFetch || fetch)("/api/chat/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cancelPayload),
+        keepalive: true
+      }).catch(() => {}),
+      (window.workspaceFetch || fetch)("/api/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cancelPayload),
+        keepalive: true
+      }).catch(() => {})
+    ]);
     controller.abort();
   };
 
@@ -2061,20 +3410,36 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (!state.selected) {
       state.selected = (await api("/api/chats", json("POST", state.fork ? { fork: state.fork } : {}))).id;
       state.fork = null;
+      state.generatingChatId = state.selected;
+      state.pendingNewChatGen = null;
+      setChatGenState(state.selected, {
+        state: "preparing",
+        requestId: localGenId,
+        controller,
+        cancelFn: state.cancelCurrentGeneration
+      });
+      updateUrlForChat(state.selected, true);
       await refresh();
+      updateControls();
     }
     if (reqKind === "retry" || reqKind === "continue") {
       await ensureSlotReadyBeforeRetry(6500);
     }
+    let retryPrevSnapshot = null;
     if (!retry) {
-      userEntry = addMessage("user", uploadedFile?.kind === "image" ? message + "\n\n[Image attached: " + uploadedFile.name + "]" : message);
+      const liveAtts = uploadedFile?.kind === "image" && uploadedFile?.base64
+        ? [{ kind: "image", name: uploadedFile.name || "image.jpg", url: "data:image/jpeg;base64," + uploadedFile.base64 }]
+        : [];
+      userEntry = addMessage("user", message, { attachments: liveAtts });
       state.drafts.delete(state.selected);
       state.drafts.delete("__new__");
       input.value = "";
       resizeInput();
       clearAttachment();
+  state.attachedResources = [];
+  renderResourceChips();
     } else if (reqKind === "continue") {
-      const existingAssistantNodes = [...messages.querySelectorAll(".msg.assistant")];
+      const existingAssistantNodes = [...messages.querySelectorAll(".message.assistant")];
       const lastAssistantNode = existingAssistantNodes[existingAssistantNodes.length - 1];
       if (lastAssistantNode) {
         const lastSavedChat = await api("/api/chats/" + state.selected).catch(() => null);
@@ -2091,15 +3456,60 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         }
       }
       pending = continueBaseText;
+    } else if (reqKind === "retry") {
+      const targetNode = targetMessageId != null
+        ? messages.querySelector(`.message.assistant[data-message-id="${CSS.escape(String(targetMessageId))}"]`)
+        : [...messages.querySelectorAll(".message.assistant")].pop();
+      if (targetNode) {
+        const textEl = targetNode.querySelector(".message-text");
+        const actionsEl = targetNode.querySelector(".msg-actions");
+        const artifactEl = targetNode.querySelector(".artifact-list");
+        const prevThinking = targetNode.querySelector(".thinking-panel");
+        retryPrevSnapshot = {
+          article: targetNode,
+          html: textEl ? textEl.innerHTML : "",
+          actionsNodes: actionsEl ? [...actionsEl.childNodes] : [],
+        };
+        targetNode.querySelector(".msg-inline-error")?.remove();
+        targetNode.querySelector(".msg-incomplete-note")?.remove();
+        if (prevThinking) prevThinking.remove();
+        const thinkingPanel = createThinkingPanel({ visible: true, phase: "thinking", label: "Thinking…", onSkip: handleSkipRequest });
+        thinkingPanel.element.dataset.active = "true";
+        if (textEl) {
+          targetNode.insertBefore(thinkingPanel.element, textEl);
+          textEl.replaceChildren();
+        }
+        if (actionsEl) actionsEl.replaceChildren();
+        answer = {
+          article: targetNode,
+          text: textEl,
+          artifactList: artifactEl,
+          actions: actionsEl,
+          thinking: thinkingPanel,
+          addArtifactCard(initialData) {
+            const card = createArtifactCard(initialData);
+            if (artifactEl) {
+              artifactEl.append(card.element);
+              artifactEl.hidden = false;
+            }
+            return card;
+          },
+          setThinking(visible, label = "Thinking...", patch = {}) {
+            thinkingPanel.update({ visible, label, ...patch });
+          }
+        };
+      }
     } else if (messages.lastElementChild?.classList.contains("msg-actions")) {
       messages.lastElementChild.remove();
     }
 
-    answer = addMessage("assistant", pending, {
-      render: Boolean(pending),
-      thinking: true,
-      onSkip: handleSkipRequest
-    });
+    if (!answer) {
+      answer = addMessage("assistant", pending, {
+        render: Boolean(pending),
+        thinking: true,
+        onSkip: handleSkipRequest
+      });
+    }
     state.generationPhase = reqKind === "continue" ? "generating" : "thinking";
     syncIndicators();
 
@@ -2108,26 +3518,39 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         if (!answer) return;
+        answer.text.classList.add("is-streaming");
         if (window.renderMarkdownIncremental) {
           window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
         } else {
           answer.text.textContent = pending;
         }
-        if (follow) scrollEnd();
+        handleAutoScroll(true); // Force follow during streaming
       });
     };
 
     const runStreamAttempt = async (reqType, useSkipThinking) => {
       const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : undefined;
-      const payload = { chat_id: state.selected, model: $("model").value };
+      const payload = {
+        chat_id: state.selected,
+        model: $("model").value,
+        temporary: Boolean(state.temporaryChat),
+        custom_instructions: $("pref-instructions")?.value?.trim() || null,
+        response_length: $("pref-length")?.value || "auto",
+        language: $("pref-language")?.value || "auto",
+        use_memory: $("pref-memory") ? Boolean($("pref-memory").checked) : true,
+        use_web_search: $("pref-web-search") ? Boolean($("pref-web-search").checked) : true,
+        attached_resources: state.attachedResources.slice(),
+      };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
-      if (window.workspaceFetch && reqType !== "continue" && !useSkipThinking &&
+      if (reqType !== "continue" && !useSkipThinking &&
           generationEffort !== "auto" && uploadedFile?.kind !== "image") {
         payload.thinking_effort = generationEffort;
       }
       if (reqType === "chat") {
         payload.message = message;
-        if (uploadedFile && window.workspaceFetch) payload.uploaded_file = uploadedFile;
+        if (uploadedFile) payload.uploaded_file = uploadedFile;
+      } else if (reqType === "retry" && targetMessageId != null) {
+        payload.message_id = targetMessageId;
       }
       if (useSkipThinking) payload.skip_thinking = true;
       attempted = true;
@@ -2150,18 +3573,24 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       return await readStream(
         response,
         delta => {
+          if (delta && delta.trim()) {
+            lastVisibleDeltaAt = Date.now();
+          }
           if (!receivingDeltas) {
             receivingDeltas = true;
+            phase = "Generating response…";
             state.generationPhase = "generating";
+            state.generationState = "generating";
             answer.thinking?.update({
               phase: "generating",
-              label: skippedThinking ? "Generating concise response..." : (reqType === "continue" ? "Continuing response..." : "Generating response..."),
+              label: "Generating response…",
               skippable: false,
               skipping: false,
-              compact: (currentMode === "fast" && !skippedThinking) || reqType === "continue"
+              compact: true
             });
             syncIndicators();
-            status(reqType === "continue" ? "Continuing response…" : "Generating response…");
+            status("Generating response…");
+            resumeFollowingIfAtBottom();
           }
           if (reqType === "continue" && continueBaseText) {
             continueNewText += delta;
@@ -2194,39 +3623,29 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               activity: act,
               activities: acts
             });
-          } else if (/preparing content/i.test(lower)) {
-            state.generationPhase = "generating";
+          } else if (phase === "processing_document" || /processing document/i.test(lower)) {
+            state.generationPhase = "processing_document";
             answer.thinking?.update({
-              phase: "generating",
-              label: "Preparing content...",
+              phase: "processing_document",
+              label: "Processing document…",
               skippable: false,
               activity: act,
               activities: acts
             });
-          } else if (/generating file|saving file/i.test(lower)) {
-            state.generationPhase = "generating";
+          } else if (phase === "analyzing_image" || /analyzing image/i.test(lower)) {
+            state.generationPhase = "analyzing_image";
             answer.thinking?.update({
-              phase: "generating",
-              label: text,
+              phase: "analyzing_image",
+              label: "Analyzing image…",
               skippable: false,
               activity: act,
               activities: acts
-            });
-          } else if (phase === "preparing") {
-            state.generationPhase = "connecting";
-            answer.thinking?.update({
-              phase: "preparing",
-              label: text || "Preparing response...",
-              activity: act,
-              activities: acts,
-              skippable: currentSkippable,
-              compact: currentMode === "fast" && !skippedThinking
             });
           } else if (phase === "generating" || receivingDeltas) {
             state.generationPhase = "generating";
             answer.thinking?.update({
               phase: "generating",
-              label: skippedThinking ? "Generating concise response..." : "Generating response...",
+              label: "Generating response…",
               skippable: false,
               thinkingMs: ev?.thinking_ms,
               activity: act,
@@ -2236,7 +3655,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             state.generationPhase = "thinking";
             answer.thinking?.update({
               phase: "thinking",
-              label: "Thinking...",
+              label: "Thinking…",
               thinkEnabled: currentThink,
               skippable: currentSkippable,
               activity: act,
@@ -2245,7 +3664,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             });
           }
           syncIndicators();
-          status(text || "Working…");
+          status(answer.thinking ? (phase === "generating" ? "Generating response…" : "Thinking…") : (text || "Working…"));
         },
         value => {
           stats = value || {};
@@ -2277,6 +3696,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         },
         jobEv => {
           if (!jobEv) return;
+          if (jobEv.request_id) {
+            activeRequestId = jobEv.request_id;
+            state.activeRequestId = jobEv.request_id;
+          }
           if (jobEv.job_id || jobEv.job) activeJobId = jobEv.job_id || jobEv.job;
           if (jobEv.mode) currentMode = jobEv.mode;
           if (typeof jobEv.think === "boolean") currentThink = jobEv.think;
@@ -2337,23 +3760,28 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+    answer?.text?.classList.remove("is-streaming");
     if (window.renderMarkdown && answer) {
       window.renderMarkdown(answer.text, pending, txt => copyText(txt));
+      window.ThinkFrameWidgets?.enhanceContainer(answer.text);
     }
     if (!streamCompleted) {
       if (signal.aborted && (stopRequestedByUser || state.cancelReason === "deleted")) {
         failureCode = "cancelled";
         failure = "Response cancelled.";
+        state.generationState = "cancelled";
         answer.thinking?.fail("Response cancelled.", "cancelled");
       } else {
         failureCode = "stream_interrupted";
         failure = pending
           ? "Response interrupted mid-stream. Partial answer preserved."
           : "Stream ended before completion. Click Retry to run again.";
+        state.generationState = "failed";
         answer.thinking?.fail("Connection interrupted.", "stream_interrupted");
       }
     } else {
       state.tunnelStatus = "online";
+      state.generationState = "completed";
       answer.thinking?.complete({
         thinkingMs: stats?.thinking_ms,
         skippedThinking: Boolean(skippedThinking || stats?.skipped_thinking),
@@ -2366,6 +3794,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+    answer?.text?.classList.remove("is-streaming");
     if (liveArtifactCard && !streamedArtifacts.length) {
       liveArtifactCard.update({
         state: "failed",
@@ -2374,32 +3803,50 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       });
     }
     const abortedByUser = stopRequestedByUser || (signal.aborted && !skipRequested);
+    state.generationState = abortedByUser ? "cancelled" : "failed";
     failureCode = abortedByUser ? "cancelled" : (error.code || "");
     if (error.stats && typeof error.stats === "object") {
       stats = { ...stats, ...error.stats };
     }
-    failure = abortedByUser
-      ? "Response cancelled."
-      : failureCode === "token_budget_exhausted"
-        ? "Response reached the generation token limit. Click Continue response to finish."
-        : (error.message || "Response failed.");
+    const friendlyErrorMsg = getFriendlyErrorMessage(error, reqKind);
+    failure = friendlyErrorMsg;
     if (answer?.thinking) {
       const panelFailLabel = abortedByUser
-        ? "Response cancelled."
+        ? "Generation stopped."
         : failureCode === "token_budget_exhausted"
           ? "Token limit reached · partial answer saved."
           : failureCode === "timeout"
             ? "Generation timed out."
             : (failureCode === "auth_failed" || failureCode === "model_not_found")
               ? "Model unavailable."
-              : "Connection interrupted.";
+              : reqKind === "retry"
+                ? "Couldn't regenerate this response."
+                : "Connection lost. Please try again.";
       answer.thinking.fail(panelFailLabel, failureCode);
+    }
+    if (reqKind === "retry" && retryPrevSnapshot && !pending) {
+      // Restore previous successful response if regeneration failed before producing output
+      if (retryPrevSnapshot.article && answer?.text) {
+        answer.text.innerHTML = retryPrevSnapshot.html;
+        if (answer.actions && retryPrevSnapshot.actionsNodes.length) {
+          answer.actions.replaceChildren(...retryPrevSnapshot.actionsNodes);
+        }
+        const errBox = document.createElement("div");
+        errBox.className = "msg-inline-error";
+        const errTxt = document.createElement("span");
+        errTxt.textContent = friendlyErrorMsg;
+        const retryAgainBtn = makeActionBtn("Retry", "Retry regeneration", () => runGeneration(null, { mode: "retry", targetMessageId }), "action-btn retry retry-emphasis");
+        errBox.append(errTxt, retryAgainBtn);
+        retryPrevSnapshot.article.insertBefore(errBox, answer.actions);
+      }
     }
     if (!attempted && !retry) {
       input.value = message;
       resizeInput();
     }
   } finally {
+    generationTerminal = true;
+    clearInterval(timer);
     const deletedDuringRun = state.cancelReason === "deleted";
     const keepExpandedAfterRender = answer?.thinking?.isExpanded?.() || false;
     const clientThinkingMs = answer?.thinking?.getMeasuredThinkingMs?.() || 0;
@@ -2408,14 +3855,18 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     answer?.thinking?.destroy();
     let historyWarning = "";
 
-    if (state.selected && !state.deletedChatIds.has(state.selected) && sent) {
+    if (state.selected && state.selected === generationChatId && !state.deletedChatIds.has(state.selected) && sent) {
       try {
+        // Capture scroll position before refreshing chat
+        const shouldPreserveScroll = userScrolledUp;
+        const scrollTop = shouldPreserveScroll ? transcript.scrollTop : 0;
+        
         const saved = await api("/api/chats/" + state.selected);
         if (pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
           if (stats && Object.keys(stats).length) {
             stats = { ...stats, model: stats.model || $("model").value };
           }
-          showChat(saved, false, Boolean(failure), { expandLastThinking: keepExpandedAfterRender });
+          showChat(saved, shouldPreserveScroll, Boolean(failure), { expandLastThinking: keepExpandedAfterRender });
           const partial = addMessage("assistant", pending, { render: true, thinkingStats: stats, thinkingExpanded: keepExpandedAfterRender });
           attachAssistantToolbar(partial, pending, {
             canRetry: true,
@@ -2443,8 +3894,23 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               lastMsg.stats = mergedStats;
               state.statsMap.set(key, mergedStats);
             }
+            const savedIncomplete = describeIncompleteStats({
+              ...(lastMsg.stats || lastMsg.metadata || {}),
+              truncated: Boolean(lastMsg.generation_status === "truncated" || lastMsg.finish_reason === "length"),
+              interrupted: Boolean(lastMsg.generation_status === "interrupted")
+            });
+            if (lastMsg.generation_status === "completed" || (!savedIncomplete?.isIncomplete && !lastMsg.stats?.cancelled && !stopRequestedByUser && !deletedDuringRun && failureCode === "stream_interrupted")) {
+              // Backend already persisted the complete response; reconcile cleanly without false Retry/Connection interrupted
+              failure = "";
+              failureCode = "";
+              streamCompleted = true;
+              state.tunnelStatus = "online";
+              state.generationState = "completed";
+              state.lastOutcome = "";
+              state.interruptedReason = "";
+            }
           }
-          showChat(saved, false, Boolean(failure), { expandLastThinking: keepExpandedAfterRender });
+          showChat(saved, shouldPreserveScroll, Boolean(failure), { expandLastThinking: keepExpandedAfterRender });
           if (failure && lastToolData && !streamedArtifacts.length) {
             const failedHolder = addMessage("assistant", failure, { render: false });
             failedHolder.addArtifactCard({
@@ -2464,6 +3930,14 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       } catch (error) {
         if (!historyWarning) historyWarning = error.message;
       }
+
+      if (state.selected && !state.deletedChatIds.has(state.selected)) {
+        const curEntry = state.chats.find(c => c.id === state.selected);
+        const curTitle = String(curEntry?.title || "").trim();
+        if (!curTitle || curTitle === "New chat" || curTitle === "Untitled") {
+          _pollAutoTitle(state.selected);
+        }
+      }
     } else if (!sent && failure && userEntry) {
       userEntry.article.remove();
       if (!retry) {
@@ -2477,6 +3951,15 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       if (!messages.children.length) $("welcome").hidden = false;
     }
 
+    clearChatGenState(generationChatId, localGenId);
+    if (activeRequestId) clearChatGenState(generationChatId, activeRequestId);
+    state.pendingNewChatGen = null;
+    if (!state.chatGenerations.size && !state.pendingNewChatGen) {
+      setBusy(false, generationChatId, localGenId);
+    } else {
+      syncIndicators();
+      updateControls();
+    }
     if (deletedDuringRun) {
       state.lastOutcome = "";
       state.interruptedReason = "";
@@ -2509,38 +3992,42 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
     state.controller = null;
     const restoreFocus = document.activeElement === document.body || $("composer").contains(document.activeElement);
+    state.generatingChatId = null;
     setBusy(false);
     resizeInput();
-    if (restoreFocus && !$("preferences").open && !document.querySelector("main").inert) input.focus();
+    if (restoreFocus && $("settings-page")?.hidden && !document.querySelector("main").inert) input.focus({ preventScroll: true });
   }
 }
 function syncSidebar() {
-  const mobile = matchMedia("(max-width:720px)").matches;
+  const mobile = matchMedia("(max-width: 900px)").matches;
   const sidebar = $("sidebar");
   const expanded = mobile ? sidebar.classList.contains("open") : !document.querySelector(".shell").classList.contains("collapsed");
   const drawerOpen = mobile && expanded;
-  const moveFocus = !expanded && sidebar.contains(document.activeElement);
   document.querySelector("main").inert = drawerOpen;
-  sidebar.inert = !expanded;
+  sidebar.inert = mobile && !expanded;
   $("backdrop").hidden = !drawerOpen;
   $("open-sidebar").setAttribute("aria-expanded", String(expanded));
-  if (moveFocus) $("open-sidebar").focus();
 }
 function setSidebar(open) {
-  const mobile = matchMedia("(max-width:720px)").matches;
-  if (mobile) {
-    $("sidebar").classList.toggle("open", open);
-    syncSidebar();
-  }
-
-function setSidebar(open) {
-  const wasOpen = $("sidebar").classList.contains("open");
+  const sidebar = $("sidebar");
+  const wasOpen = sidebar.classList.contains("open");
   document.querySelector("main").inert = open;
+  sidebar.inert = !open && matchMedia("(max-width: 900px)").matches;
   if (!open && wasOpen) $("open-sidebar").focus();
-  $("sidebar").classList.toggle("open", open);
+  sidebar.classList.toggle("open", open);
   $("backdrop").hidden = !open;
   $("open-sidebar").setAttribute("aria-expanded", String(open));
 }
+window.addEventListener("resize", () => {
+  if (matchMedia("(min-width: 901px)").matches) {
+    $("sidebar")?.classList.remove("open");
+    if ($("sidebar")) $("sidebar").inert = false;
+    if (document.querySelector("main")) document.querySelector("main").inert = false;
+    if ($("backdrop")) $("backdrop").hidden = true;
+  } else {
+    syncSidebar();
+  }
+}, { passive: true });
 
 function applyTheme(theme) {
   $("appearance").value = theme;
@@ -2606,12 +4093,55 @@ document.addEventListener("click", event => {
 });
 
 $("new-chat").addEventListener("click", newChat);
-$("search").addEventListener("input", renderHistory);
 initThinkingEffort();
 $("composer").addEventListener("submit", submit);
 $("stop").addEventListener("click", () => {
-  if (state.cancelCurrentGeneration) state.cancelCurrentGeneration();
-  else state.controller?.abort();
+  const targetChatId = state.selected;
+  const activeGen = getSelectedGenState();
+  if (activeGen?.state === "cancelling") return;
+  const targetReqId = activeGen?.requestId || state.activeRequestId || null;
+  if (activeGen) {
+    setChatGenState(targetChatId, { state: "cancelling" });
+    updateControls();
+  }
+  status("Stopping generation…", "warning");
+  if (activeGen?.cancelFn) {
+    activeGen.cancelFn();
+  } else if (state.cancelCurrentGeneration) {
+    state.cancelCurrentGeneration();
+  } else {
+    state.controller?.abort();
+    const cancelPayload = { request_id: targetReqId, conversation_id: targetChatId || null };
+    (window.workspaceFetch || fetch)("/api/chat/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cancelPayload),
+      keepalive: true
+    }).catch(() => {});
+  }
+  // Bounded cancellation acknowledgement watchdog (3.5s) to prevent permanently stuck Stop state
+  setTimeout(async () => {
+    const cur = getChatGenState(targetChatId);
+    if (!cur || cur.state !== "cancelling") return;
+    try {
+      const convParam = targetChatId ? `?conversation_id=${encodeURIComponent(targetChatId)}` : "";
+      const st = await api(`/api/generation-state${convParam}`);
+      if (!st || (st.state !== "generating" && st.state !== "preparing")) {
+        clearChatGenState(targetChatId, cur.requestId);
+        if (!state.chatGenerations.size && !state.pendingNewChatGen) {
+          setBusy(false, targetChatId, cur.requestId);
+        } else {
+          syncIndicators();
+          updateControls();
+        }
+        if (targetChatId && state.selected === targetChatId) {
+          const saved = await api(`/api/chats/${encodeURIComponent(targetChatId)}`).catch(() => null);
+          if (saved) showChat(saved, true, false);
+        }
+        status("");
+      }
+    } catch {}
+  }, 3500);
 });
 
 $("header-delete-chat")?.addEventListener("click", () => {
@@ -2637,47 +4167,476 @@ $("delete-chat-dialog")?.addEventListener("click", event => {
 });
 $("delete-chat-dialog")?.addEventListener("keydown", event => trapDialogFocus($("delete-chat-dialog"), event));
 
-$("open-sidebar").addEventListener("click", () => {
-  document.querySelector(".shell").classList.remove("collapsed");
-  setSidebar(true);
-  syncSidebar();
-  $("close-sidebar").focus();
-  $("shell").classList.remove("collapsed");
+// Restore persisted desktop sidebar collapsed state
+try {
+  if (matchMedia("(min-width: 901px)").matches && localStorage.getItem("ai-app-sidebar-collapsed") === "true") {
+    $("shell")?.classList.add("collapsed");
+  }
+} catch {}
+
+$("open-sidebar")?.addEventListener("click", () => {
+  $("shell")?.classList.remove("collapsed");
+  try { localStorage.setItem("ai-app-sidebar-collapsed", "false"); } catch {}
   if (matchMedia("(max-width: 900px)").matches) {
     setSidebar(true);
-    $("close-sidebar").focus();
+    $("close-sidebar")?.focus();
   } else {
-    $("new-chat").focus();
+    $("new-chat")?.focus();
   }
 });
 
-$("close-sidebar").addEventListener("click", () => {
-  if (matchMedia("(min-width:721px)").matches) document.querySelector(".shell").classList.add("collapsed");
-  setSidebar(false);
-  syncSidebar();
-  $("open-sidebar").focus();
+$("close-sidebar")?.addEventListener("click", () => {
   if (matchMedia("(min-width: 901px)").matches) {
-    $("shell").classList.add("collapsed");
-    $("open-sidebar").focus();
+    const collapsed = $("shell")?.classList.toggle("collapsed");
+    try { localStorage.setItem("ai-app-sidebar-collapsed", String(Boolean(collapsed))); } catch {}
+    $("close-sidebar").title = collapsed ? "Expand sidebar" : "Collapse sidebar";
   } else {
     setSidebar(false);
   }
 });
 
-$("backdrop").addEventListener("click", () => setSidebar(false));
+// Sidebar More menu, Customize sidebar & conversation title menu
+const SIDEBAR_NAV_STORAGE_KEY = "tf-sidebar-nav-v1";
+const SIDEBAR_NAV_ITEMS = [
+  {
+    id: "projects",
+    label: "Projects",
+    defaultPlacement: "primary",
+    primaryBtnId: "side-projects-toggle",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>',
+    action: () => openProjectDialog()
+  },
+  {
+    id: "plugins",
+    label: "Plugins",
+    defaultPlacement: "primary",
+    primaryBtnId: "side-apps-btn",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"></rect></svg>',
+    action: () => openAppsDirectory()
+  },
+  {
+    id: "library",
+    label: "Library",
+    defaultPlacement: "primary",
+    primaryBtnId: "side-library-btn",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><path d="M21 15l-5-5L5 21"></path></svg>',
+    action: () => $("side-library-btn")?.click()
+  },
+  {
+    id: "workspace",
+    label: "Workspace",
+    defaultPlacement: "more",
+    primaryBtnId: "side-workspace-btn",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>',
+    action: () => openWorkspaceModal()
+  },
+  {
+    id: "images",
+    label: "Images",
+    defaultPlacement: "more",
+    primaryBtnId: "side-images-btn",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><path d="M21 15l-5-5L5 21"></path></svg>',
+    action: () => {
+      if (typeof newChat === "function" && state.selected) newChat();
+      input.value = "Generate an image of ";
+      resizeInput();
+      updateControls();
+      input.focus({ preventScroll: true });
+    }
+  },
+  {
+    id: "research",
+    label: "Deep research",
+    defaultPlacement: "more",
+    primaryBtnId: "side-research-btn",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>',
+    action: () => {
+      if (typeof newChat === "function" && state.selected) newChat();
+      input.value = "Research in depth: ";
+      resizeInput();
+      updateControls();
+      input.focus({ preventScroll: true });
+    }
+  }
+];
+
+function getDefaultSidebarNavPrefs() {
+  const out = {};
+  for (const item of SIDEBAR_NAV_ITEMS) out[item.id] = item.defaultPlacement;
+  return out;
+}
+
+function loadSidebarNavPrefs() {
+  const defaults = getDefaultSidebarNavPrefs();
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDEBAR_NAV_STORAGE_KEY) || "null");
+    if (!raw || typeof raw !== "object") return defaults;
+    for (const item of SIDEBAR_NAV_ITEMS) {
+      const val = raw[item.id];
+      if (val === "primary" || val === "more" || val === "hidden") {
+        defaults[item.id] = val;
+      }
+    }
+  } catch {}
+  return defaults;
+}
+
+function saveSidebarNavPrefs(prefs) {
+  try { localStorage.setItem(SIDEBAR_NAV_STORAGE_KEY, JSON.stringify(prefs)); } catch {}
+}
+
+function applySidebarNavLayout() {
+  const prefs = loadSidebarNavPrefs();
+  const moreItemsEl = $("side-more-items");
+  const moreSepEl = $("side-more-sep");
+  if (moreItemsEl) moreItemsEl.replaceChildren();
+
+  let moreCount = 0;
+  for (const item of SIDEBAR_NAV_ITEMS) {
+    const placement = prefs[item.id] || item.defaultPlacement;
+    const primaryBtn = $(item.primaryBtnId);
+    if (primaryBtn) primaryBtn.hidden = placement !== "primary";
+    if (item.id === "projects" && placement !== "primary") {
+      const drawer = $("projects-drawer");
+      if (drawer) drawer.hidden = true;
+      primaryBtn?.setAttribute("aria-expanded", "false");
+    }
+    if (placement === "more" && moreItemsEl) {
+      moreCount += 1;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "menuitem";
+      btn.id = `more-item-${item.id}`;
+      btn.innerHTML = `${item.icon}<span>${item.label}</span>`;
+      btn.addEventListener("click", () => {
+        setSideMoreMenuOpen(false);
+        item.action();
+      });
+      moreItemsEl.append(btn);
+    }
+  }
+  if (moreSepEl) moreSepEl.hidden = moreCount === 0;
+}
+
+function positionSideMoreMenu() {
+  const menu = $("side-more-menu");
+  const btn = $("side-more-btn");
+  if (!menu || !btn || menu.hidden) return;
+  const rect = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth || 232;
+  const mh = menu.offsetHeight || 180;
+  let left;
+  let top;
+  if (window.innerWidth > 768) {
+    left = Math.min(rect.right + 8, window.innerWidth - mw - 12);
+    top = Math.max(12, Math.min(rect.top, window.innerHeight - mh - 12));
+  } else {
+    left = Math.max(12, Math.min(rect.left + 12, window.innerWidth - mw - 12));
+    top = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - mh - 12));
+  }
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function _onSideMoreViewportChange() {
+  positionSideMoreMenu();
+}
+
+function setSideMoreMenuOpen(open, restoreFocus = false) {
+  const menu = $("side-more-menu");
+  const btn = $("side-more-btn");
+  if (!menu || !btn) return;
+  if (open) {
+    if (menu.parentElement !== document.body) {
+      document.body.appendChild(menu);
+    }
+    applySidebarNavLayout();
+    menu.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    positionSideMoreMenu();
+    window.addEventListener("resize", _onSideMoreViewportChange);
+    window.addEventListener("scroll", _onSideMoreViewportChange, true);
+    const firstItem = menu.querySelector('button[role="menuitem"]');
+    firstItem?.focus({ preventScroll: true });
+  } else {
+    menu.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    window.removeEventListener("resize", _onSideMoreViewportChange);
+    window.removeEventListener("scroll", _onSideMoreViewportChange, true);
+    if (restoreFocus) btn.focus();
+  }
+}
+
+function openCustomizeSidebarDialog() {
+  const dlg = $("customize-sidebar-dialog");
+  const list = $("customize-sidebar-list");
+  if (!dlg || !list) return;
+  const renderRows = () => {
+    const prefs = loadSidebarNavPrefs();
+    list.replaceChildren();
+    for (const item of SIDEBAR_NAV_ITEMS) {
+      const current = prefs[item.id] || item.defaultPlacement;
+      const row = document.createElement("div");
+      row.className = "customize-sidebar-row";
+      const labelWrap = document.createElement("div");
+      labelWrap.className = "customize-sidebar-label";
+      labelWrap.innerHTML = `${item.icon}<span>${item.label}</span>`;
+      const seg = document.createElement("div");
+      seg.className = "customize-sidebar-seg";
+      seg.setAttribute("role", "group");
+      seg.setAttribute("aria-label", `${item.label} placement`);
+      for (const [optVal, optLabel] of [["primary", "Sidebar"], ["more", "More"], ["hidden", "Hidden"]]) {
+        const optBtn = document.createElement("button");
+        optBtn.type = "button";
+        optBtn.className = `customize-seg-btn${current === optVal ? " is-active" : ""}`;
+        optBtn.textContent = optLabel;
+        optBtn.setAttribute("aria-pressed", String(current === optVal));
+        optBtn.addEventListener("click", () => {
+          const next = loadSidebarNavPrefs();
+          next[item.id] = optVal;
+          saveSidebarNavPrefs(next);
+          applySidebarNavLayout();
+          renderRows();
+        });
+        seg.append(optBtn);
+      }
+      row.append(labelWrap, seg);
+      list.append(row);
+    }
+  };
+  renderRows();
+  if (!dlg.open) dlg.showModal();
+}
+
+$("customize-sidebar-reset")?.addEventListener("click", () => {
+  saveSidebarNavPrefs(getDefaultSidebarNavPrefs());
+  applySidebarNavLayout();
+  openCustomizeSidebarDialog();
+});
+
+$("customize-sidebar-done")?.addEventListener("click", () => {
+  $("customize-sidebar-dialog")?.close();
+});
+
+$("side-workspace-btn")?.addEventListener("click", () => openWorkspaceModal());
+$("side-images-btn")?.addEventListener("click", () => {
+  if (typeof newChat === "function" && state.selected) newChat();
+  input.value = "Generate an image of ";
+  resizeInput();
+  updateControls();
+  input.focus({ preventScroll: true });
+});
+$("side-research-btn")?.addEventListener("click", () => {
+  if (typeof newChat === "function" && state.selected) newChat();
+  input.value = "Research in depth: ";
+  resizeInput();
+  updateControls();
+  input.focus({ preventScroll: true });
+});
+
+$("side-more-menu")?.addEventListener("keydown", e => {
+  const items = [...$("side-more-menu").querySelectorAll('button[role="menuitem"]')];
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    items[(idx + 1) % items.length].focus();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(idx - 1 + items.length) % items.length].focus();
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    items[0].focus();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    items[items.length - 1].focus();
+  }
+});
+
+applySidebarNavLayout();
+
+function setConvTitleMenuOpen(open, restoreFocus = false) {
+  const menu = $("conv-title-menu");
+  const btn = $("conv-header-btn");
+  const sub = $("ctm-project-submenu");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  if (!open && sub) sub.hidden = true;
+  btn.setAttribute("aria-expanded", String(open));
+  if (!open && restoreFocus) btn.focus();
+}
+
+async function _populateCtmProjectSubmenu() {
+  const sub = $("ctm-project-submenu");
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!sub || !activeChat) return;
+  const projects = await api("/api/projects").catch(() => state.projects || []);
+  state.projects = projects;
+  sub.replaceChildren();
+  if (!projects.length) {
+    const empty = document.createElement("button");
+    empty.type = "button";
+    empty.disabled = true;
+    empty.textContent = "No projects yet";
+    sub.append(empty);
+    return;
+  }
+  for (const p of projects) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "menuitem";
+    btn.textContent = p.name + (p.id === activeChat.project_id ? " ✓" : "");
+    btn.addEventListener("click", async e => {
+      e.stopPropagation();
+      setConvTitleMenuOpen(false);
+      await api("/api/chats/" + activeChat.id, json("PATCH", { project_id: p.id }));
+      await refresh();
+      status(`Moved to ${p.name}.`);
+    });
+    sub.append(btn);
+  }
+}
+
+$("brand-search-btn")?.addEventListener("click", () => {
+  openSearchDialog();
+});
+
+$("side-more-btn")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("side-more-menu");
+  if (!menu) return;
+  setConvTitleMenuOpen(false);
+  setSideMoreMenuOpen(menu.hidden);
+});
+
+$("more-customize")?.addEventListener("click", () => {
+  setSideMoreMenuOpen(false);
+  openCustomizeSidebarDialog();
+});
+
+$("conv-header-btn")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("conv-title-menu");
+  if (!menu) return;
+  setConvTitleMenuOpen(menu.hidden);
+});
+
+$("ctm-pin")?.addEventListener("click", async () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  await api("/api/chats/" + activeChat.id, json("PATCH", { pinned: !activeChat.pinned }));
+  await refresh();
+});
+
+$("ctm-rename")?.addEventListener("click", async () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  const next = window.prompt("Rename conversation", activeChat.title || "New chat");
+  if (next && next.trim()) {
+    await api("/api/chats/" + activeChat.id, json("PATCH", { title: next.trim() }));
+    await refresh();
+  }
+});
+
+$("ctm-share")?.addEventListener("click", () => {
+  setConvTitleMenuOpen(false);
+  $("share-chat-btn")?.click();
+});
+
+$("ctm-copy-link")?.addEventListener("click", async () => {
+  setConvTitleMenuOpen(false);
+  const url = state.selected ? `${window.location.origin}/c/${encodeURIComponent(state.selected)}` : window.location.href;
+  await copyText(url);
+});
+
+$("ctm-open-project")?.addEventListener("click", () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat?.project_id) return;
+  const drawer = $("projects-drawer");
+  if (drawer) drawer.hidden = false;
+  $("side-projects-toggle")?.setAttribute("aria-expanded", "true");
+  state.activeProjectId = activeChat.project_id;
+  try { window.history.pushState({ view: "project" }, "", `/projects/${encodeURIComponent(activeChat.project_id)}`); } catch {}
+});
+
+$("ctm-move")?.addEventListener("click", async e => {
+  e.stopPropagation();
+  const sub = $("ctm-project-submenu");
+  if (!sub) return;
+  if (sub.hidden) {
+    await _populateCtmProjectSubmenu();
+    sub.hidden = false;
+    $("ctm-move")?.setAttribute("aria-expanded", "true");
+  } else {
+    sub.hidden = true;
+    $("ctm-move")?.setAttribute("aria-expanded", "false");
+  }
+});
+
+$("ctm-remove-project")?.addEventListener("click", async () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  await api("/api/chats/" + activeChat.id, json("PATCH", { project_id: "" }));
+  await refresh();
+  status("Removed from project.");
+});
+
+$("ctm-archive")?.addEventListener("click", async () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  await api("/api/chats/" + activeChat.id, json("PATCH", { archived: true }));
+  newChat();
+  await refresh();
+  status("Conversation archived.");
+});
+
+$("ctm-delete")?.addEventListener("click", () => {
+  setConvTitleMenuOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (activeChat) openDeleteChatDialog(activeChat, $("conv-header-btn"));
+});
+
+document.addEventListener("click", e => {
+  const mMenu = $("side-more-menu");
+  const mBtn = $("side-more-btn");
+  if (mMenu && !mMenu.hidden && !mMenu.contains(e.target) && !mBtn?.contains(e.target)) {
+    setSideMoreMenuOpen(false);
+  }
+  const cMenu = $("conv-title-menu");
+  const cBtn = $("conv-header-btn");
+  if (cMenu && !cMenu.hidden && !cMenu.contains(e.target) && !cBtn?.contains(e.target)) {
+    setConvTitleMenuOpen(false);
+  }
+});
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    if ($("side-more-menu") && !$("side-more-menu").hidden) setSideMoreMenuOpen(false, true);
+    if ($("conv-title-menu") && !$("conv-title-menu").hidden) setConvTitleMenuOpen(false, true);
+  }
+});
+
+$("backdrop")?.addEventListener("click", () => setSidebar(false));
 
 document.addEventListener("keydown", event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
-    $("shell").classList.remove("collapsed");
-    if (matchMedia("(max-width: 900px)").matches && !$("sidebar").classList.contains("open")) {
-      setSidebar(true);
-    }
-    $("search").focus();
-    $("search").select();
+    openSearchDialog();
     return;
   }
   if (event.key === "Escape") {
+    const acctMenu = $("account-menu");
+    if (acctMenu && !acctMenu.hidden) {
+      acctMenu.hidden = true;
+      $("account-menu-btn")?.setAttribute("aria-expanded", "false");
+      $("account-menu-btn")?.focus();
+      return;
+    }
     const effortPopover = $("thinking-effort-popover");
     if (effortPopover && !effortPopover.hidden) {
       event.preventDefault();
@@ -2688,7 +4647,7 @@ document.addEventListener("keydown", event => {
       closeFloatingMenus();
       return;
     }
-    if (!$("preferences").open && $("sidebar").classList.contains("open")) {
+    if ($("settings-page")?.hidden && $("sidebar").classList.contains("open")) {
       setSidebar(false);
     }
   }
@@ -2711,7 +4670,7 @@ document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("cl
   input.value = el.dataset.prompt;
   resizeInput();
   updateControls();
-  input.focus();
+  input.focus({ preventScroll: true });
 }));
 
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
@@ -2724,7 +4683,7 @@ $("model").addEventListener("change", () => {
 
 try { localStorage.removeItem("ai-app-mode"); } catch {}
 
-$("refresh-models").addEventListener("click", async () => {
+$("refresh-models")?.addEventListener("click", async () => {
   try {
     await loadModels();
     status(state.chatModels.length + " model(s) ready.");
@@ -2741,13 +4700,20 @@ try {
 }
 
 function resizeInput() {
+  if (!input) return;
+  const val = input.value || "";
   input.style.height = "auto";
-  input.style.height = Math.max(46, Math.min(180, input.scrollHeight)) + "px";
+  const sh = input.scrollHeight;
+  const isMultiline = val.includes("\n") || sh > 34;
+  const minH = 24;
+  const maxH = 200;
+  const nextHeight = val ? Math.max(minH, Math.min(maxH, sh)) : minH;
+  input.style.height = nextHeight + "px";
+  input.style.overflowY = sh > maxH ? "auto" : "hidden";
+  $("composer")?.classList.toggle("is-multiline", isMultiline);
 }
 input.addEventListener("input", resizeInput);
 window.addEventListener("resize", resizeInput, {passive:true});
-  input.style.height = Math.min(input.scrollHeight, 200) + "px";
-}
 
 $("appearance").onchange = () => applyTheme($("appearance").value);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
@@ -2755,47 +4721,356 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
 });
 
 function updateProfile() {
-  const name = $("display-name").value.trim();
-  $("greeting").textContent = name ? "Hello, " + name + "." : "What can I help you with?";
+  const name = $("display-name")?.value?.trim() || "";
+  const personalize = $("pref-personalize") ? $("pref-personalize").checked : true;
+  const hr = new Date().getHours();
+  const tod = hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : "Good evening";
+  $("greeting").textContent = (personalize && name) ? `${tod}, ${name}.` : "What can I help with?";
   $("profile").textContent = name || "My workspace";
   $("avatar").textContent = Array.from(name)[0]?.toUpperCase() || "T";
 }
 
-for (const id of ["display-name", "enter-mode"]) {
-  try { $(id).value = localStorage.getItem("ai-app-" + id) ?? $(id).value; } catch {}
-  $(id).addEventListener("change", () => {
-    try { localStorage.setItem("ai-app-" + id, $(id).value); } catch {}
+for (const id of ["display-name", "enter-mode", "pref-language", "pref-length", "pref-instructions"]) {
+  const el = $(id);
+  if (!el) continue;
+  try { el.value = localStorage.getItem("ai-app-" + id) ?? el.value; } catch {}
+  el.addEventListener("change", () => {
+    try { localStorage.setItem("ai-app-" + id, el.value); } catch {}
+    updateProfile();
+  });
+}
+
+for (const id of ["pref-personalize", "pref-memory", "pref-web-search"]) {
+  const el = $(id);
+  if (!el) continue;
+  try {
+    const v = localStorage.getItem("ai-app-" + id);
+    if (v !== null) el.checked = v === "true";
+  } catch {}
+  el.addEventListener("change", () => {
+    try { localStorage.setItem("ai-app-" + id, String(el.checked)); } catch {}
     updateProfile();
   });
 }
 
 updateProfile();
+syncWelcomeState();
 
-$("settings").onclick = () => {
+async function loadMemoriesUI() {
+  const listEl = $("memory-list");
+  if (!listEl) return;
+  try {
+    const items = await fetch("/api/memories").then(r => r.json());
+    if (!items.length) {
+      listEl.textContent = "No saved memories yet.";
+      return;
+    }
+    listEl.replaceChildren();
+    items.forEach(m => {
+      const row = document.createElement("div");
+      row.className = "memory-item";
+      const txt = document.createElement("span");
+      txt.textContent = m.content;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "action-btn";
+      del.textContent = "Delete";
+      del.onclick = async () => {
+        await fetch("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
+        loadMemoriesUI();
+      };
+      row.append(txt, del);
+      listEl.append(row);
+    });
+  } catch {
+    listEl.textContent = "Unable to load memories.";
+  }
+}
+
+async function loadSettingsDiagnostics() {
+  const box = $("settings-diagnostics");
+  if (!box) return;
+  try {
+    const [tel, diag] = await Promise.all([
+      fetch("/api/telemetry").then(r => r.json()),
+      fetch("/api/diagnostics").then(r => r.json()),
+    ]);
+    const hw = tel.hardware || {};
+    const inf = tel.inference || {};
+    box.textContent = [
+      `Engine: ${inf.engine || "llama.cpp (CUDA)"} (${inf.status || "stopped"})`,
+      `Model: ${inf.active_model || "Not loaded"} (${inf.gpu_layers_loaded || 0} GPU layers · ${inf.context_length || 8192} ctx · KV ${inf.kv_type || diag.kv_type || "q8_0"})`,
+      `Intent / Reasoning: ${diag.intent || inf.last_intent || "auto"} · ${diag.reasoning_effort || inf.last_reasoning_effort || "auto"} · Retries: ${diag.retry_count ?? inf.last_retry_count ?? 0}`,
+      `Timing: Context prep ${diag.context_prep_ms ?? inf.last_context_prep_ms ?? 0} ms | Model load ${diag.model_load_ms ?? inf.load_time_ms ?? 0} ms | TTFT ${diag.ttft_ms ?? inf.last_ttft_ms ?? 0} ms | Total ${diag.total_duration_ms ?? inf.last_duration_ms ?? 0} ms`,
+      `Tokens & Speed: In ${diag.prompt_tokens ?? inf.last_prompt_tokens ?? 0} | Out ${diag.generated_tokens ?? inf.last_generated_tokens ?? 0} | ${diag.gen_tps ?? inf.last_gen_tps ?? 0} tok/s | Finish: ${diag.completion_reason || inf.last_finish_reason || "stop"}`,
+      `GPU: ${hw.gpu_name || "N/A"} (${diag.gpu_vram_used_mb || 0} / ${diag.gpu_vram_total_mb || 0} MB VRAM, ${diag.gpu_utilization_pct || 0}% util)`,
+      `RAM / CPU: ${diag.ram_used_mb || 0} / ${diag.ram_total_mb || 0} MB RAM | ${hw.cpu_utilization_pct || 0}% CPU | Stage: ${diag.current_stage || "idle"}`,
+    ].join("\n");
+  } catch {
+    box.textContent = "Diagnostics unavailable.";
+  }
+}
+
+async function loadModelsSettingsUI() {
+  const box = $("models-list");
+  if (!box) return;
+  try {
+    const [mData, tel] = await Promise.all([
+      fetch("/api/models").then(r => r.json()),
+      fetch("/api/telemetry").then(r => r.json()),
+    ]);
+    const inf = tel.inference || {};
+    const models = mData.models || [];
+    const loaded = mData.loaded_models || [];
+    const lines = [
+      `Active Engine: ${inf.engine || "llama.cpp (CUDA)"} (${inf.status || "stopped"})`,
+      `Active Model: ${inf.active_model || (loaded[0] || "None loaded")}`,
+      `Context Window: ${inf.context_length || 4096} tokens · GPU Layers: ${inf.gpu_layers_loaded || 0}`,
+      `Automatic Routing: Enabled (intent, coding, math, vision, and hardware-aware)`,
+      "",
+      `Installed GGUF Models (${models.length}):`,
+      ...(models.length ? models.map(m => `• ${m}${loaded.includes(m) ? " [Loaded]" : ""}`) : ["• No local GGUF models found"]),
+    ];
+    box.textContent = lines.join("\n");
+  } catch {
+    box.textContent = "Unable to load model inventory.";
+  }
+}
+
+const _SETTINGS_TAB_ALIASES = {
+  privacy: "data-controls",
+  about: "account",
+};
+
+const _SETTINGS_SEARCH_INDEX = [
+  { tab: "account", title: "Name & Display Profile", cat: "Account", keys: "name profile avatar account" },
+  { tab: "account", title: "Developer mode", cat: "Account", keys: "developer mode diagnostics models" },
+  { tab: "general", title: "Preferred response language", cat: "App", keys: "language tamil english tanglish" },
+  { tab: "general", title: "Send behavior", cat: "App", keys: "enter send ctrl key" },
+  { tab: "general", title: "Live web search", cat: "App", keys: "web search internet" },
+  { tab: "appearance", title: "Theme", cat: "Appearance", keys: "theme dark light system" },
+  { tab: "appearance", title: "Text size", cat: "Appearance", keys: "font text size" },
+  { tab: "voice", title: "Local voice transcription", cat: "Voice", keys: "voice microphone speech" },
+  { tab: "personalization", title: "Personalized greeting", cat: "Personalization", keys: "greeting name" },
+  { tab: "personalization", title: "Response length", cat: "Personalization", keys: "concise detailed length" },
+  { tab: "personalization", title: "Custom instructions", cat: "Personalization", keys: "custom instructions prompt" },
+  { tab: "personalization", title: "Saved memories", cat: "Personalization", keys: "memory memories clear" },
+  { tab: "keyboard", title: "Keyboard shortcuts", cat: "Keyboard", keys: "shortcuts ctrl k shift enter escape" },
+  { tab: "archived-chats", title: "Archived chats", cat: "Data & Privacy", keys: "archived unarchive delete" },
+  { tab: "storage", title: "ThinkFrame storage", cat: "Data & Privacy", keys: "storage files documents images" },
+  { tab: "data-controls", title: "Export conversation", cat: "Data & Privacy", keys: "export json data privacy" },
+  { tab: "integrations", title: "Plugins", cat: "Plugins", keys: "plugins apps github google drive figma vercel gitlab notion" },
+];
+
+function _activateSettingsTab(rawTab, opts = {}) {
+  const target = _SETTINGS_TAB_ALIASES[rawTab] || rawTab || "general";
+  document.querySelectorAll(".stab").forEach(b => {
+    const active = b.dataset.stab === target;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  document.querySelectorAll(".stab-panel").forEach(p => {
+    p.hidden = p.dataset.panel !== target;
+  });
+  if (!opts.skipPush) {
+    try {
+      const url = `/settings/${encodeURIComponent(target)}`;
+      if (window.location.pathname !== url) window.history.pushState({ view: "settings", tab: target }, "", url);
+    } catch {}
+  }
+  if (target === "personalization") loadMemoriesUI();
+  if (target === "integrations") loadIntegrationsUI();
+  if (target === "archived-chats") loadSettingsArchivedChats();
+  if (target === "storage") loadSettingsStorage();
+  if (target === "developer") {
+    loadModelsSettingsUI();
+    loadSettingsDiagnostics();
+    loadDeveloperConnectorConfigs();
+  }
+}
+
+async function loadSettingsArchivedChats() {
+  const box = $("settings-archived-list");
+  if (!box) return;
+  box.textContent = "Loading…";
+  try {
+    const res = await api("/api/chats?include_archived=true");
+    const list = (res?.chats || []).filter(c => c.archived);
+    box.replaceChildren();
+    if (!list.length) { box.textContent = "No archived conversations."; return; }
+    for (const c of list) {
+      const row = document.createElement("div");
+      row.className = "settings-row";
+      const info = document.createElement("div");
+      info.className = "settings-row-info";
+      info.innerHTML = `<div class="settings-row-title">${escapeHtml(displayChatTitle(c.title) || "New chat")}</div>`;
+      const ctrl = document.createElement("div");
+      ctrl.className = "settings-row-control";
+      const unBtn = document.createElement("button");
+      unBtn.type = "button";
+      unBtn.className = "action-btn";
+      unBtn.textContent = "Unarchive";
+      unBtn.addEventListener("click", async () => {
+        await api(`/api/chats/${c.id}`, json("PATCH", { archived: false }));
+        await refresh();
+        loadSettingsArchivedChats();
+        showToast("Conversation unarchived");
+      });
+      ctrl.append(unBtn);
+      row.append(info, ctrl);
+      box.append(row);
+    }
+  } catch {
+    box.textContent = "Unable to load archived chats.";
+  }
+}
+
+async function loadSettingsStorage() {
+  const box = $("settings-storage-list");
+  if (!box) return;
+  box.textContent = "Loading…";
+  try {
+    const items = await api("/api/library");
+    box.replaceChildren();
+    if (!items?.length) { box.textContent = "No uploaded documents or generated files."; return; }
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "settings-row";
+      const info = document.createElement("div");
+      info.className = "settings-row-info";
+      info.innerHTML = `<div class="settings-row-title">${escapeHtml(item.title || item.filename || "File")}</div><div class="settings-row-desc">${escapeHtml(item.kind || "file")}</div>`;
+      row.append(info);
+      box.append(row);
+    }
+  } catch {
+    box.textContent = "Unable to load storage items.";
+  }
+}
+
+document.querySelectorAll(".stab").forEach(btn => {
+  btn.addEventListener("click", () => _activateSettingsTab(btn.dataset.stab));
+});
+
+$("settings-back-btn")?.addEventListener("click", () => closeSettingsPage());
+
+$("settings-search-input")?.addEventListener("input", e => {
+  const q = (e.target.value || "").trim().toLowerCase();
+  const resBox = $("settings-search-results");
+  if (!resBox) return;
+  if (!q) { resBox.hidden = true; resBox.replaceChildren(); return; }
+  const hits = _SETTINGS_SEARCH_INDEX.filter(item =>
+    item.title.toLowerCase().includes(q) || item.cat.toLowerCase().includes(q) || item.keys.includes(q)
+  );
+  resBox.replaceChildren();
+  if (!hits.length) {
+    resBox.hidden = true;
+    return;
+  }
+  for (const h of hits.slice(0, 8)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.innerHTML = `<span>${escapeHtml(h.title)}</span><small>${escapeHtml(h.cat)}</small>`;
+    btn.addEventListener("click", () => {
+      resBox.hidden = true;
+      e.target.value = "";
+      _activateSettingsTab(h.tab);
+    });
+    resBox.append(btn);
+  }
+  resBox.hidden = false;
+});
+
+$("settings-search-input")?.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    e.target.value = "";
+    if ($("settings-search-results")) $("settings-search-results").hidden = true;
+  }
+});
+
+$("models-refresh-btn")?.addEventListener("click", async () => {
+  await loadModels().catch(() => {});
+  await loadModelsSettingsUI();
+  status("Model list refreshed.");
+});
+
+$("models-load-btn")?.addEventListener("click", async () => {
+  try {
+    status("Starting local model engine…");
+    await api("/api/engine/start", json("POST", {}));
+    await loadModels().catch(() => {});
+    await loadModelsSettingsUI();
+    status("Local model engine started.");
+  } catch (e) {
+    status(e.message || "Failed to start model engine.", true);
+  }
+});
+
+$("models-unload-btn")?.addEventListener("click", async () => {
+  try {
+    await api("/api/engine/stop", json("POST", {}));
+    await loadModels().catch(() => {});
+    await loadModelsSettingsUI();
+    status("Model unloaded.");
+  } catch (e) {
+    status(e.message || "Failed to unload model.", true);
+  }
+});
+
+$("clear-memories-btn")?.addEventListener("click", async () => {
+  await fetch("/api/memories", { method: "DELETE" });
+  loadMemoriesUI();
+});
+
+$("settings-refresh-diag")?.addEventListener("click", loadSettingsDiagnostics);
+
+$("export-all-btn")?.addEventListener("click", async () => {
+  if (!state.selected) { status("Open a conversation to export."); return; }
+  const chat = await api("/api/chats/" + state.selected);
+  const blob = new Blob([JSON.stringify(chat, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = (chat.title || "conversation").replace(/[^\w.-]+/g, "_") + ".json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+function closeSettingsPage(opts = {}) {
+  const page = $("settings-page");
+  const shell = $("shell");
+  if (!page || page.hidden) return;
+  page.hidden = true;
+  if (shell) shell.hidden = false;
+  if (!opts.skipPush) {
+    try {
+      const backUrl = state.selected ? `/c/${encodeURIComponent(state.selected)}` : "/";
+      window.history.pushState({ view: state.selected ? "chat" : "home", chatId: state.selected || null }, "", backUrl);
+    } catch {}
+  }
+  if (lastModalTrigger && typeof lastModalTrigger.focus === "function") {
+    lastModalTrigger.focus();
+    lastModalTrigger = null;
+  }
+}
+
+function openSettingsDialog(tab = "general", opts = {}) {
   lastModalTrigger = document.activeElement;
   closeFloatingMenus();
   const discovered = state.chatModels.length ? state.chatModels.map(formatModelName).join(", ") : "None detected";
-  const backendLabel = $("conn-detail-backend")?.textContent || "Local backend";
-  $("model-summary").textContent = backendLabel + " · " + discovered;
-  $("preferences").showModal();
-  const firstFocus = $("preferences").querySelector("button, input, select");
-  firstFocus?.focus();
-};
+  const backendLabel = $("conn-detail-backend")?.textContent || "FastAPI + llama.cpp CUDA";
+  if ($("model-summary")) $("model-summary").textContent = backendLabel + " · " + discovered;
+  if ($("settings-nav-name")) $("settings-nav-name").textContent = ($("profile")?.textContent || "Personal").trim();
+  if ($("settings-nav-avatar")) $("settings-nav-avatar").textContent = ($("avatar")?.textContent || "T").trim();
+  if ($("shell")) $("shell").hidden = true;
+  if ($("settings-page")) $("settings-page").hidden = false;
+  _activateSettingsTab(tab, opts);
+}
+if ($("settings")) $("settings").onclick = () => openSettingsDialog("general");
 matchMedia("(max-width:720px)").addEventListener("change", () => {
   $("sidebar").classList.remove("open");
   syncSidebar();
 });
 syncSidebar();
 let attachment = null, fileVersion = 0;
-
-$("preferences").addEventListener("keydown", event => trapDialogFocus($("preferences"), event));
-
-$("preferences").addEventListener("close", () => {
-  if (lastModalTrigger && typeof lastModalTrigger.focus === "function") {
-    lastModalTrigger.focus();
-    lastModalTrigger = null;
-  }
-});
 
 $("preview-download")?.addEventListener("click", () => {
   if (activePreviewArtifact) downloadArtifact(activePreviewArtifact, $("preview-download"));
@@ -2811,8 +5086,6 @@ matchMedia("(min-width: 901px)").addEventListener("change", event => {
   }
 });
 
-let attachment = null;
-let fileVersion = 0;
 let attachmentReading = false;
 
 async function normalizeTFMImage(file) {
@@ -2840,14 +5113,88 @@ async function normalizeTFMImage(file) {
   } finally { image.close(); }
 }
 
+let imgViewerZoom = 1;
+let imgViewerGallery = [];
+let imgViewerIndex = 0;
+
+function _showViewerEntry(idx) {
+  if (!imgViewerGallery.length) return;
+  imgViewerIndex = (idx + imgViewerGallery.length) % imgViewerGallery.length;
+  const entry = imgViewerGallery[imgViewerIndex];
+  const img = $("img-viewer-img");
+  const title = $("img-viewer-title");
+  const dl = $("img-viewer-download");
+  imgViewerZoom = 1;
+  if (img) {
+    img.src = entry.src;
+    img.alt = entry.name || "Image";
+    img.style.transform = "scale(1)";
+  }
+  if (title) title.textContent = imgViewerGallery.length > 1 ? `${entry.name || "Image"} (${imgViewerIndex + 1}/${imgViewerGallery.length})` : (entry.name || "Image preview");
+  if (dl) {
+    dl.href = entry.src;
+    dl.download = entry.name || "image.jpg";
+  }
+}
+
+function openImageViewer(src, name = "Image preview") {
+  const dlg = $("image-viewer-dialog");
+  const img = $("img-viewer-img");
+  if (!dlg || !img) return;
+  const allImgs = [...messages.querySelectorAll("img.msg-attachment-img")].map(el => ({ src: el.src, name: el.alt || "Image" }));
+  if (allImgs.length > 1) {
+    imgViewerGallery = allImgs;
+    const found = allImgs.findIndex(x => x.src === src);
+    imgViewerIndex = found >= 0 ? found : 0;
+  } else {
+    imgViewerGallery = [{ src, name }];
+    imgViewerIndex = 0;
+  }
+  const showNav = imgViewerGallery.length > 1;
+  if ($("img-prev")) $("img-prev").hidden = !showNav;
+  if ($("img-next")) $("img-next").hidden = !showNav;
+  _showViewerEntry(imgViewerIndex);
+  if (!dlg.open) dlg.showModal();
+}
+$("img-prev")?.addEventListener("click", () => _showViewerEntry(imgViewerIndex - 1));
+$("img-next")?.addEventListener("click", () => _showViewerEntry(imgViewerIndex + 1));
+$("image-viewer-dialog")?.addEventListener("keydown", ev => {
+  if (imgViewerGallery.length <= 1) return;
+  if (ev.key === "ArrowLeft") _showViewerEntry(imgViewerIndex - 1);
+  else if (ev.key === "ArrowRight") _showViewerEntry(imgViewerIndex + 1);
+});
+$("img-zoom-in")?.addEventListener("click", () => {
+  imgViewerZoom = Math.min(4, imgViewerZoom + 0.25);
+  if ($("img-viewer-img")) $("img-viewer-img").style.transform = `scale(${imgViewerZoom})`;
+});
+$("img-zoom-out")?.addEventListener("click", () => {
+  imgViewerZoom = Math.max(0.5, imgViewerZoom - 0.25);
+  if ($("img-viewer-img")) $("img-viewer-img").style.transform = `scale(${imgViewerZoom})`;
+});
+$("img-zoom-fit")?.addEventListener("click", () => {
+  imgViewerZoom = 1;
+  if ($("img-viewer-img")) $("img-viewer-img").style.transform = "scale(1)";
+});
+
 function renderTFMAttachment() {
   const preview = $("attachment-preview");
+  const nameEl = $("attachment-name");
   $("attachment-bar").hidden = !attachment;
-  $("attachment-name").textContent = attachment?.name || "";
+  const isImg = attachment?.kind === "image";
+  if (nameEl) {
+    nameEl.hidden = Boolean(isImg);
+    nameEl.textContent = isImg ? "" : (attachment?.name || "");
+  }
   $("remove-file").hidden = !attachment;
-  preview.hidden = attachment?.kind !== "image";
-  if (preview.hidden) preview.removeAttribute("src");
-  else preview.src = "data:image/jpeg;base64," + attachment.base64;
+  preview.hidden = !isImg;
+  if (preview.hidden) {
+    preview.removeAttribute("src");
+    preview.onclick = null;
+  } else {
+    const src = "data:image/jpeg;base64," + attachment.base64;
+    preview.src = src;
+    preview.onclick = () => openImageViewer(src, attachment.name || "Image");
+  }
   updateControls();
 }
 
@@ -2859,8 +5206,7 @@ function clearAttachment() {
   renderTFMAttachment();
 }
 
-$("file").onchange = async () => {
-  const file = $("file").files[0];
+async function processSelectedFile(file) {
   const version = ++fileVersion;
   if (!file) { clearAttachment(); return; }
   attachment = null;
@@ -2869,7 +5215,6 @@ $("file").onchange = async () => {
   try {
     let prepared;
     if (/^image\/(png|jpeg|webp)$/i.test(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name)) {
-      if (!window.workspaceFetch || state.execution === "worker") throw Error("Image chat requires the direct Supabase/Ollama backend.");
       prepared = await normalizeTFMImage(file);
     } else {
       if (file.size > 48000) throw Error("Choose a text file under 48 KB.");
@@ -2884,12 +5229,477 @@ $("file").onchange = async () => {
   } catch (error) {
     if (version !== fileVersion) return;
     clearAttachment();
+  state.attachedResources = [];
+  renderResourceChips();
     status(error.message, true);
   }
-};
+}
+
+$("file").onchange = () => processSelectedFile($("file").files[0]);
 
 $("remove-file").onclick = clearAttachment;
-$("attach").onclick = () => $("file").click();
+
+// Unified Plus menu, header menus, temp chat, drag-drop, and clipboard paste
+function positionPlusMenu() {
+  const menu = $("plus-menu");
+  const btn = $("attach");
+  if (!menu || !btn || menu.hidden) return;
+  const rect = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth || 300;
+  const mh = menu.offsetHeight || 280;
+  const spaceAbove = rect.top - 12;
+  const spaceBelow = window.innerHeight - rect.bottom - 12;
+  let top;
+  if (spaceAbove >= mh || spaceAbove >= spaceBelow) {
+    top = Math.max(12, rect.top - mh - 8);
+  } else {
+    top = Math.min(window.innerHeight - mh - 12, rect.bottom + 8);
+  }
+  const left = Math.max(12, Math.min(rect.left, window.innerWidth - mw - 12));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function _onPlusMenuViewportChange() {
+  positionPlusMenu();
+}
+
+async function renderPlusDynamicTools() {
+  const host = $("plus-dynamic-tools");
+  const sep = $("plus-dynamic-sep");
+  if (!host || !sep) return;
+  try {
+    if (!cachedConnectors.length) {
+      const [cData, pData, sData] = await Promise.all([
+        fetch("/api/connectors").then(r => r.json()).catch(() => ({ connectors: [] })),
+        fetch("/api/plugins").then(r => r.json()).catch(() => ({ plugins: [], mcp_servers: [] })),
+        fetch("/api/skills").then(r => r.json()).catch(() => ({ skills: [] }))
+      ]);
+      cachedConnectors = cData.connectors || [];
+      cachedUserPlugins = pData.plugins || [];
+      cachedMcpServers = pData.mcp_servers || [];
+      cachedUserSkills = sData.skills || [];
+    }
+  } catch {}
+
+  host.replaceChildren();
+  const items = [];
+  for (const c of cachedConnectors) {
+    if (!c.connected) continue;
+    items.push({
+      icon: _pluginIconHtml(c.provider),
+      label: c.name || c.provider,
+      desc: c.account?.login ? `Connected as ${c.account.login}` : "Attach authorized resource",
+      onClick: () => openResourcePicker(c.provider)
+    });
+  }
+  for (const p of cachedUserPlugins) {
+    if (!p.enabled) continue;
+    items.push({
+      icon: PLUGIN_FALLBACK_ICON,
+      label: p.name,
+      desc: p.description || "Enabled custom plugin",
+      onClick: () => {
+        if (!input.value.trim()) input.value = `Use ${p.name} to `;
+        resizeInput();
+        updateControls();
+        input.focus({ preventScroll: true });
+      }
+    });
+  }
+  for (const m of cachedMcpServers) {
+    if (!m.enabled || m.status !== "connected") continue;
+    items.push({
+      icon: PLUGIN_FALLBACK_ICON,
+      label: m.name,
+      desc: `MCP · ${(m.tools || []).length} tools`,
+      onClick: () => {
+        if (!input.value.trim()) input.value = `Use MCP server ${m.name} to `;
+        resizeInput();
+        updateControls();
+        input.focus({ preventScroll: true });
+      }
+    });
+  }
+  for (const sk of cachedUserSkills) {
+    if (!sk.enabled) continue;
+    items.push({
+      icon: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>',
+      label: sk.name,
+      desc: sk.description || "Enabled skill",
+      onClick: () => {
+        const trigger = (sk.triggers && sk.triggers[0]) || sk.name;
+        if (!input.value.trim()) input.value = `${trigger}: `;
+        resizeInput();
+        updateControls();
+        input.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "menuitem";
+    btn.className = "plus-menu-item";
+    btn.innerHTML = `${it.icon}<span class="plus-item-label"></span><span class="plus-item-desc"></span>`;
+    btn.querySelector(".plus-item-label").textContent = it.label;
+    btn.querySelector(".plus-item-desc").textContent = it.desc;
+    btn.addEventListener("click", () => {
+      setPlusMenuOpen(false);
+      it.onClick();
+    });
+    host.append(btn);
+  }
+  const hasDynamic = items.length > 0;
+  host.hidden = !hasDynamic;
+  sep.hidden = !hasDynamic;
+  positionPlusMenu();
+}
+
+function setPlusMenuOpen(open, restoreFocus = false) {
+  const menu = $("plus-menu");
+  const btn = $("attach");
+  if (!menu || !btn) return;
+  if (open) {
+    if (menu.parentElement !== document.body) {
+      document.body.appendChild(menu);
+    }
+    menu.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    renderPlusDynamicTools();
+    positionPlusMenu();
+    window.addEventListener("resize", _onPlusMenuViewportChange);
+    window.addEventListener("scroll", _onPlusMenuViewportChange, true);
+    const first = menu.querySelector('button[role="menuitem"]');
+    first?.focus({ preventScroll: true });
+  } else {
+    menu.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    window.removeEventListener("resize", _onPlusMenuViewportChange);
+    window.removeEventListener("scroll", _onPlusMenuViewportChange, true);
+    if (restoreFocus) btn.focus({ preventScroll: true });
+  }
+}
+
+function _visibleHeaderMenuButtons() {
+  const menu = $("header-more-menu");
+  if (!menu) return [];
+  return Array.from(menu.querySelectorAll('button[role="menuitem"]')).filter(
+    el => !el.hidden && getComputedStyle(el).display !== "none"
+  );
+}
+
+function syncHeaderOverflowVisibility() {
+  const btn = $("more-header-btn");
+  const menu = $("header-more-menu");
+  if (!btn || !menu) return;
+  const sep = menu.querySelector(".plus-menu-sep");
+  if (sep) {
+    const mobileItems = ["#menu-temp-chat-mobile", "#menu-open-workspace", "#menu-open-telemetry"]
+      .map(s => menu.querySelector(s))
+      .filter(el => el && !el.hidden && getComputedStyle(el).display !== "none");
+    sep.hidden = mobileItems.length === 0 || !state.selected;
+  }
+  const hasItems = _visibleHeaderMenuButtons().length > 0;
+  btn.hidden = !hasItems;
+  if (!hasItems) setHeaderMoreOpen(false);
+}
+
+function setHeaderMoreOpen(open, restoreFocus = false) {
+  const menu = $("header-more-menu");
+  const btn = $("more-header-btn");
+  if (!menu || !btn) return;
+  if (open && _visibleHeaderMenuButtons().length === 0) {
+    menu.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    return;
+  }
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (!open && restoreFocus && !btn.hidden) btn.focus();
+}
+
+$("attach").onclick = event => {
+  event.stopPropagation();
+  const menu = $("plus-menu");
+  if (!menu) { $("file").click(); return; }
+  const next = menu.hidden;
+  setHeaderMoreOpen(false);
+  setPlusMenuOpen(next);
+};
+
+$("more-header-btn")?.addEventListener("click", event => {
+  event.stopPropagation();
+  const menu = $("header-more-menu");
+  if (!menu) return;
+  const next = menu.hidden;
+  setPlusMenuOpen(false);
+  setHeaderMoreOpen(next);
+});
+
+document.addEventListener("click", event => {
+  if (!$("plus-menu")?.hidden && !$("plus-menu")?.contains(event.target) && !$("attach")?.contains(event.target)) {
+    setPlusMenuOpen(false);
+  }
+  if (!$("header-more-menu")?.hidden && !$("header-more-menu")?.contains(event.target) && !$("more-header-btn")?.contains(event.target)) {
+    setHeaderMoreOpen(false);
+  }
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    const wasPlusOpen = !$("plus-menu")?.hidden;
+    const wasHeaderOpen = !$("header-more-menu")?.hidden;
+    setPlusMenuOpen(false, wasPlusOpen);
+    setHeaderMoreOpen(false, wasHeaderOpen);
+  }
+});
+
+$("plus-menu")?.addEventListener("keydown", e => {
+  const items = [...$("plus-menu").querySelectorAll('button[role="menuitem"]')].filter(el => !el.hidden && el.offsetParent !== null);
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    items[(idx + 1) % items.length].focus();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(idx - 1 + items.length) % items.length].focus();
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    items[0].focus();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    items[items.length - 1].focus();
+  }
+});
+
+$("plus-upload-files")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  $("file").accept = ".txt,.md,.csv,.json,.py,.js,.ts,.html,.xml,.pdf,.docx,.xlsx,.xls,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
+  $("file").click();
+});
+
+$("plus-project-files")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  $("library-dialog")?.showModal?.();
+  loadLibraryItems?.();
+});
+
+$("plus-generate-image")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  if (!input.value.trim()) input.value = "Generate an image of ";
+  resizeInput();
+  updateControls();
+  input.focus({ preventScroll: true });
+});
+
+$("plus-web-search")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  if (!input.value.trim()) input.value = "Search the web for ";
+  resizeInput();
+  updateControls();
+  input.focus({ preventScroll: true });
+});
+
+$("plus-deep-research")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  if (!input.value.trim()) input.value = "Conduct deep research with sources on: ";
+  resizeInput();
+  updateControls();
+  input.focus({ preventScroll: true });
+});
+
+// Sketch Canvas Tool
+(() => {
+  const dlg = $("sketch-dialog");
+  const canvas = $("sketch-canvas");
+  if (!dlg || !canvas) return;
+  const ctx = canvas.getContext("2d");
+  const undoStack = [];
+  let drawing = false;
+
+  const resetCanvas = () => {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    undoStack.length = 0;
+  };
+  resetCanvas();
+
+  const getPos = e => {
+    const r = canvas.getBoundingClientRect();
+    const cx = e.touches ? e.touches[0].clientX : e.clientX;
+    const cy = e.touches ? e.touches[0].clientY : e.clientY;
+    return { x: ((cx - r.left) / r.width) * canvas.width, y: ((cy - r.top) / r.height) * canvas.height };
+  };
+
+  const startDraw = e => {
+    e.preventDefault();
+    undoStack.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    if (undoStack.length > 20) undoStack.shift();
+    drawing = true;
+    const p = getPos(e);
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.strokeStyle = $("sketch-color")?.value || "#111111";
+    ctx.lineWidth = Number($("sketch-size")?.value || 4);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+  };
+
+  const moveDraw = e => {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = getPos(e);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  };
+
+  const endDraw = () => { drawing = false; };
+
+  canvas.addEventListener("pointerdown", startDraw);
+  canvas.addEventListener("pointermove", moveDraw);
+  window.addEventListener("pointerup", endDraw);
+
+  $("sketch-undo")?.addEventListener("click", () => {
+    const prev = undoStack.pop();
+    if (prev) ctx.putImageData(prev, 0, 0);
+  });
+  $("sketch-clear")?.addEventListener("click", resetCanvas);
+  $("sketch-attach")?.addEventListener("click", () => {
+    canvas.toBlob(blob => {
+      if (!blob) return;
+      const file = new File([blob], `sketch-${Date.now()}.png`, { type: "image/png" });
+      processSelectedFile(file);
+      dlg.close();
+      input.focus({ preventScroll: true });
+    }, "image/png");
+  });
+
+  $("plus-sketch")?.addEventListener("click", () => {
+    setPlusMenuOpen(false);
+    resetCanvas();
+    if (!dlg.open) dlg.showModal();
+  });
+})();
+
+$("temp-chat-btn")?.addEventListener("click", () => {
+  state.temporaryChat = !state.temporaryChat;
+  $("temp-chat-btn").setAttribute("aria-pressed", String(state.temporaryChat));
+  const badge = $("temp-chat-badge");
+  if (badge) badge.hidden = !state.temporaryChat;
+  status(state.temporaryChat ? "Temporary chat enabled — won't update memory." : "");
+});
+
+$("share-chat-btn")?.addEventListener("click", async () => {
+  if (!state.selected) return;
+  try {
+    const chat = await api("/api/chats/" + state.selected);
+    const md = (chat.messages || []).map(m => `### ${m.role === "user" ? "User" : "ThinkFrame AI"}\n${m.content}`).join("\n\n");
+    await navigator.clipboard.writeText(`# ${chat.title || "ThinkFrame AI Conversation"}\n\n${md}`);
+    status("Conversation copied to clipboard for sharing.");
+  } catch {
+    $("export-all-btn")?.click();
+  }
+});
+
+$("menu-rename-chat")?.addEventListener("click", async () => {
+  setHeaderMoreOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  const next = window.prompt("Rename conversation", activeChat.title || "New chat");
+  if (next && next.trim()) {
+    await api("/api/chats/" + activeChat.id, json("PATCH", { title: next.trim() }));
+    await refresh();
+  }
+});
+
+$("menu-pin-chat")?.addEventListener("click", async () => {
+  setHeaderMoreOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  await api("/api/chats/" + activeChat.id, json("PATCH", { pinned: !activeChat.pinned }));
+  await refresh();
+});
+
+$("menu-move-project")?.addEventListener("click", async () => {
+  setHeaderMoreOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  const projects = await api("/api/projects").catch(() => []);
+  if (!projects.length) {
+    status("Create a project in Workspace first.");
+    return;
+  }
+  const listStr = projects.map((p, i) => `${i + 1}. ${p.name}`).join("\n");
+  const pick = window.prompt(`Move to project (enter number, or 0 for none):\n${listStr}`);
+  if (pick === null) return;
+  const idx = parseInt(pick, 10);
+  const pid = idx > 0 && projects[idx - 1] ? projects[idx - 1].id : "";
+  await api("/api/chats/" + activeChat.id, json("PATCH", { project_id: pid }));
+  await refresh();
+  status(pid ? "Moved to project." : "Removed from project.");
+});
+
+$("menu-branch-chat")?.addEventListener("click", async () => {
+  setHeaderMoreOpen(false);
+  if (!state.selected) return;
+  const branched = await api(`/api/chats/${state.selected}/branch`, json("POST", {}));
+  await refresh();
+  state.selected = branched.id;
+  showChat(branched);
+  renderHistory();
+  status("Conversation branched.");
+});
+
+$("menu-archive-chat")?.addEventListener("click", async () => {
+  setHeaderMoreOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (!activeChat) return;
+  await api("/api/chats/" + activeChat.id, json("PATCH", { archived: true }));
+  newChat();
+  await refresh();
+  status("Conversation archived.");
+});
+
+$("menu-delete-chat")?.addEventListener("click", () => {
+  setHeaderMoreOpen(false);
+  const activeChat = state.chats.find(c => c.id === state.selected);
+  if (activeChat) openDeleteChatDialog(activeChat, $("more-header-btn"));
+});
+
+$("menu-temp-chat-mobile")?.addEventListener("click", () => {
+  setHeaderMoreOpen(false);
+  $("temp-chat-btn")?.click();
+});
+
+$("menu-export-chat")?.addEventListener("click", () => {
+  setHeaderMoreOpen(false);
+  $("export-all-btn")?.click();
+});
+
+const composerEl = $("composer");
+if (composerEl) {
+  composerEl.addEventListener("dragover", e => { e.preventDefault(); composerEl.classList.add("is-dragover"); });
+  composerEl.addEventListener("dragleave", () => composerEl.classList.remove("is-dragover"));
+  composerEl.addEventListener("drop", e => {
+    e.preventDefault();
+    composerEl.classList.remove("is-dragover");
+    const f = e.dataTransfer?.files?.[0];
+    if (f) processSelectedFile(f);
+  });
+}
+
+input.addEventListener("paste", e => {
+  const items = e.clipboardData?.items || [];
+  for (const item of items) {
+    if (item.type?.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) { e.preventDefault(); processSelectedFile(f); break; }
+    }
+  }
+});
 
 window.addEventListener("workspace-project", () => {
   if (!state.busy) {
@@ -2917,4 +5727,2228 @@ window.addEventListener("workspace-sync", async () => {
 
 updateControls();
 resizeInput();
+// Hydrate cached sidebar immediately (<5ms) and fetch fresh history in parallel with connection/model checks
+if (!hydrateChatsFromCache()) {
+  state.chatsLoading = true;
+  renderHistory();
+}
+refresh().catch(() => {});
 checkConnection();
+
+// V3 Workspace & Telemetry Modal Wiring
+const wsDlg = $("workspace-dialog");
+async function openWorkspaceModal() {
+  if (!wsDlg) return;
+  wsDlg.showModal();
+  try {
+    const [files, tasks, images, gh] = await Promise.all([
+      fetch("/api/workspace/files").then(r => r.json()).catch(() => []),
+      fetch("/api/tasks").then(r => r.json()).catch(() => []),
+      fetch("/api/images").then(r => r.json()).catch(() => []),
+      fetch("/api/github/status").then(r => r.json()).catch(() => ({})),
+    ]);
+    const ghAuth = gh?.auth || {};
+    const ghStatus = $("ws-gh-status");
+    const ghConnBtn = $("ws-gh-connect");
+    const ghDiscBtn = $("ws-gh-disconnect");
+    if (ghStatus) {
+      const branch = gh?.local_git?.branch || "main";
+      ghStatus.textContent = ghAuth.authenticated
+        ? `GitHub: Connected (@${ghAuth.login}) · Local branch: ${branch}`
+        : `GitHub: Not connected · Local branch: ${branch}`;
+    }
+    if (ghConnBtn) {
+      ghConnBtn.hidden = Boolean(ghAuth.authenticated);
+      ghConnBtn.onclick = async () => {
+        const cid = prompt("Enter your GitHub OAuth App Client ID (Device Flow enabled):");
+        if (!cid) return;
+        const res = await fetch("/api/github/oauth/start?client_id=" + encodeURIComponent(cid), { method: "POST" }).then(r => r.json());
+        if (res.user_code && res.verification_uri) {
+          alert(`Open ${res.verification_uri} and enter code: ${res.user_code}`);
+        } else {
+          alert(res.message || "OAuth start failed.");
+        }
+      };
+    }
+    if (ghDiscBtn) {
+      ghDiscBtn.hidden = !ghAuth.authenticated;
+      ghDiscBtn.onclick = async () => {
+        await fetch("/api/github/disconnect", { method: "POST" });
+        openWorkspaceModal();
+      };
+    }
+    const diffBtn = $("ws-view-diff");
+    if (diffBtn) {
+      diffBtn.onclick = async () => {
+        const res = await fetch("/api/workspace/tools", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "inspect_git_diff", args: {} }),
+        }).then(r => r.json());
+        $("ws-file-preview").textContent = res.diff || "No unstaged changes.";
+      };
+    }
+    const listEl = $("ws-file-list");
+    listEl.innerHTML = "";
+    (files || []).slice(0, 100).forEach(f => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = f;
+      b.style.cssText = "display:block;width:100%;text-align:left;padding:4px 6px;font-size:12px;border-radius:4px;";
+      b.onclick = async () => {
+        const res = await fetch("/api/workspace/file?path=" + encodeURIComponent(f)).then(r => r.json());
+        $("ws-file-preview").textContent = res.content || res.error || "";
+      };
+      listEl.appendChild(b);
+    });
+    const taskEl = $("ws-tasks-list");
+    taskEl.innerHTML = "<strong>Autonomous Tasks:</strong> " + (tasks.length ? "" : "None");
+    tasks.slice(0, 8).forEach(t => {
+      const div = document.createElement("div");
+      div.textContent = `[${t.status}] ${t.title} (${t.current_phase})`;
+      taskEl.appendChild(div);
+    });
+    const galEl = $("ws-gallery");
+    galEl.innerHTML = "";
+    images.slice(0, 8).forEach(img => {
+      const el = document.createElement("img");
+      el.src = img.url;
+      el.alt = img.prompt || "Generated image";
+      el.title = img.prompt || "";
+      el.style.cssText = "width:96px;height:96px;object-fit:cover;border-radius:6px;border:1px solid var(--border);";
+      galEl.appendChild(el);
+    });
+  } catch {
+    $("ws-file-list").textContent = "Failed to load workspace.";
+  }
+}
+
+const telDlg = $("telemetry-dialog");
+async function openTelemetryModal() {
+  if (!telDlg) return;
+  telDlg.showModal();
+  try {
+    const data = await fetch("/api/telemetry").then(r => r.json());
+    const hw = data.hardware || {};
+    const inf = data.inference || {};
+    $("telemetry-body").innerHTML = `
+      <div class="popover-row"><span>Engine</span><strong>${inf.engine || "llama.cpp (CUDA)"} (${inf.status || "stopped"})</strong></div>
+      <div class="popover-row"><span>Active Model</span><strong>${inf.active_model || "Not loaded"}</strong></div>
+      <div class="popover-row"><span>GPU</span><strong>${hw.gpu_name || "N/A"} (${hw.gpu_vram_free_mb || 0} / ${hw.gpu_vram_total_mb || 0} MB free)</strong></div>
+      <div class="popover-row"><span>GPU Layers / Context</span><strong>${inf.gpu_layers_loaded || 0} layers · ${inf.context_length || 4096} ctx</strong></div>
+      <div class="popover-row"><span>Speed</span><strong>${inf.last_gen_tps || 0} tok/s (TTFT: ${inf.last_ttft_ms || 0} ms)</strong></div>
+      <div class="popover-row"><span>CPU / RAM</span><strong>${hw.cpu_model || ""} (${hw.cpu_utilization_pct || 0}%)</strong></div>
+      <div class="popover-row"><span>Internet</span><strong>${data.online ? "Online" : "Offline"}</strong></div>
+    `;
+  } catch {
+    $("telemetry-body").textContent = "Failed to load telemetry.";
+  }
+}
+
+const CONNECTOR_LABELS = {
+  github: "GitHub",
+  google_drive: "Google Drive",
+  figma: "Figma",
+  vercel: "Vercel",
+  gitlab: "GitLab",
+  notion: "Notion",
+};
+
+const CONNECTOR_ABBR = {
+  github: "GH",
+  google_drive: "GD",
+  figma: "FG",
+  vercel: "VC",
+  gitlab: "GL",
+  notion: "NT",
+};
+
+function renderResourceChips() {
+  const bar = $("resource-chips");
+  if (!bar) return;
+  bar.replaceChildren();
+  bar.hidden = state.attachedResources.length === 0;
+  state.attachedResources.forEach((res, idx) => {
+    const chip = document.createElement("span");
+    chip.className = "resource-chip";
+    const label = document.createElement("span");
+    label.textContent = `${CONNECTOR_LABELS[res.provider] || res.provider} · ${res.title}`;
+    const rem = document.createElement("button");
+    rem.type = "button";
+    rem.setAttribute("aria-label", `Remove ${res.title}`);
+    rem.textContent = "×";
+    rem.onclick = () => {
+      state.attachedResources.splice(idx, 1);
+      renderResourceChips();
+    };
+    chip.append(label, rem);
+    bar.append(chip);
+  });
+}
+
+function addAttachedResource(res) {
+  if (!res || !res.provider || !res.id) return;
+  if (!state.attachedResources.some(x => x.provider === res.provider && x.id === res.id)) {
+    state.attachedResources.push(res);
+    renderResourceChips();
+  }
+}
+
+async function openResourcePicker(provider) {
+  const dlg = $("connector-resource-dialog");
+  const title = $("crd-title");
+  const list = $("crd-list");
+  const search = $("crd-search");
+  if (!dlg || !list) return;
+  if (title) title.textContent = `Attach from ${CONNECTOR_LABELS[provider] || provider}`;
+  list.textContent = "Loading resources…";
+  dlg.showModal();
+
+  const load = async (q = "") => {
+    try {
+      const data = await fetch(`/api/connectors/${encodeURIComponent(provider)}/resources?q=${encodeURIComponent(q)}`).then(r => r.json());
+      if (!data.connected) {
+        list.innerHTML = "";
+        const msg = document.createElement("p");
+        msg.textContent = `${CONNECTOR_LABELS[provider] || provider} is not connected yet.`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "action-btn";
+        btn.textContent = "Open Plugins";
+        btn.onclick = () => {
+          dlg.close();
+          openSettingsDialog("integrations");
+        };
+        list.append(msg, btn);
+        return;
+      }
+      const items = data.resources || [];
+      if (!items.length) {
+        list.textContent = "No matching resources found.";
+        return;
+      }
+      list.replaceChildren();
+      items.forEach(item => {
+        const row = document.createElement("div");
+        row.className = "memory-item";
+        const span = document.createElement("span");
+        span.textContent = item.title;
+        const pick = document.createElement("button");
+        pick.type = "button";
+        pick.className = "action-btn";
+        pick.textContent = "Attach";
+        pick.onclick = () => {
+          addAttachedResource(item);
+          dlg.close();
+          input.focus({ preventScroll: true });
+        };
+        row.append(span, pick);
+        list.append(row);
+      });
+    } catch {
+      list.textContent = "Failed to load resources.";
+    }
+  };
+
+  if (search) {
+    search.value = "";
+    search.oninput = () => load(search.value.trim());
+  }
+  load("");
+}
+
+let cachedConnectors = [];
+
+let settingsManagedProvider = null;
+
+function renderSettingsPluginDetail(c) {
+  const list = $("integrations-list");
+  if (!list || !c) return;
+  settingsManagedProvider = c.provider;
+  list.replaceChildren();
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "plugins-back-btn";
+  backBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg><span>Back to Plugins</span>';
+  backBtn.addEventListener("click", () => {
+    settingsManagedProvider = null;
+    renderIntegrationsList();
+  });
+
+  const detail = document.createElement("div");
+  detail.className = "settings-plugin-detail";
+
+  const head = document.createElement("div");
+  head.className = "settings-plugin-row";
+  const info = document.createElement("div");
+  info.className = "settings-plugin-info";
+  const logo = document.createElement("div");
+  logo.className = "settings-plugin-logo";
+  logo.innerHTML = _pluginIconHtml(c.provider);
+  const meta = document.createElement("div");
+  meta.className = "settings-plugin-meta";
+  const name = document.createElement("div");
+  name.className = "settings-plugin-name";
+  name.textContent = c.name || c.provider;
+  const sub = document.createElement("div");
+  sub.className = "settings-plugin-sub";
+  sub.textContent = c.account?.login ? `Connected as ${c.account.login}` : "Connected";
+  meta.append(name, sub);
+  info.append(logo, meta);
+
+  const actions = document.createElement("div");
+  actions.className = "settings-plugin-actions";
+  const reconnBtn = document.createElement("button");
+  reconnBtn.type = "button";
+  reconnBtn.className = "action-btn";
+  reconnBtn.textContent = "Reauthorize";
+  reconnBtn.addEventListener("click", () => startConnectorAuth(c.provider));
+
+  const discBtn = document.createElement("button");
+  discBtn.type = "button";
+  discBtn.className = "action-btn";
+  discBtn.textContent = "Disconnect";
+  discBtn.addEventListener("click", async () => {
+    const label = c.name || c.provider;
+    if (!window.confirm(`Disconnect ${label}? External tools for this plugin will stop working until reconnected.`)) return;
+    await fetch(`/api/connectors/${encodeURIComponent(c.provider)}/disconnect`, { method: "POST" });
+    settingsManagedProvider = null;
+    await loadIntegrationsUI();
+    status(`${label} disconnected.`);
+  });
+  actions.append(reconnBtn, discBtn);
+  head.append(info, actions);
+
+  const permsBox = document.createElement("div");
+  permsBox.className = "settings-plugin-perms";
+  const permsTitle = document.createElement("div");
+  permsTitle.className = "settings-plugin-name";
+  permsTitle.textContent = "Granted permissions";
+  permsBox.append(permsTitle);
+  const currentPerms = new Set(c.permissions?.length ? c.permissions : ["read", "search"]);
+  for (const [permKey, permLabel] of [
+    ["read", "Read authorized files and metadata"],
+    ["search", "Search across connected resources"],
+    ["write", "Create or update items when requested"]
+  ]) {
+    const row = document.createElement("label");
+    row.className = "checkbox-row";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = currentPerms.has(permKey);
+    cb.addEventListener("change", async () => {
+      if (cb.checked) currentPerms.add(permKey);
+      else currentPerms.delete(permKey);
+      await fetch(`/api/connectors/${encodeURIComponent(c.provider)}/permissions`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ permissions: [...currentPerms] })
+      }).catch(() => {});
+      await loadIntegrationsUI();
+    });
+    const span = document.createElement("span");
+    span.textContent = permLabel;
+    row.append(cb, span);
+    permsBox.append(row);
+  }
+
+  detail.append(head, permsBox);
+  list.append(backBtn, detail);
+}
+
+function renderIntegrationsList() {
+  const list = $("integrations-list");
+  if (!list) return;
+  const connected = cachedConnectors.filter(c => c.connected);
+
+  if (settingsManagedProvider) {
+    const active = connected.find(c => c.provider === settingsManagedProvider);
+    if (active) {
+      renderSettingsPluginDetail(active);
+      return;
+    }
+    settingsManagedProvider = null;
+  }
+
+  list.replaceChildren();
+  if (!connected.length && !cachedUserPlugins.length && !cachedMcpServers.length) {
+    const empty = document.createElement("div");
+    empty.className = "settings-plugin-empty";
+    const h3 = document.createElement("h3");
+    h3.textContent = "No connected plugins";
+    const p = document.createElement("p");
+    p.textContent = "Connect plugins to use external tools in ThinkFrame AI.";
+    const exploreBtn = document.createElement("button");
+    exploreBtn.type = "button";
+    exploreBtn.className = "action-btn retry-emphasis";
+    exploreBtn.textContent = "Explore plugins";
+    exploreBtn.addEventListener("click", () => {
+      closeSettingsPage({ skipPush: true });
+      openPluginsPage();
+    });
+    empty.append(h3, p, exploreBtn);
+    list.append(empty);
+    return;
+  }
+
+  connected.forEach(c => {
+    const row = document.createElement("div");
+    row.className = "settings-plugin-row";
+    row.dataset.provider = c.provider;
+
+    const info = document.createElement("div");
+    info.className = "settings-plugin-info";
+    const logo = document.createElement("div");
+    logo.className = "settings-plugin-logo";
+    logo.innerHTML = _pluginIconHtml(c.provider);
+    const meta = document.createElement("div");
+    meta.className = "settings-plugin-meta";
+    const name = document.createElement("div");
+    name.className = "settings-plugin-name";
+    name.textContent = c.name || c.provider;
+    const sub = document.createElement("div");
+    sub.className = "settings-plugin-sub";
+    sub.textContent = c.account?.login ? `Connected as ${c.account.login}` : "Connected";
+    meta.append(name, sub);
+    info.append(logo, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "settings-plugin-actions";
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "action-btn";
+    manageBtn.textContent = "Manage";
+    manageBtn.addEventListener("click", () => renderSettingsPluginDetail(c));
+    actions.append(manageBtn);
+
+    row.append(info, actions);
+    list.append(row);
+  });
+
+  for (const p of cachedUserPlugins) {
+    const row = document.createElement("div");
+    row.className = "settings-plugin-row";
+    const info = document.createElement("div");
+    info.className = "settings-plugin-info";
+    const logo = document.createElement("div");
+    logo.className = "settings-plugin-logo";
+    logo.innerHTML = PLUGIN_FALLBACK_ICON;
+    const meta = document.createElement("div");
+    meta.className = "settings-plugin-meta";
+    const name = document.createElement("div");
+    name.className = "settings-plugin-name";
+    name.textContent = p.name;
+    const sub = document.createElement("div");
+    sub.className = "settings-plugin-sub";
+    sub.textContent = `${p.enabled ? "Enabled" : "Disabled"} · v${p.version} · ${p.source_type}`;
+    meta.append(name, sub);
+    info.append(logo, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "settings-plugin-actions";
+    const tog = document.createElement("button");
+    tog.type = "button";
+    tog.className = "action-btn";
+    tog.textContent = p.enabled ? "Disable" : "Enable";
+    tog.addEventListener("click", async () => {
+      await fetch(`/api/plugins/${encodeURIComponent(p.id)}/toggle`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !p.enabled })
+      });
+      await loadIntegrationsUI();
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "action-btn";
+    del.textContent = "Uninstall";
+    del.addEventListener("click", async () => {
+      if (!window.confirm(`Uninstall plugin "${p.name}"?`)) return;
+      await fetch(`/api/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+      await loadIntegrationsUI();
+      status(`Uninstalled "${p.name}".`);
+    });
+    actions.append(tog, del);
+    row.append(info, actions);
+    list.append(row);
+  }
+
+  for (const m of cachedMcpServers) {
+    const row = document.createElement("div");
+    row.className = "settings-plugin-row";
+    const info = document.createElement("div");
+    info.className = "settings-plugin-info";
+    const logo = document.createElement("div");
+    logo.className = "settings-plugin-logo";
+    logo.innerHTML = PLUGIN_FALLBACK_ICON;
+    const meta = document.createElement("div");
+    meta.className = "settings-plugin-meta";
+    const name = document.createElement("div");
+    name.className = "settings-plugin-name";
+    name.textContent = m.name;
+    const sub = document.createElement("div");
+    sub.className = "settings-plugin-sub";
+    sub.textContent = `MCP (${m.transport.toUpperCase()}) · ${m.status} · ${(m.tools || []).length} tools`;
+    meta.append(name, sub);
+    info.append(logo, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "settings-plugin-actions";
+    const reconn = document.createElement("button");
+    reconn.type = "button";
+    reconn.className = "action-btn";
+    reconn.textContent = "Reconnect";
+    reconn.addEventListener("click", async () => {
+      await fetch(`/api/mcp/servers/${encodeURIComponent(m.id)}/connect`, { method: "POST" });
+      await loadIntegrationsUI();
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "action-btn";
+    del.textContent = "Remove";
+    del.addEventListener("click", async () => {
+      if (!window.confirm(`Remove MCP server "${m.name}"?`)) return;
+      await fetch(`/api/mcp/servers/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+      await loadIntegrationsUI();
+      status(`Removed MCP server "${m.name}".`);
+    });
+    actions.append(reconn, del);
+    row.append(info, actions);
+    list.append(row);
+  }
+
+  const footer = document.createElement("div");
+  footer.style.paddingTop = "16px";
+  const exploreBtn = document.createElement("button");
+  exploreBtn.type = "button";
+  exploreBtn.className = "action-btn";
+  exploreBtn.textContent = "Explore plugins";
+  exploreBtn.addEventListener("click", () => {
+    closeSettingsPage({ skipPush: true });
+    openPluginsPage();
+  });
+  footer.append(exploreBtn);
+  list.append(footer);
+}
+
+async function startConnectorAuth(provider) {
+  const msgEl = $("integrations-status-msg");
+  try {
+    const res = await fetch(`/api/connectors/${encodeURIComponent(provider)}/connect`, { method: "POST" }).then(r => r.json());
+    if (res.authorize_url) {
+      window.open(res.authorize_url, "_blank", "width=600,height=720");
+      if (msgEl) {
+        msgEl.hidden = false;
+        msgEl.textContent = `Complete authorization in the opened ${CONNECTOR_LABELS[provider] || provider} window.`;
+      }
+    } else if (res.user_code && res.verification_uri) {
+      if (msgEl) {
+        msgEl.hidden = false;
+        msgEl.textContent = `Open ${res.verification_uri} and enter code: ${res.user_code}`;
+      }
+      window.open(res.verification_uri, "_blank");
+    } else if (msgEl) {
+      msgEl.hidden = false;
+      msgEl.textContent = res.message || res.error || "Authorization requires OAuth app configuration.";
+    }
+  } catch {
+    if (msgEl) {
+      msgEl.hidden = false;
+      msgEl.textContent = "Failed to initiate authorization.";
+    }
+  }
+}
+
+async function loadIntegrationsUI() {
+  const list = $("integrations-list");
+  if (!list) return;
+  try {
+    const [data, plugData] = await Promise.all([
+      fetch("/api/connectors").then(r => r.json()),
+      fetch("/api/plugins").then(r => r.json()).catch(() => ({ plugins: [], mcp_servers: [] }))
+    ]);
+    cachedConnectors = data.connectors || [];
+    cachedUserPlugins = plugData.plugins || [];
+    cachedMcpServers = plugData.mcp_servers || [];
+    renderIntegrationsList();
+  } catch {
+    list.textContent = "Failed to load plugins.";
+  }
+}
+
+window.addEventListener("message", ev => {
+  if (ev?.data?.type === "connector-oauth-done") {
+    loadIntegrationsUI();
+    const page = $("plugins-page");
+    if (page && !page.hidden) {
+      openPluginsPage({ skipPush: true, view: pluginsPageView, provider: pluginsSelectedProvider });
+    }
+  }
+});
+
+const PLUGIN_SVG_ICONS = {
+  github: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>',
+  google_drive: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6l6 10.5-3 5.5H6l-3-5.5L9 3z"/><path d="M3 13.5h18"/><path d="M15 3l-6 16"/></svg>',
+  figma: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h3v6H9a3 3 0 0 1 0-6z"/><path d="M12 3h3a3 3 0 0 1 0 6h-3V3z"/><path d="M9 9h3v6H9a3 3 0 0 1 0-6z"/><circle cx="15" cy="12" r="3"/><path d="M9 15h3v3a3 3 0 1 1-3-3z"/></svg>',
+  vercel: '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 4L21 20H3L12 4Z"/></svg>',
+  gitlab: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 13.5L12 21 2 13.5 5 4l3 7h8l3-7 3 9.5z"/></svg>',
+  notion: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 16V8l8 8V8"/></svg>'
+};
+const PLUGIN_FALLBACK_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>';
+
+const PLUGIN_CATEGORY_MAP = {
+  github: { category: "Developer tools", popular: true },
+  vercel: { category: "Developer tools", popular: false },
+  gitlab: { category: "Developer tools", popular: false },
+  google_drive: { category: "Productivity", popular: true },
+  notion: { category: "Productivity", popular: true },
+  figma: { category: "Design", popular: true }
+};
+
+let pluginsPageFilter = "all";
+let pluginsPageView = "directory";
+let pluginsSelectedProvider = null;
+
+function _pluginIconHtml(provider) {
+  return PLUGIN_SVG_ICONS[provider] || PLUGIN_FALLBACK_ICON;
+}
+
+function _setPluginsStatus(msg = "") {
+  const el = $("plugins-status");
+  if (!el) return;
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = "";
+  } else {
+    el.hidden = false;
+    el.textContent = msg;
+  }
+}
+
+function _setPluginsAddMenuOpen(open) {
+  const menu = $("plugins-add-menu");
+  const btn = $("plugins-add-btn");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+}
+
+function _setPluginsFilterMenuOpen(open) {
+  const menu = $("plugins-filter-menu");
+  const btn = $("plugins-filter-btn");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+}
+
+let cachedUserPlugins = [];
+let cachedMcpServers = [];
+let cachedUserSkills = [];
+
+function _switchPluginsSubView(view) {
+  pluginsPageView = view;
+  const dirEl = $("plugins-directory-view");
+  const detEl = $("plugins-detail-view");
+  const skillsEl = $("plugins-skills-view");
+  if (dirEl) dirEl.hidden = view !== "directory";
+  if (detEl) detEl.hidden = view !== "detail";
+  if (skillsEl) skillsEl.hidden = view !== "skills";
+  $("plugins-tab-directory")?.classList.toggle("is-active", view === "directory" || view === "detail");
+  $("plugins-tab-directory")?.setAttribute("aria-selected", String(view === "directory" || view === "detail"));
+  $("plugins-tab-skills")?.classList.toggle("is-active", view === "skills");
+  $("plugins-tab-skills")?.setAttribute("aria-selected", String(view === "skills"));
+  if (view === "skills") renderSkillsView();
+  if (view === "directory") renderPluginsDirectory();
+}
+
+function _createPluginRow(c) {
+  const row = document.createElement("div");
+  row.className = "plugin-row";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  row.setAttribute("aria-label", `${c.name || c.provider} details`);
+
+  const logo = document.createElement("div");
+  logo.className = "plugin-logo";
+  logo.innerHTML = _pluginIconHtml(c.provider);
+
+  const meta = document.createElement("div");
+  meta.className = "plugin-meta";
+  const name = document.createElement("div");
+  name.className = "plugin-name";
+  name.textContent = c.name || c.provider;
+  const desc = document.createElement("div");
+  desc.className = "plugin-desc";
+  desc.textContent = c.connected && c.account?.login ? `Connected as ${c.account.login}` : (c.description || "");
+  meta.append(name, desc);
+
+  const actBtn = document.createElement("button");
+  actBtn.type = "button";
+  actBtn.className = `plugin-plus-btn${c.connected ? " is-connected" : ""}`;
+  actBtn.setAttribute("aria-label", c.connected ? `Manage ${c.name || c.provider}` : `Connect ${c.name || c.provider}`);
+  actBtn.title = c.connected ? "Connected" : "Connect";
+  actBtn.innerHTML = c.connected
+    ? '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>'
+    : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>';
+
+  actBtn.addEventListener("click", async e => {
+    e.stopPropagation();
+    if (c.connected) {
+      openPluginDetail(c.provider);
+    } else {
+      await _initiatePluginConnect(c.provider);
+    }
+  });
+
+  row.addEventListener("click", () => openPluginDetail(c.provider));
+  row.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openPluginDetail(c.provider);
+    }
+  });
+
+  row.append(logo, meta, actBtn);
+  return row;
+}
+
+async function _initiatePluginConnect(provider) {
+  _setPluginsStatus("Starting authorization…");
+  try {
+    const res = await fetch(`/api/connectors/${encodeURIComponent(provider)}/connect`, { method: "POST" }).then(r => r.json());
+    if (res.authorize_url) {
+      window.open(res.authorize_url, "_blank", "width=600,height=720");
+      _setPluginsStatus(`Complete authorization in the opened ${CONNECTOR_LABELS[provider] || provider} window.`);
+    } else if (res.user_code && res.verification_uri) {
+      window.open(res.verification_uri, "_blank");
+      _setPluginsStatus(`Open ${res.verification_uri} and enter code: ${res.user_code}`);
+    } else {
+      _setPluginsStatus(res.message || res.error || "OAuth credentials are not configured yet. Configure them in Settings → Developer.");
+    }
+  } catch {
+    _setPluginsStatus("Failed to initiate plugin authorization.");
+  }
+}
+
+function renderPluginsDirectory() {
+  const host = $("plugins-directory-view");
+  if (!host) return;
+  const q = ($("plugins-search")?.value || "").trim().toLowerCase();
+  const clearBtn = $("plugins-search-clear");
+  if (clearBtn) clearBtn.hidden = !q;
+
+  const filtered = cachedConnectors.filter(c => {
+    if (pluginsPageFilter === "connected" && !c.connected) return false;
+    if (pluginsPageFilter === "available" && c.connected) return false;
+    if (!q) return true;
+    const cat = PLUGIN_CATEGORY_MAP[c.provider]?.category || "";
+    return (c.name || "").toLowerCase().includes(q)
+      || (c.description || "").toLowerCase().includes(q)
+      || (c.provider || "").toLowerCase().includes(q)
+      || cat.toLowerCase().includes(q);
+  });
+
+  host.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "plugins-status";
+    empty.textContent = pluginsPageFilter === "connected"
+      ? "No plugins connected yet."
+      : "No matching plugins found.";
+    host.append(empty);
+    return;
+  }
+
+  const sections = [];
+  if (q || pluginsPageFilter !== "all") {
+    sections.push({ title: q ? "Search results" : (pluginsPageFilter === "connected" ? "Connected plugins" : "Available plugins"), items: filtered });
+  } else {
+    const connected = filtered.filter(c => c.connected);
+    if (connected.length) sections.push({ title: "Connected plugins", items: connected });
+    const popular = filtered.filter(c => PLUGIN_CATEGORY_MAP[c.provider]?.popular);
+    if (popular.length) sections.push({ title: "Popular", items: popular });
+    const byCat = new Map();
+    for (const c of filtered) {
+      const cat = PLUGIN_CATEGORY_MAP[c.provider]?.category || "Integrations";
+      if (!byCat.has(cat)) byCat.set(cat, []);
+      byCat.get(cat).push(c);
+    }
+    for (const [cat, items] of byCat.entries()) {
+      sections.push({ title: cat, items });
+    }
+  }
+
+  for (const sec of sections) {
+    const sectionEl = document.createElement("div");
+    sectionEl.className = "plugins-cat-section";
+    const head = document.createElement("h2");
+    head.className = "plugins-cat-head";
+    head.innerHTML = `<span>${sec.title}</span><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>`;
+    const grid = document.createElement("div");
+    grid.className = "plugins-grid";
+    for (const item of sec.items) {
+      grid.append(_createPluginRow(item));
+    }
+    sectionEl.append(head, grid);
+    host.append(sectionEl);
+  }
+
+  const customFiltered = cachedUserPlugins.filter(p =>
+    (!q || (p.name || "").toLowerCase().includes(q) || (p.description || "").toLowerCase().includes(q)) &&
+    (pluginsPageFilter !== "connected" || p.enabled)
+  );
+  if (customFiltered.length) {
+    const secEl = document.createElement("div");
+    secEl.className = "plugins-cat-section";
+    const head = document.createElement("h2");
+    head.className = "plugins-cat-head";
+    head.innerHTML = '<span>Custom plugins</span><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>';
+    const grid = document.createElement("div");
+    grid.className = "plugins-grid";
+    for (const p of customFiltered) {
+      const row = document.createElement("div");
+      row.className = "plugin-row";
+      row.innerHTML = `<div class="plugin-logo">${PLUGIN_FALLBACK_ICON}</div><div class="plugin-meta"><div class="plugin-name"></div><div class="plugin-desc"></div></div>`;
+      row.querySelector(".plugin-name").textContent = p.name;
+      row.querySelector(".plugin-desc").textContent = p.description || `v${p.version} · ${p.source_type}`;
+      const actBtn = document.createElement("button");
+      actBtn.type = "button";
+      actBtn.className = "plugin-plus-btn";
+      actBtn.title = "Edit plugin";
+      actBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+      actBtn.addEventListener("click", e => { e.stopPropagation(); openCreatePluginDialog(p); });
+      row.addEventListener("click", () => openCreatePluginDialog(p));
+      row.append(actBtn);
+      grid.append(row);
+    }
+    secEl.append(head, grid);
+    host.append(secEl);
+  }
+
+  const mcpFiltered = cachedMcpServers.filter(m =>
+    (!q || (m.name || "").toLowerCase().includes(q) || (m.url || "").toLowerCase().includes(q)) &&
+    (pluginsPageFilter !== "connected" || m.status === "connected")
+  );
+  if (mcpFiltered.length) {
+    const secEl = document.createElement("div");
+    secEl.className = "plugins-cat-section";
+    const head = document.createElement("h2");
+    head.className = "plugins-cat-head";
+    head.innerHTML = '<span>MCP servers</span><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>';
+    const grid = document.createElement("div");
+    grid.className = "plugins-grid";
+    for (const m of mcpFiltered) {
+      const row = document.createElement("div");
+      row.className = "plugin-row";
+      row.innerHTML = `<div class="plugin-logo">${PLUGIN_FALLBACK_ICON}</div><div class="plugin-meta"><div class="plugin-name"></div><div class="plugin-desc"></div></div>`;
+      row.querySelector(".plugin-name").textContent = m.name;
+      row.querySelector(".plugin-desc").textContent = `${m.transport.toUpperCase()} · ${m.status} · ${(m.tools || []).length} tools`;
+      const actBtn = document.createElement("button");
+      actBtn.type = "button";
+      actBtn.className = "plugin-plus-btn";
+      actBtn.title = "Reconnect MCP server";
+      actBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+      actBtn.addEventListener("click", async e => {
+        e.stopPropagation();
+        await fetch(`/api/mcp/servers/${encodeURIComponent(m.id)}/connect`, { method: "POST" });
+        await openPluginsPage({ skipPush: true });
+      });
+      row.append(actBtn);
+      grid.append(row);
+    }
+    secEl.append(head, grid);
+    host.append(secEl);
+  }
+}
+
+function openPluginDetail(provider) {
+  pluginsSelectedProvider = provider;
+  const c = cachedConnectors.find(x => x.provider === provider);
+  const detEl = $("plugins-detail-view");
+  if (!c || !detEl) return;
+  _switchPluginsSubView("detail");
+  detEl.replaceChildren();
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "plugins-back-btn";
+  backBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8 10 12.5"/></svg><span>Back to Plugins</span>';
+  backBtn.addEventListener("click", () => _switchPluginsSubView("directory"));
+
+  const card = document.createElement("div");
+  card.className = "plugin-detail-card";
+
+  const head = document.createElement("div");
+  head.className = "plugin-detail-head";
+  const idWrap = document.createElement("div");
+  idWrap.className = "plugin-detail-id";
+  const logo = document.createElement("div");
+  logo.className = "plugin-logo";
+  logo.innerHTML = _pluginIconHtml(c.provider);
+  const titleWrap = document.createElement("div");
+  const h2 = document.createElement("h2");
+  h2.textContent = c.name || c.provider;
+  const sub = document.createElement("div");
+  sub.className = "plugin-detail-sub";
+  sub.textContent = c.connected
+    ? (c.account?.login ? `Connected as ${c.account.login}` : "Connected")
+    : "Not connected";
+  titleWrap.append(h2, sub);
+  idWrap.append(logo, titleWrap);
+
+  const actions = document.createElement("div");
+  actions.className = "plugin-detail-actions";
+  if (!c.connected) {
+    const connBtn = document.createElement("button");
+    connBtn.type = "button";
+    connBtn.className = "action-btn retry-emphasis";
+    connBtn.textContent = "Connect";
+    connBtn.addEventListener("click", () => _initiatePluginConnect(c.provider));
+    actions.append(connBtn);
+  } else {
+    const attachBtn = document.createElement("button");
+    attachBtn.type = "button";
+    attachBtn.className = "action-btn";
+    attachBtn.textContent = "Attach resource";
+    attachBtn.addEventListener("click", () => {
+      closePluginsPage({ skipPush: true });
+      openResourcePicker(c.provider);
+    });
+    const discBtn = document.createElement("button");
+    discBtn.type = "button";
+    discBtn.className = "action-btn";
+    discBtn.textContent = "Disconnect";
+    discBtn.addEventListener("click", async () => {
+      await fetch(`/api/connectors/${encodeURIComponent(c.provider)}/disconnect`, { method: "POST" });
+      await openPluginsPage({ skipPush: true, view: "detail", provider: c.provider });
+    });
+    actions.append(attachBtn, discBtn);
+  }
+  head.append(idWrap, actions);
+
+  const overview = document.createElement("div");
+  overview.className = "plugin-detail-section";
+  overview.innerHTML = `<h3>About</h3><p>${c.description || "Connect this plugin to access authorized resources inside conversations."}</p>`;
+
+  const perms = document.createElement("div");
+  perms.className = "plugin-detail-section";
+  perms.innerHTML = `<h3>Permissions &amp; Privacy</h3><p>ThinkFrame AI only accesses resources you explicitly authorize or attach. Access tokens are stored securely on the backend and never exposed to the browser.</p>`;
+  if (Array.isArray(c.scopes) && c.scopes.length) {
+    const details = document.createElement("details");
+    details.className = "plugin-detail-scopes";
+    const summary = document.createElement("summary");
+    summary.textContent = "Technical OAuth scopes";
+    const ul = document.createElement("ul");
+    for (const sc of c.scopes) {
+      const li = document.createElement("li");
+      li.textContent = sc;
+      ul.append(li);
+    }
+    details.append(summary, ul);
+    perms.append(details);
+  }
+
+  card.append(head, overview, perms);
+  detEl.append(backBtn, card);
+}
+
+function renderPluginsManageView() {
+  const manEl = $("plugins-manage-view");
+  if (!manEl) return;
+  manEl.replaceChildren();
+  const list = document.createElement("div");
+  list.className = "plugins-manage-list";
+
+  const connected = cachedConnectors.filter(c => c.connected);
+  if (!connected.length) {
+    const empty = document.createElement("div");
+    empty.className = "plugins-status";
+    empty.textContent = "No plugins are currently connected. Return to the Plugins tab to connect an integration.";
+    manEl.append(empty);
+    return;
+  }
+
+  for (const c of connected) {
+    const row = document.createElement("div");
+    row.className = "plugins-manage-row";
+    const info = document.createElement("div");
+    info.className = "plugins-manage-info";
+    const logo = document.createElement("div");
+    logo.className = "plugin-logo";
+    logo.innerHTML = _pluginIconHtml(c.provider);
+    const meta = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "plugin-name";
+    name.textContent = c.name || c.provider;
+    const sub = document.createElement("div");
+    sub.className = "plugin-desc";
+    sub.textContent = c.account?.login ? `Connected as ${c.account.login}` : "Connected";
+    meta.append(name, sub);
+    info.append(logo, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "plugins-manage-actions";
+    const reconn = document.createElement("button");
+    reconn.type = "button";
+    reconn.className = "action-btn";
+    reconn.textContent = "Reauthorize";
+    reconn.addEventListener("click", () => _initiatePluginConnect(c.provider));
+    const disc = document.createElement("button");
+    disc.type = "button";
+    disc.className = "action-btn";
+    disc.textContent = "Disconnect";
+    disc.addEventListener("click", async () => {
+      await fetch(`/api/connectors/${encodeURIComponent(c.provider)}/disconnect`, { method: "POST" });
+      await openPluginsPage({ skipPush: true, view: "manage" });
+    });
+    actions.append(reconn, disc);
+    row.append(info, actions);
+    list.append(row);
+  }
+  manEl.append(list);
+}
+
+function closePluginsPage(opts = {}) {
+  const page = $("plugins-page");
+  const mainEl = document.querySelector(".main");
+  if (page) page.hidden = true;
+  mainEl?.classList.remove("is-plugins-open");
+  $("side-apps-btn")?.classList.remove("active");
+  _setPluginsAddMenuOpen(false);
+  _setPluginsFilterMenuOpen(false);
+  if (!opts.skipPush && (window.location.pathname === "/plugins" || window.location.pathname === "/apps")) {
+    const targetUrl = state.selected ? `/c/${encodeURIComponent(state.selected)}` : "/";
+    history.pushState({}, "", targetUrl);
+  }
+}
+
+function renderSkillsView() {
+  const host = $("plugins-skills-view");
+  if (!host) return;
+  const q = ($("plugins-search")?.value || "").trim().toLowerCase();
+  const filtered = cachedUserSkills.filter(sk =>
+    !q || (sk.name || "").toLowerCase().includes(q) || (sk.description || "").toLowerCase().includes(q)
+  );
+  host.replaceChildren();
+
+  const bar = document.createElement("div");
+  bar.className = "skills-toolbar";
+  const note = document.createElement("span");
+  note.className = "confirm-dialog-note";
+  note.textContent = "Skills use SKILL.md format and are matched automatically by user intent.";
+  const createBtn = document.createElement("button");
+  createBtn.type = "button";
+  createBtn.className = "action-btn retry-emphasis";
+  createBtn.textContent = "Create or import skill";
+  createBtn.addEventListener("click", () => openSkillEditorDialog());
+  bar.append(note, createBtn);
+  host.append(bar);
+
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "plugins-status";
+    empty.textContent = q ? "No matching skills found." : "No skills installed yet. Create a skill or import a SKILL.md file.";
+    host.append(empty);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "skills-list";
+  for (const sk of filtered) {
+    const row = document.createElement("div");
+    row.className = "skill-row";
+    const info = document.createElement("div");
+    info.className = "settings-plugin-info";
+    const logo = document.createElement("div");
+    logo.className = "settings-plugin-logo";
+    logo.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>';
+    const meta = document.createElement("div");
+    meta.className = "settings-plugin-meta";
+    const name = document.createElement("div");
+    name.className = "settings-plugin-name";
+    name.textContent = sk.name;
+    const desc = document.createElement("div");
+    desc.className = "settings-plugin-sub";
+    desc.textContent = sk.description || "SKILL.md instruction module";
+    meta.append(name, desc);
+    info.append(logo, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "settings-plugin-actions";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "action-btn";
+    toggleBtn.textContent = sk.enabled ? "Enabled" : "Disabled";
+    toggleBtn.addEventListener("click", async () => {
+      await fetch(`/api/skills/${encodeURIComponent(sk.id)}/toggle`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !sk.enabled })
+      });
+      await openPluginsPage({ skipPush: true, view: "skills" });
+    });
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "action-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openSkillEditorDialog(sk));
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "action-btn";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Remove skill "${sk.name}"?`)) return;
+      await fetch(`/api/skills/${encodeURIComponent(sk.id)}`, { method: "DELETE" });
+      await openPluginsPage({ skipPush: true, view: "skills" });
+    });
+    actions.append(toggleBtn, editBtn, delBtn);
+    row.append(info, actions);
+    list.append(row);
+  }
+  host.append(list);
+}
+
+let editingPluginId = null;
+function openCreatePluginDialog(existing = null) {
+  const dlg = $("create-plugin-dialog");
+  if (!dlg) return;
+  editingPluginId = existing?.id || null;
+  if ($("create-plugin-title")) $("create-plugin-title").textContent = existing ? "Edit plugin" : "Create plugin";
+  if ($("cp-name")) $("cp-name").value = existing?.name || "";
+  if ($("cp-version")) $("cp-version").value = existing?.version || "1.0.0";
+  if ($("cp-author")) $("cp-author").value = existing?.author || "User";
+  if ($("cp-icon")) $("cp-icon").value = existing?.icon || "plug";
+  if ($("cp-desc")) $("cp-desc").value = existing?.description || "";
+  if ($("cp-endpoint")) $("cp-endpoint").value = existing?.endpoint_url || "";
+  if ($("cp-auth")) $("cp-auth").value = existing?.auth_type || "none";
+  if ($("cp-secret")) $("cp-secret").value = "";
+  if ($("cp-secret-wrap")) $("cp-secret-wrap").hidden = ($("cp-auth")?.value || "none") === "none";
+  if ($("cp-tools")) $("cp-tools").value = existing?.tools?.length ? JSON.stringify(existing.tools, null, 2) : "[]";
+  if ($("cp-error")) $("cp-error").hidden = true;
+  if (!dlg.open) dlg.showModal();
+}
+
+let pendingArchiveFile = null;
+function openUploadArchiveDialog() {
+  const dlg = $("upload-archive-dialog");
+  if (!dlg) return;
+  pendingArchiveFile = null;
+  if ($("ua-file")) $("ua-file").value = "";
+  if ($("ua-preview")) $("ua-preview").hidden = true;
+  if ($("ua-error")) $("ua-error").hidden = true;
+  if ($("ua-install-btn")) $("ua-install-btn").disabled = true;
+  if (!dlg.open) dlg.showModal();
+}
+
+function openAddMcpDialog() {
+  const dlg = $("add-mcp-dialog");
+  if (!dlg) return;
+  if ($("mcp-name")) $("mcp-name").value = "";
+  if ($("mcp-transport")) $("mcp-transport").value = "http";
+  if ($("mcp-url")) $("mcp-url").value = "";
+  if ($("mcp-cmd")) $("mcp-cmd").value = "";
+  if ($("mcp-args")) $("mcp-args").value = "";
+  if ($("mcp-authorized")) $("mcp-authorized").checked = false;
+  if ($("mcp-auth-type")) $("mcp-auth-type").value = "none";
+  if ($("mcp-token")) $("mcp-token").value = "";
+  if ($("mcp-url-wrap")) $("mcp-url-wrap").hidden = false;
+  if ($("mcp-stdio-wrap")) $("mcp-stdio-wrap").hidden = true;
+  if ($("mcp-authz-wrap")) $("mcp-authz-wrap").hidden = true;
+  if ($("mcp-token-wrap")) $("mcp-token-wrap").hidden = true;
+  if ($("mcp-error")) $("mcp-error").hidden = true;
+  if (!dlg.open) dlg.showModal();
+}
+
+let editingSkillId = null;
+function openSkillEditorDialog(existing = null) {
+  const dlg = $("skill-editor-dialog");
+  if (!dlg) return;
+  editingSkillId = existing?.id || null;
+  if ($("skill-editor-title")) $("skill-editor-title").textContent = existing ? "Edit skill" : "Create skill";
+  if ($("sk-name")) $("sk-name").value = existing?.name || "";
+  if ($("sk-triggers")) $("sk-triggers").value = (existing?.triggers || []).join(", ");
+  if ($("sk-desc")) $("sk-desc").value = existing?.description || "";
+  if ($("sk-md")) $("sk-md").value = existing?.content_md || "";
+  if ($("sk-error")) $("sk-error").hidden = true;
+  if (!dlg.open) dlg.showModal();
+}
+
+async function openPluginsPage(opts = {}) {
+  const page = $("plugins-page");
+  const mainEl = document.querySelector(".main");
+  if (!page) return openSettingsDialog("integrations");
+  closeFloatingMenus();
+  closeSettingsPage({ skipPush: true });
+  page.hidden = false;
+  mainEl?.classList.add("is-plugins-open");
+  $("side-apps-btn")?.classList.add("active");
+  if (!opts.skipPush && window.location.pathname !== "/plugins") {
+    history.pushState({ plugins: true }, "", "/plugins");
+  }
+  _setPluginsStatus("");
+  const dirEl = $("plugins-directory-view");
+  if (dirEl && !cachedConnectors.length) dirEl.textContent = "Loading plugins…";
+  try {
+    const [connRes, plugRes, skillRes] = await Promise.all([
+      fetch("/api/connectors").then(r => r.json()),
+      fetch("/api/plugins").then(r => r.json()).catch(() => ({ plugins: [], mcp_servers: [] })),
+      fetch("/api/skills").then(r => r.json()).catch(() => ({ skills: [] }))
+    ]);
+    cachedConnectors = connRes.connectors || [];
+    cachedUserPlugins = plugRes.plugins || [];
+    cachedMcpServers = plugRes.mcp_servers || [];
+    cachedUserSkills = skillRes.skills || [];
+    if (opts.view === "detail" && opts.provider) {
+      openPluginDetail(opts.provider);
+    } else if (opts.view === "skills") {
+      _switchPluginsSubView("skills");
+    } else {
+      _switchPluginsSubView("directory");
+    }
+  } catch (err) {
+    _setPluginsStatus(`Unable to load plugins (${err?.message || "network error"}).`);
+    if (dirEl) {
+      dirEl.replaceChildren();
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "action-btn";
+      retryBtn.textContent = "Retry";
+      retryBtn.addEventListener("click", () => openPluginsPage({ skipPush: true }));
+      dirEl.append(retryBtn);
+    }
+  }
+}
+
+function openAppsDirectory() {
+  return openPluginsPage();
+}
+
+$("plugins-open-sidebar")?.addEventListener("click", () => setSidebar(true));
+$("plugins-search")?.addEventListener("input", () => {
+  if (pluginsPageView === "skills") renderSkillsView();
+  else renderPluginsDirectory();
+});
+$("plugins-search-clear")?.addEventListener("click", () => {
+  const inp = $("plugins-search");
+  if (inp) {
+    inp.value = "";
+    inp.focus();
+  }
+  if (pluginsPageView === "skills") renderSkillsView();
+  else renderPluginsDirectory();
+});
+$("plugins-tab-directory")?.addEventListener("click", () => _switchPluginsSubView("directory"));
+$("plugins-tab-skills")?.addEventListener("click", () => _switchPluginsSubView("skills"));
+$("plugins-manage-link")?.addEventListener("click", () => {
+  closePluginsPage({ skipPush: true });
+  openSettingsDialog("integrations");
+});
+
+$("plugins-add-btn")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("plugins-add-menu");
+  if (!menu) return;
+  _setPluginsFilterMenuOpen(false);
+  _setPluginsAddMenuOpen(menu.hidden);
+});
+$("plugins-add-create")?.addEventListener("click", () => {
+  _setPluginsAddMenuOpen(false);
+  openCreatePluginDialog();
+});
+$("plugins-add-upload")?.addEventListener("click", () => {
+  _setPluginsAddMenuOpen(false);
+  openUploadArchiveDialog();
+});
+$("plugins-add-mcp")?.addEventListener("click", () => {
+  _setPluginsAddMenuOpen(false);
+  openAddMcpDialog();
+});
+
+$("cp-auth")?.addEventListener("change", () => {
+  if ($("cp-secret-wrap")) $("cp-secret-wrap").hidden = $("cp-auth").value === "none";
+});
+$("cp-export-btn")?.addEventListener("click", () => {
+  const manifest = {
+    schema_version: "thinkframe-plugin-v1",
+    name: ($("cp-name")?.value || "My Plugin").trim(),
+    version: ($("cp-version")?.value || "1.0.0").trim(),
+    author: ($("cp-author")?.value || "User").trim(),
+    description: ($("cp-desc")?.value || "").trim(),
+    endpoint_url: ($("cp-endpoint")?.value || "").trim(),
+    auth_type: $("cp-auth")?.value || "none",
+    tools: JSON.parse($("cp-tools")?.value || "[]")
+  };
+  const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${manifest.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "plugin"}-manifest.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+$("cp-save-btn")?.addEventListener("click", async () => {
+  const errEl = $("cp-error");
+  try {
+    const toolsParsed = JSON.parse(($("cp-tools")?.value || "[]").trim() || "[]");
+    const payload = {
+      name: $("cp-name")?.value || "",
+      version: $("cp-version")?.value || "1.0.0",
+      author: $("cp-author")?.value || "User",
+      icon: $("cp-icon")?.value || "plug",
+      description: $("cp-desc")?.value || "",
+      endpoint_url: $("cp-endpoint")?.value || "",
+      auth_type: $("cp-auth")?.value || "none",
+      auth_secret: $("cp-secret")?.value || "",
+      tools: toolsParsed
+    };
+    const url = editingPluginId ? `/api/plugins/${encodeURIComponent(editingPluginId)}` : "/api/plugins";
+    const method = editingPluginId ? "PUT" : "POST";
+    const resp = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Failed to save plugin");
+    $("create-plugin-dialog")?.close();
+    await openPluginsPage({ skipPush: true });
+    status(`Plugin "${data.plugin.name}" saved.`);
+  } catch (err) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  }
+});
+
+async function _handleArchiveFile(file) {
+  const prev = $("ua-preview");
+  const errEl = $("ua-error");
+  const btn = $("ua-install-btn");
+  if (!file) return;
+  pendingArchiveFile = file;
+  if (errEl) errEl.hidden = true;
+  if (prev) { prev.hidden = false; prev.textContent = `Validating ${file.name}…`; }
+  if (btn) btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const resp = await fetch("/api/plugins/archive/inspect", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Invalid plugin archive");
+    if (prev) {
+      prev.textContent = `Valid archive: ${data.manifest.name} (v${data.manifest.version || "1.0.0"}) · ${data.entry_count} files`;
+    }
+    if (btn) btn.disabled = false;
+  } catch (err) {
+    if (prev) prev.hidden = true;
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  }
+}
+
+$("ua-dropzone")?.addEventListener("click", () => $("ua-file")?.click());
+$("ua-dropzone")?.addEventListener("dragover", e => { e.preventDefault(); $("ua-dropzone").classList.add("is-dragover"); });
+$("ua-dropzone")?.addEventListener("dragleave", () => $("ua-dropzone").classList.remove("is-dragover"));
+$("ua-dropzone")?.addEventListener("drop", e => {
+  e.preventDefault();
+  $("ua-dropzone").classList.remove("is-dragover");
+  const f = e.dataTransfer?.files?.[0];
+  if (f) _handleArchiveFile(f);
+});
+$("ua-file")?.addEventListener("change", () => {
+  const f = $("ua-file")?.files?.[0];
+  if (f) _handleArchiveFile(f);
+});
+$("ua-install-btn")?.addEventListener("click", async () => {
+  if (!pendingArchiveFile) return;
+  const errEl = $("ua-error");
+  try {
+    const fd = new FormData();
+    fd.append("file", pendingArchiveFile);
+    const resp = await fetch("/api/plugins/archive/install", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Install failed");
+    $("upload-archive-dialog")?.close();
+    await openPluginsPage({ skipPush: true });
+    status(`Installed plugin "${data.plugin.name}".`);
+  } catch (err) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  }
+});
+
+$("mcp-transport")?.addEventListener("change", () => {
+  const isStdio = $("mcp-transport").value === "stdio";
+  if ($("mcp-url-wrap")) $("mcp-url-wrap").hidden = isStdio;
+  if ($("mcp-stdio-wrap")) $("mcp-stdio-wrap").hidden = !isStdio;
+  if ($("mcp-authz-wrap")) $("mcp-authz-wrap").hidden = !isStdio;
+});
+$("mcp-auth-type")?.addEventListener("change", () => {
+  if ($("mcp-token-wrap")) $("mcp-token-wrap").hidden = $("mcp-auth-type").value === "none";
+});
+$("mcp-save-btn")?.addEventListener("click", async () => {
+  const errEl = $("mcp-error");
+  try {
+    const payload = {
+      name: $("mcp-name")?.value || "",
+      transport: $("mcp-transport")?.value || "http",
+      url: $("mcp-url")?.value || "",
+      command: $("mcp-cmd")?.value || "",
+      args: $("mcp-args")?.value || "",
+      authorized: Boolean($("mcp-authorized")?.checked),
+      auth_type: $("mcp-auth-type")?.value || "none",
+      auth_token: $("mcp-token")?.value || "",
+      auto_connect: true
+    };
+    const resp = await fetch("/api/mcp/servers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Failed to add MCP server");
+    $("add-mcp-dialog")?.close();
+    await openPluginsPage({ skipPush: true });
+    status(data.server.status === "connected" ? `Connected MCP server "${data.server.name}" (${(data.server.tools || []).length} tools).` : `Added MCP server "${data.server.name}".`);
+  } catch (err) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  }
+});
+
+$("sk-import-file")?.addEventListener("change", async () => {
+  const f = $("sk-import-file")?.files?.[0];
+  if (!f) return;
+  const txt = await f.text();
+  if ($("sk-md")) $("sk-md").value = txt;
+});
+$("sk-save-btn")?.addEventListener("click", async () => {
+  const errEl = $("sk-error");
+  try {
+    const payload = {
+      name: $("sk-name")?.value || "",
+      triggers: $("sk-triggers")?.value || "",
+      description: $("sk-desc")?.value || "",
+      content_md: $("sk-md")?.value || ""
+    };
+    const url = editingSkillId ? `/api/skills/${encodeURIComponent(editingSkillId)}` : "/api/skills";
+    const method = editingSkillId ? "PUT" : "POST";
+    const resp = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Failed to save skill");
+    $("skill-editor-dialog")?.close();
+    await openPluginsPage({ skipPush: true, view: "skills" });
+    status(`Saved skill "${data.skill.name}".`);
+  } catch (err) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  }
+});
+
+$("plugins-filter-btn")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("plugins-filter-menu");
+  if (!menu) return;
+  _setPluginsAddMenuOpen(false);
+  _setPluginsFilterMenuOpen(menu.hidden);
+});
+document.querySelectorAll("[data-plugins-filter]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    pluginsPageFilter = btn.dataset.pluginsFilter || "all";
+    document.querySelectorAll("[data-plugins-filter]").forEach(b => b.setAttribute("aria-checked", String(b === btn)));
+    _setPluginsFilterMenuOpen(false);
+    _switchPluginsSubView("directory");
+  });
+});
+
+document.addEventListener("click", e => {
+  const addM = $("plugins-add-menu");
+  const addB = $("plugins-add-btn");
+  if (addM && !addM.hidden && !addM.contains(e.target) && !addB?.contains(e.target)) _setPluginsAddMenuOpen(false);
+  const filM = $("plugins-filter-menu");
+  const filB = $("plugins-filter-btn");
+  if (filM && !filM.hidden && !filM.contains(e.target) && !filB?.contains(e.target)) _setPluginsFilterMenuOpen(false);
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    if ($("plugins-add-menu") && !$("plugins-add-menu").hidden) _setPluginsAddMenuOpen(false);
+    if ($("plugins-filter-menu") && !$("plugins-filter-menu").hidden) _setPluginsFilterMenuOpen(false);
+  }
+});
+
+$("plus-open-integrations")?.addEventListener("click", () => {
+  setPlusMenuOpen(false);
+  openPluginsPage();
+});
+
+$("menu-open-workspace")?.addEventListener("click", () => { setHeaderMoreOpen(false); openWorkspaceModal(); });
+$("side-workspace-btn")?.addEventListener("click", () => {
+  if (matchMedia("(max-width: 900px)").matches) setSidebar(false);
+  openWorkspaceModal();
+});
+$("side-apps-btn")?.addEventListener("click", () => {
+  if (matchMedia("(max-width: 900px)").matches) setSidebar(false);
+  openPluginsPage();
+});
+$("plus-open-workspace")?.addEventListener("click", () => { setPlusMenuOpen(false); openWorkspaceModal(); });
+$("plus-connect-github")?.addEventListener("click", () => { setPlusMenuOpen(false); openWorkspaceModal(); });
+$("settings-open-workspace")?.addEventListener("click", () => { closeSettingsPage({ skipPush: true }); openWorkspaceModal(); });
+$("menu-open-telemetry")?.addEventListener("click", () => {
+  setHeaderMoreOpen(false);
+  openTelemetryModal();
+});
+
+// === Sidebar Redesign: Search Dialog, Library, Projects, Archived Chats & Account Menu ===
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function highlightText(container, text, query) {
+  const s = String(text || "");
+  const q = String(query || "").trim();
+  if (!q) {
+    container.textContent = s;
+    return;
+  }
+  const re = new RegExp(`(${escapeRegex(q)})`, "ig");
+  const parts = s.split(re);
+  parts.forEach((p, idx) => {
+    if (idx % 2 === 1) {
+      const m = document.createElement("mark");
+      m.textContent = p;
+      container.append(m);
+    } else {
+      container.append(document.createTextNode(p));
+    }
+  });
+}
+
+let searchDebounceTimer = null;
+let searchSelectedIndex = 0;
+let searchLastResults = [];
+
+async function runSearchModalQuery() {
+  const inp = $("search-modal-input");
+  const projSel = $("search-project-filter");
+  const box = $("search-results");
+  if (!inp || !box) return;
+  const q = inp.value.trim();
+  const pid = projSel?.value || "";
+  const url = `/api/chats/search?q=${encodeURIComponent(q)}&limit=30` + (pid ? `&project_id=${encodeURIComponent(pid)}` : "");
+  try {
+    const items = await api(url);
+    searchLastResults = Array.isArray(items) ? items : [];
+    searchSelectedIndex = 0;
+    box.replaceChildren();
+    if (!searchLastResults.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-history";
+      empty.textContent = q ? "No matching conversations or messages." : "No recent conversations.";
+      box.append(empty);
+      return;
+    }
+    searchLastResults.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "search-result-item" + (idx === 0 ? " is-selected" : "");
+      btn.setAttribute("role", "option");
+      const top = document.createElement("div");
+      top.className = "search-result-top";
+      const titleEl = document.createElement("span");
+      highlightText(titleEl, displayChatTitle(item.title) || "New chat", q);
+      const dateEl = document.createElement("span");
+      dateEl.className = "search-result-date";
+      dateEl.textContent = item.updated_at ? new Date(item.updated_at).toLocaleDateString() : "";
+      top.append(titleEl, dateEl);
+      btn.append(top);
+      if (item.snippet) {
+        const snip = document.createElement("div");
+        snip.className = "search-result-snippet";
+        highlightText(snip, item.snippet, q);
+        btn.append(snip);
+      }
+      btn.addEventListener("click", () => {
+        $("search-dialog")?.close();
+        selectChat(item.id);
+        if (matchMedia("(max-width: 900px)").matches) setSidebar(false);
+      });
+      box.append(btn);
+    });
+  } catch {
+    box.textContent = "Search unavailable.";
+  }
+}
+
+async function openSearchDialog() {
+  const dlg = $("search-dialog");
+  if (!dlg) return;
+  closeFloatingMenus();
+  const projSel = $("search-project-filter");
+  if (projSel) {
+    const projs = await api("/api/projects").catch(() => []);
+    projSel.replaceChildren(new Option("All projects", ""));
+    (projs || []).forEach(p => projSel.append(new Option(p.name, p.id)));
+  }
+  dlg.showModal();
+  const inp = $("search-modal-input");
+  if (inp) {
+    inp.value = "";
+    inp.focus();
+  }
+  runSearchModalQuery();
+}
+
+$("search-modal-input")?.addEventListener("input", () => {
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(runSearchModalQuery, 140);
+});
+$("search-project-filter")?.addEventListener("change", runSearchModalQuery);
+$("search-dialog")?.addEventListener("click", e => {
+  if (e.target === $("search-dialog")) $("search-dialog").close();
+});
+$("search-dialog")?.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    $("search-dialog").close();
+    return;
+  }
+  const box = $("search-results");
+  const rows = box ? [...box.querySelectorAll(".search-result-item")] : [];
+  if (!rows.length) return;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    searchSelectedIndex = (searchSelectedIndex + 1) % rows.length;
+    rows.forEach((r, i) => r.classList.toggle("is-selected", i === searchSelectedIndex));
+    rows[searchSelectedIndex]?.scrollIntoView({ block: "nearest" });
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    searchSelectedIndex = (searchSelectedIndex - 1 + rows.length) % rows.length;
+    rows.forEach((r, i) => r.classList.toggle("is-selected", i === searchSelectedIndex));
+    rows[searchSelectedIndex]?.scrollIntoView({ block: "nearest" });
+  } else if (e.key === "Enter" && document.activeElement === $("search-modal-input")) {
+    e.preventDefault();
+    rows[searchSelectedIndex]?.click();
+  }
+});
+
+// Library Dialog
+let libraryGridView = true;
+async function loadLibraryItems() {
+  const box = $("library-items");
+  if (!box) return;
+  const q = $("library-search")?.value.trim() || "";
+  const kind = $("library-kind")?.value || "all";
+  box.className = "library-items " + (libraryGridView ? "is-grid" : "is-list");
+  try {
+    const items = await api(`/api/library?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}`);
+    box.replaceChildren();
+    if (!items.length) {
+      box.textContent = "No uploaded documents or generated images yet.";
+      return;
+    }
+    items.forEach(item => {
+      const card = document.createElement("div");
+      card.className = "library-card";
+      if (item.kind === "image" && item.url) {
+        const img = document.createElement("img");
+        img.className = "library-thumb";
+        img.src = item.url;
+        img.alt = item.name;
+        card.append(img);
+      }
+      const title = document.createElement("strong");
+      title.style.fontSize = "13px";
+      title.textContent = item.name;
+      const meta = document.createElement("small");
+      meta.style.color = "var(--muted)";
+      meta.textContent = `${item.kind === "image" ? "Image" : "Document"} · ${Math.max(1, Math.round((item.size_bytes || 0) / 1024))} KB`;
+      const acts = document.createElement("div");
+      acts.className = "library-card-actions";
+      if (item.url) {
+        const dl = document.createElement("a");
+        dl.href = item.url;
+        dl.download = item.name;
+        dl.className = "action-btn";
+        dl.textContent = "Download";
+        acts.append(dl);
+      }
+      if (item.chat_id) {
+        const openBtn = makeActionBtn("Open chat", "Open associated conversation", () => {
+          $("library-dialog")?.close();
+          selectChat(item.chat_id);
+        });
+        acts.append(openBtn);
+      }
+      const delBtn = makeActionBtn("Delete", "Delete item", async () => {
+        if (!window.confirm(`Delete "${item.name}" from Library?`)) return;
+        await fetch(`/api/library/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        loadLibraryItems();
+      });
+      acts.append(delBtn);
+      card.append(title, meta, acts);
+      box.append(card);
+    });
+  } catch {
+    box.textContent = "Unable to load Library.";
+  }
+}
+
+$("side-library-btn")?.addEventListener("click", () => {
+  if (matchMedia("(max-width: 900px)").matches) setSidebar(false);
+  try { if (window.location.pathname !== "/library") window.history.pushState({ view: "library" }, "", "/library"); } catch {}
+  $("library-dialog")?.showModal();
+  loadLibraryItems();
+});
+$("library-search")?.addEventListener("input", loadLibraryItems);
+$("library-kind")?.addEventListener("change", loadLibraryItems);
+$("library-view-toggle")?.addEventListener("click", () => {
+  libraryGridView = !libraryGridView;
+  $("library-view-toggle").textContent = libraryGridView ? "Grid" : "List";
+  loadLibraryItems();
+});
+
+// Projects Drawer & Dialog
+let editingProjectId = null;
+async function loadProjectsSidebar() {
+  const list = $("projects-list");
+  if (!list) return;
+  try {
+    const projs = await api("/api/projects");
+    list.replaceChildren();
+    (projs || []).forEach(p => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "side-sub-item" + (state.activeProjectId === p.id ? " active" : "");
+      const dot = document.createElement("span");
+      dot.className = "proj-dot";
+      dot.style.background = p.color || "#A8D5BA";
+      const lbl = document.createElement("span");
+      lbl.className = "side-nav-label";
+      lbl.textContent = p.name;
+      btn.append(dot, lbl);
+      btn.addEventListener("click", () => {
+        state.activeProjectId = state.activeProjectId === p.id ? null : p.id;
+        loadProjectsSidebar();
+        refresh();
+      });
+      btn.addEventListener("contextmenu", e => {
+        e.preventDefault();
+        openProjectDialog(p);
+      });
+      list.append(btn);
+    });
+  } catch {}
+}
+
+function openProjectDialog(proj = null) {
+  editingProjectId = proj?.id || null;
+  $("project-dialog-title").textContent = proj ? "Edit Project" : "New Project";
+  $("proj-name-input").value = proj?.name || "";
+  $("proj-color-input").value = proj?.color || "#A8D5BA";
+  $("proj-instructions-input").value = proj?.instructions || "";
+  $("proj-delete-btn").hidden = !proj;
+  $("project-dialog")?.showModal();
+  $("proj-name-input")?.focus();
+}
+
+$("side-projects-toggle")?.addEventListener("click", () => {
+  const drawer = $("projects-drawer");
+  const toggle = $("side-projects-toggle");
+  if (!drawer || !toggle) return;
+  const open = drawer.hidden;
+  drawer.hidden = !open;
+  toggle.setAttribute("aria-expanded", String(open));
+  if (open) loadProjectsSidebar();
+});
+$("new-project-btn")?.addEventListener("click", () => openProjectDialog(null));
+$("proj-save-btn")?.addEventListener("click", async () => {
+  const name = $("proj-name-input")?.value.trim();
+  if (!name) return;
+  const body = {
+    name,
+    color: $("proj-color-input")?.value || "#A8D5BA",
+    instructions: $("proj-instructions-input")?.value || "",
+  };
+  if (editingProjectId) {
+    await api(`/api/projects/${editingProjectId}`, json("PATCH", body));
+  } else {
+    await api("/api/projects", json("POST", body));
+  }
+  $("project-dialog")?.close();
+  loadProjectsSidebar();
+});
+$("proj-delete-btn")?.addEventListener("click", async () => {
+  if (!editingProjectId || !window.confirm("Delete this project?")) return;
+  await fetch(`/api/projects/${editingProjectId}`, { method: "DELETE" });
+  $("project-dialog")?.close();
+  loadProjectsSidebar();
+});
+
+// Archived Chats Dialog
+async function openArchivedDialog() {
+  const dlg = $("archived-dialog");
+  const box = $("archived-list");
+  if (!dlg || !box) return;
+  dlg.showModal();
+  try {
+    const all = await api("/api/chats?include_archived=true");
+    const archived = (Array.isArray(all) ? all : (all?.chats || [])).filter(c => c.archived);
+    box.replaceChildren();
+    if (!archived.length) {
+      box.textContent = "No archived conversations.";
+      return;
+    }
+    archived.forEach(c => {
+      const row = document.createElement("div");
+      row.className = "memory-row";
+      const txt = document.createElement("span");
+      txt.textContent = displayChatTitle(c.title) || "Conversation";
+      const restoreBtn = makeActionBtn("Restore", "Restore conversation", async () => {
+        await api(`/api/chats/${c.id}`, json("PATCH", { archived: false }));
+        openArchivedDialog();
+        refresh();
+      });
+      const delBtn = makeActionBtn("Delete", "Delete permanently", async () => {
+        await fetch(`/api/chats/${c.id}`, { method: "DELETE" });
+        openArchivedDialog();
+        refresh();
+      });
+      row.append(txt, restoreBtn, delBtn);
+      box.append(row);
+    });
+  } catch {
+    box.textContent = "Unable to load archived chats.";
+  }
+}
+
+// Account Menu
+function syncAccountMenuMeta() {
+  const name = ($("profile")?.textContent || "Personal").trim();
+  const initial = ($("avatar")?.textContent || name.charAt(0) || "T").trim();
+  if ($("acct-menu-name")) $("acct-menu-name").textContent = name;
+  if ($("acct-menu-avatar")) $("acct-menu-avatar").textContent = initial;
+  if ($("acct-menu-sub")) $("acct-menu-sub").textContent = "Local workspace";
+}
+
+function setAccountMenuOpen(open, restoreFocus = false) {
+  const menu = $("account-menu");
+  const btn = $("account-menu-btn");
+  if (!menu || !btn) return;
+  if (open) syncAccountMenuMeta();
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (!open && restoreFocus) btn.focus();
+}
+
+$("account-menu-btn")?.addEventListener("click", e => {
+  e.stopPropagation();
+  const menu = $("account-menu");
+  if (!menu) return;
+  closeFloatingMenus();
+  setAccountMenuOpen(menu.hidden);
+});
+
+document.addEventListener("click", e => {
+  const menu = $("account-menu");
+  const btn = $("account-menu-btn");
+  if (menu && !menu.hidden && !menu.contains(e.target) && !btn?.contains(e.target)) {
+    setAccountMenuOpen(false);
+  }
+});
+
+document.addEventListener("keydown", e => {
+  const menu = $("account-menu");
+  if (e.key === "Escape" && menu && !menu.hidden) {
+    setAccountMenuOpen(false, true);
+  }
+});
+
+$("acct-header")?.addEventListener("click", () => { setAccountMenuOpen(false); openSettingsDialog("general"); });
+$("acct-workspace")?.addEventListener("click", () => { setAccountMenuOpen(false); openWorkspaceModal(); });
+$("acct-personalization")?.addEventListener("click", () => { setAccountMenuOpen(false); openSettingsDialog("personalization"); });
+$("acct-profile")?.addEventListener("click", () => { setAccountMenuOpen(false); openSettingsDialog("general"); });
+$("acct-settings")?.addEventListener("click", () => { setAccountMenuOpen(false); openSettingsDialog("general"); });
+$("acct-help")?.addEventListener("click", () => { setAccountMenuOpen(false); openSettingsDialog("about"); });
+
+// === Developer Mode Toggle & Add to Project Sources ===
+function syncDeveloperMode() {
+  let enabled = false;
+  try { enabled = localStorage.getItem("ai-app-dev-mode") === "true"; } catch {}
+  if ($("pref-dev-mode")) $("pref-dev-mode").checked = enabled;
+  if ($("stab-developer")) $("stab-developer").hidden = !enabled;
+  document.querySelectorAll(".dev-only").forEach(el => { el.hidden = !enabled; });
+}
+syncDeveloperMode();
+
+$("pref-dev-mode")?.addEventListener("change", () => {
+  const enabled = Boolean($("pref-dev-mode")?.checked);
+  try { localStorage.setItem("ai-app-dev-mode", String(enabled)); } catch {}
+  if ($("stab-developer")) $("stab-developer").hidden = !enabled;
+  document.querySelectorAll(".dev-only").forEach(el => { el.hidden = !enabled; });
+  api("/api/settings/developer", json("POST", { enabled })).catch(() => {});
+});
+
+function syncFontSize() {
+  let size = "normal";
+  try { size = localStorage.getItem("ai-app-font-size") || "normal"; } catch {}
+  document.documentElement.dataset.fontSize = size;
+  if ($("pref-font-size")) $("pref-font-size").value = size;
+}
+syncFontSize();
+$("pref-font-size")?.addEventListener("change", () => {
+  const size = $("pref-font-size")?.value || "normal";
+  document.documentElement.dataset.fontSize = size;
+  try { localStorage.setItem("ai-app-font-size", size); } catch {}
+});
+
+let pendingShareText = "";
+function openShareDialog(text) {
+  pendingShareText = String(text || "");
+  const dlg = $("share-dialog");
+  const prev = $("share-preview-text");
+  const nativeBtn = $("share-native-btn");
+  if (!dlg || !prev) return;
+  prev.value = pendingShareText;
+  if (nativeBtn) nativeBtn.hidden = typeof navigator.share !== "function";
+  dlg.showModal();
+}
+$("share-copy-btn")?.addEventListener("click", async () => {
+  await navigator.clipboard.writeText(pendingShareText).catch(() => {});
+  $("share-dialog")?.close();
+  status("Response copied for sharing.");
+});
+$("share-export-btn")?.addEventListener("click", () => {
+  const blob = new Blob([pendingShareText], { type: "text/markdown;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "thinkframe-response.md";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  $("share-dialog")?.close();
+});
+$("share-native-btn")?.addEventListener("click", async () => {
+  if (navigator.share) {
+    try { await navigator.share({ title: "ThinkFrame AI Response", text: pendingShareText }); } catch {}
+  }
+  $("share-dialog")?.close();
+});
+
+document.querySelector('.stab[data-stab="developer"]')?.addEventListener("click", () => {
+  loadModelsSettingsUI();
+  loadSettingsDiagnostics();
+  loadDeveloperConnectorConfigs();
+});
+
+async function loadDeveloperConnectorConfigs() {
+  const box = $("dev-connector-configs");
+  if (!box) return;
+  try {
+    const data = await api("/api/connectors/configs");
+    const list = data.configs || [];
+    box.replaceChildren();
+    list.forEach(cfg => {
+      const row = document.createElement("div");
+      row.className = "dev-conn-row";
+      row.style.cssText = "padding:8px 0;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;";
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;";
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = cfg.provider || "";
+      const stateEl = document.createElement("span");
+      stateEl.style.cssText = "font-size:12px;color:var(--muted);";
+      stateEl.textContent = `${cfg.configured ? "Configured (" + (cfg.client_id_preview || "") + ")" : "Not configured"} · ${cfg.auth_type || ""}`;
+      head.append(nameEl, stateEl);
+      const meta = document.createElement("div");
+      meta.style.cssText = "font-size:11px;color:var(--muted);word-break:break-all;";
+      const cbCode = document.createElement("code");
+      cbCode.textContent = cfg.callback_url || "";
+      const envCode = document.createElement("code");
+      envCode.textContent = cfg.client_id_env || "";
+      const regLink = document.createElement("a");
+      const rawUrl = String(cfg.registration_url || "");
+      regLink.href = /^https?:\/\//i.test(rawUrl) ? rawUrl : "#";
+      regLink.target = "_blank";
+      regLink.rel = "noopener noreferrer";
+      regLink.textContent = "Register app";
+      meta.append("Callback: ", cbCode, " · Env: ", envCode, " · ", regLink);
+      const controls = document.createElement("div");
+      controls.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.placeholder = "OAuth Client ID";
+      inp.style.cssText = "flex:1;min-width:140px;";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "action-btn";
+      saveBtn.textContent = "Save";
+      saveBtn.onclick = async () => {
+        await api(`/api/connectors/${encodeURIComponent(cfg.provider)}/config`, json("POST", { client_id: inp.value.trim(), callback_url: cfg.callback_url }));
+        loadDeveloperConnectorConfigs();
+        loadIntegrationsUI?.();
+        status(`Saved ${cfg.provider} configuration.`);
+      };
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "action-btn";
+      testBtn.textContent = "Test";
+      testBtn.onclick = async () => {
+        const res = await api(`/api/connectors/${encodeURIComponent(cfg.provider)}/test`, json("POST", {}));
+        status(`${cfg.provider}: ${res.config?.configured ? "Client ID configured" : "Registration required"} · ${res.health?.connected ? "Connected" : "Not connected"}`);
+      };
+      controls.append(inp, saveBtn, testBtn);
+      row.append(head, meta, controls);
+      box.append(row);
+    });
+  } catch (err) {
+    box.replaceChildren();
+    const msg = document.createElement("span");
+    msg.textContent = `Unable to load connector configurations (${err?.message || "network error"}). `;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "action-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.onclick = () => loadDeveloperConnectorConfigs();
+    box.append(msg, retryBtn);
+  }
+}
+
+let pendingSourceCtx = null;
+async function openProjectSourceDialog({ content, messageId, versionId }) {
+  const dlg = $("project-source-dialog");
+  const sel = $("ps-project-select");
+  const titleInp = $("ps-title-input");
+  const newProjInp = $("ps-new-project");
+  const prevBox = $("ps-content-preview") || $("ps-preview-text");
+  if (!dlg || !sel) return;
+  pendingSourceCtx = { content, messageId, versionId };
+  const projs = await api("/api/projects").catch(() => []);
+  sel.replaceChildren();
+  if (!projs.length) {
+    sel.append(new Option("+ Create default project", "__new__"));
+  } else {
+    projs.forEach(p => sel.append(new Option(p.name, p.id)));
+    sel.append(new Option("+ Create new project", "__new__"));
+  }
+  if (newProjInp) newProjInp.value = "";
+  const firstLine = String(content || "").trim().split("\n")[0];
+  if (titleInp) titleInp.value = firstLine.replace(/^[#*\s]+/, "").slice(0, 80) || "Saved response";
+  if (prevBox) prevBox.value = String(content || "");
+  dlg.showModal();
+  titleInp?.focus();
+}
+
+$("ps-cancel-btn")?.addEventListener("click", () => $("project-source-dialog")?.close());
+
+$("ps-save-btn")?.addEventListener("click", async () => {
+  if (!pendingSourceCtx) return;
+  let pid = $("ps-project-select")?.value;
+  const newName = $("ps-new-project")?.value.trim();
+  if (newName || !pid || pid === "__new__") {
+    const created = await api("/api/projects", json("POST", { name: newName || "My Project" })).catch(() => null);
+    pid = created?.id;
+  }
+  if (!pid) { status("Unable to select project.", true); return; }
+  const title = $("ps-title-input")?.value.trim() || "Saved response";
+  await api(`/api/projects/${pid}/sources`, json("POST", {
+    title,
+    content: pendingSourceCtx.content,
+    source_chat_id: state.selected || null,
+    source_message_id: pendingSourceCtx.messageId ?? null,
+    version_id: pendingSourceCtx.versionId || "",
+  }));
+  $("project-source-dialog")?.close();
+  loadProjectsSidebar?.();
+  status("Added to project sources.");
+});
+
+document.addEventListener("click", e => {
+  if (activeRespMenu && !activeRespMenu.menu.contains(e.target) && !activeRespMenu.anchor?.contains(e.target)) {
+    closeRespMenus();
+  }
+});
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && activeRespMenu) {
+    const anc = activeRespMenu.anchor;
+    closeRespMenus();
+    anc?.focus();
+  }
+});
+
+// === Local Voice Input (Microphone -> Live Waveform -> Local Whisper STT) ===
+let voiceRecorder = null;
+let voiceStream = null;
+let voiceChunks = [];
+let voiceTimerId = null;
+let voiceRafId = 0;
+let voiceAudioCtx = null;
+let voiceCancelled = false;
+
+function stopVoiceUi() {
+  clearInterval(voiceTimerId);
+  cancelAnimationFrame(voiceRafId);
+  voiceStream?.getTracks().forEach(t => t.stop());
+  voiceAudioCtx?.close().catch(() => {});
+  voiceStream = null;
+  voiceAudioCtx = null;
+  voiceRecorder = null;
+  if ($("voice-bar")) $("voice-bar").hidden = true;
+  $("mic-btn")?.classList.remove("is-recording");
+}
+
+async function startVoiceRecording() {
+  if (voiceRecorder && voiceRecorder.state === "recording") {
+    voiceCancelled = false;
+    voiceRecorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+    status("Voice recording is not supported in this browser.", true);
+    return;
+  }
+  try {
+    voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    const msg = err?.name === "NotAllowedError" ? "Microphone permission denied." : "No microphone found or permission denied.";
+    status(msg, true);
+    return;
+  }
+
+  voiceCancelled = false;
+  voiceChunks = [];
+  if ($("voice-bar")) $("voice-bar").hidden = false;
+  if ($("voice-status")) $("voice-status").textContent = "Listening…";
+  if ($("voice-timer")) $("voice-timer").textContent = "0:00";
+  $("mic-btn")?.classList.add("is-recording");
+
+  const startedAt = Date.now();
+  voiceTimerId = setInterval(() => {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, "0");
+    if ($("voice-timer")) $("voice-timer").textContent = `${m}:${s}`;
+  }, 500);
+
+  // Live waveform
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx && $("voice-wave")) {
+      voiceAudioCtx = new Ctx();
+      const src = voiceAudioCtx.createMediaStreamSource(voiceStream);
+      const analyser = voiceAudioCtx.createAnalyser();
+      analyser.fftSize = 64;
+      src.connect(analyser);
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      const canvas = $("voice-wave");
+      const ctx2d = canvas.getContext("2d");
+      const draw = () => {
+        analyser.getByteFrequencyData(buf);
+        ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+        ctx2d.fillStyle = "#0A84FF";
+        const barW = Math.max(2, Math.floor(canvas.width / buf.length) - 1);
+        for (let i = 0; i < buf.length; i++) {
+          const h = Math.max(2, (buf[i] / 255) * canvas.height);
+          ctx2d.fillRect(i * (barW + 1), (canvas.height - h) / 2, barW, h);
+        }
+        voiceRafId = requestAnimationFrame(draw);
+      };
+      draw();
+    }
+  } catch {}
+
+  voiceRecorder = new MediaRecorder(voiceStream);
+  voiceRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) voiceChunks.push(e.data); };
+  voiceRecorder.onstop = async () => {
+    const wasCancelled = voiceCancelled;
+    const blob = new Blob(voiceChunks, { type: voiceRecorder?.mimeType || "audio/webm" });
+    stopVoiceUi();
+    if (wasCancelled || blob.size < 256) {
+      if (!wasCancelled) status("Empty recording discarded.");
+      return;
+    }
+    status("Transcribing speech locally…");
+    try {
+      const fd = new FormData();
+      fd.append("file", blob, "recording.webm");
+      const lang = $("pref-language")?.value || "auto";
+      const res = await fetch(`/api/voice/transcribe?language=${encodeURIComponent(lang)}`, { method: "POST", body: fd }).then(r => r.json());
+      if (res.ok && res.text) {
+        const prefix = input.value && !/\s$/.test(input.value) ? " " : "";
+        input.value = (input.value + prefix + res.text).trimStart();
+        resizeInput();
+        updateControls();
+        input.focus({ preventScroll: true });
+        status("Transcription inserted.");
+      } else {
+        status(res.error || "No speech detected.", !res.ok);
+      }
+    } catch (e) {
+      status("Local transcription failed: " + (e?.message || "unknown error"), true);
+    }
+  };
+  voiceRecorder.start();
+}
+
+$("mic-btn")?.addEventListener("click", startVoiceRecording);
+$("voice-stop-btn")?.addEventListener("click", () => {
+  if (voiceRecorder && voiceRecorder.state === "recording") {
+    voiceCancelled = false;
+    voiceRecorder.stop();
+  }
+});
+$("voice-cancel-btn")?.addEventListener("click", () => {
+  voiceCancelled = true;
+  if (voiceRecorder && voiceRecorder.state === "recording") voiceRecorder.stop();
+  else stopVoiceUi();
+});
+
+window.ThinkFrameArtifactSave = async function ({ card, content, title, originalContent }) {
+  const msgEl = card?.closest?.(".message.assistant");
+  const messageId = msgEl?.dataset?.messageId;
+  if (!state.selected || !messageId) return;
+  try {
+    const res = await api(`/api/chats/${encodeURIComponent(state.selected)}/messages/${encodeURIComponent(messageId)}/artifact`, json("PATCH", {
+      content,
+      title,
+      original_content: originalContent || null,
+    }));
+    if (res?.ok) status(`Artifact saved (v${res.version_count || 1}).`);
+  } catch (e) {
+    status(`Could not save artifact edit: ${e?.message || "error"}`, true);
+  }
+};
+
+function applyRouteFromLocation() {
+  const p = String(window.location.pathname || "/");
+  const sm = p.match(/^\/settings(?:\/([^/]+))?\/?$/);
+  if (sm) {
+    closePluginsPage({ skipPush: true });
+    const mappedTab = sm[1] === "plugins" ? "integrations" : (sm[1] || "general");
+    openSettingsDialog(mappedTab, { skipPush: true });
+    return;
+  }
+  closeSettingsPage({ skipPush: true });
+  if (p === "/plugins" || p === "/apps") {
+    openPluginsPage({ skipPush: true });
+    return;
+  }
+  closePluginsPage({ skipPush: true });
+  const cid = getChatIdFromUrl();
+  if (cid) {
+    if (cid !== state.selected) selectChat(cid, { replaceUrl: true, skipPush: true, allowWhileBusy: true });
+    return;
+  }
+  if (p === "/library") {
+    $("library-dialog")?.showModal?.();
+    loadLibraryItems?.();
+    return;
+  }
+  if (p === "/workspace") {
+    openWorkspaceModal?.();
+    return;
+  }
+  const pm = p.match(/^\/projects\/([^/]+)\/?$/);
+  if (pm) {
+    const drawer = $("projects-drawer");
+    if (drawer) drawer.hidden = false;
+    $("side-projects-toggle")?.setAttribute("aria-expanded", "true");
+    return;
+  }
+  if (state.selected) {
+    newChat(true, { skipPush: true });
+  }
+}
+
+window.addEventListener("popstate", applyRouteFromLocation);
+
+// Restore active route (conversation, apps, library, workspace, or project) on initial load / refresh
+applyRouteFromLocation();
+
+// Start backend generation state sync for frontend-backend synchronization
+startBackendStateSync();

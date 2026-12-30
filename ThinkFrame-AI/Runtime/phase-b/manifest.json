@@ -1,0 +1,54 @@
+{
+  "cloud/client.js": {
+    "before": "577bbe5a83a5265d517617ac4b2093a7c1c2b85632484f2e858fbff72f9d32c0",
+    "after": "1eafe9f987add7537101dfe4553448b8b2cd3ffbaef50d52df0467d687e2907b"
+  },
+  "supabase/functions/workspace/index.ts": {
+    "before": "a2fea83f5231b87c4aef97b7f8aea42a2814597616120d71b2de11edebf17349",
+    "after": "763ffabb316f33ce49516f144eb34227dc61a45d0c0875ca352e9f77be1f85ea"
+  },
+  "tests/tfm_node_db.test.mjs": {
+    "before": null,
+    "after": "4a6782713ed515808f6c2985024cf6ab8be7027427c593231cb8a1a453571a65"
+  },
+  "web/app.js": {
+    "before": "f3ffc0f5d78c0d1880c506aa680237e38a642a7d3843f223f88365efdaa46ff7",
+    "after": "3d76a6c074079efa9f313ca4eb6d708ffa90e9890c79446ebbdb527ab1fdd21e"
+  },
+  "worker-node/PHASE-B.md": {
+    "before": null,
+    "after": "95671698df847af7edb89b0fe118436bd2d95ec9e790327a13ba62bdd0d5a471"
+  },
+  "worker-node/connector.mts": {
+    "before": "a3fa24a71a28312c6b71c41a7d6007aaf72394ff446bcc4818ae2ead5e191aed",
+    "after": "f8a39841a00246d0eab76f287adc11d137a22df67be7755f6a1cc2d38095db54"
+  },
+  "worker-node/image.mts": {
+    "before": null,
+    "after": "ccd5b4de2b505e49570f34a9053157671f8a626f8688877b9de5b79239e486c0"
+  },
+  "worker-node/job-runner.mts": {
+    "before": "b4e4b6154630ef938d74f370d905465db67c273fc8e875e9da2b6eabfca0289e",
+    "after": "c714f1be5b38a57a7a45396dee44bf8f87836958376c4871b84f650da6c1ee92"
+  },
+  "worker-node/phase-b.sql": {
+    "before": null,
+    "after": "2ce19e86b23500f88bc4baa4fd2fa395150840c002e600bfa1ddb5e59fa04751"
+  },
+  "worker-node/provision.mts": {
+    "before": null,
+    "after": "f00dba8e75e4a694134d60822548e7d84f0f17490c5591b2b857261d52bee4ad"
+  },
+  "worker-node/queue.test.mjs": {
+    "before": null,
+    "after": "9fa84a08d9d749200801fa783fb2d64bdbd47709bffd80a090b99fb71e9450cc"
+  },
+  "worker-node/service.mts": {
+    "before": null,
+    "after": "06cad3b659df9532a81831f1375bdb1140ac71ce315b566921a09aa62148e897"
+  },
+  "worker-node/supabase-queue.mts": {
+    "before": null,
+    "after": "5fe3ff26dc4b5daf81ad94b1c928b443f832e2d99524ce85e51cb763daba9d92"
+  }
+}

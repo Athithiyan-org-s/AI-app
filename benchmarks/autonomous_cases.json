@@ -1,0 +1,16 @@
+{
+  "benchmark": "TF-AUTONOMOUS-1.0",
+  "version": "1.0",
+  "cases": [
+    {"id": "A01", "name": "Create JSON file with 100 records", "max_points": 10},
+    {"id": "A02", "name": "Create Python module and unit tests + execute isolated", "max_points": 10},
+    {"id": "A03", "name": "Generate multi-file calculator app and verify", "max_points": 10},
+    {"id": "A04", "name": "Modify existing file without losing unrelated content", "max_points": 10},
+    {"id": "A05", "name": "Recover from intentionally interrupted file creation", "max_points": 10},
+    {"id": "A06", "name": "Continue multi-step task after controlled restart", "max_points": 10},
+    {"id": "A07", "name": "Correct intentionally introduced syntax error", "max_points": 10},
+    {"id": "A08", "name": "Generate structured document with 20 required sections", "max_points": 10},
+    {"id": "A09", "name": "Handle unavailable write permission without fabricating success", "max_points": 10},
+    {"id": "A10", "name": "Complete large multi-file task with verified completion report", "max_points": 10}
+  ]
+}

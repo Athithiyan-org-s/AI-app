@@ -8,227 +8,792 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=39">
   <script src="/vendor/katex/katex.min.js" defer></script>
   <script src="/vendor/prism.min.js" defer></script>
-  <script src="/markdown.js" defer></script>
-  <script src="/app.js" defer></script>
+  <script src="/markdown.js?v=5" defer></script>
+  <script src="/widgets.js?v=5" defer></script>
+  <script src="/app.js?v=49" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
-    <aside id="sidebar" class="sidebar" aria-label="Conversations">
+    <aside id="sidebar" class="sidebar" aria-label="Sidebar navigation">
       <div class="brand">
         <div class="brand-id">
-          <span class="mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3.5" y="3.5" width="17" height="17" rx="4.5"></rect>
-              <path d="M8.5 9h7M12 9v7"></path>
-            </svg>
-          </span>
-          <strong>ThinkFrame AI</strong>
+          <span class="brand-id-label">ThinkFrame AI</span>
         </div>
-        <button id="close-sidebar" class="icon icon-subtle" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
-        </button>
+        <div class="brand-actions">
+          <button id="brand-search-btn" class="icon icon-subtle side-toggle-btn" type="button" aria-label="Search chats" title="Search chats (Ctrl+K)">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+          </button>
+          <button id="close-sidebar" class="icon icon-subtle side-toggle-btn" type="button" aria-label="Toggle sidebar" title="Collapse sidebar">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M9 4v16"></path></svg>
+          </button>
+        </div>
       </div>
 
-      <button id="new-chat" class="new-chat" type="button">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
-        <span>New chat</span>
-      </button>
+      <nav class="side-primary-nav" aria-label="Primary navigation">
+        <button id="new-chat" class="side-nav-item" type="button" title="New chat">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+          <span class="side-nav-label">New chat</span>
+        </button>
 
-      <label class="search" for="search">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
-        <input id="search" type="search" placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">
-        <kbd class="kbd-hint" aria-hidden="true">Ctrl K</kbd>
-      </label>
+        <button id="side-projects-toggle" class="side-nav-item" type="button" aria-expanded="false" aria-controls="projects-drawer" title="Projects">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+          <span class="side-nav-label">Projects</span>
+          <svg class="side-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+        </button>
 
-      <div class="side-label">Conversations</div>
+        <div id="projects-drawer" class="projects-drawer" hidden>
+          <button id="new-project-btn" class="side-sub-item" type="button">+ New project</button>
+          <div id="projects-list" class="projects-list"></div>
+        </div>
+
+        <button id="side-apps-btn" class="side-nav-item" type="button" title="Plugins">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"></rect></svg>
+          <span class="side-nav-label">Plugins</span>
+        </button>
+
+        <button id="side-library-btn" class="side-nav-item" type="button" title="Library">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><path d="M21 15l-5-5L5 21"></path></svg>
+          <span class="side-nav-label">Library</span>
+        </button>
+
+        <button id="side-workspace-btn" class="side-nav-item" type="button" title="Workspace" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+          <span class="side-nav-label">Workspace</span>
+        </button>
+
+        <button id="side-images-btn" class="side-nav-item" type="button" title="Images" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><path d="M21 15l-5-5L5 21"></path></svg>
+          <span class="side-nav-label">Images</span>
+        </button>
+
+        <button id="side-research-btn" class="side-nav-item" type="button" title="Deep research" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>
+          <span class="side-nav-label">Deep research</span>
+        </button>
+
+        <div class="side-more-anchor">
+          <button id="side-more-btn" class="side-nav-item" type="button" aria-expanded="false" aria-controls="side-more-menu" title="More">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="7.5" r="2.75"></circle><circle cx="16.5" cy="7.5" r="2.75"></circle><circle cx="7.5" cy="16.5" r="2.75"></circle><circle cx="16.5" cy="16.5" r="2.75"></circle></svg>
+            <span class="side-nav-label">More</span>
+          </button>
+          <div id="side-more-menu" class="popover side-more-menu" role="menu" aria-label="More navigation" hidden>
+            <div id="side-more-items" class="side-more-items"></div>
+            <div id="side-more-sep" class="acct-sep" role="separator"></div>
+            <button type="button" role="menuitem" id="more-customize">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" y1="4" x2="14" y2="4"></line><line x1="10" y1="4" x2="3" y2="4"></line><line x1="21" y1="12" x2="12" y2="12"></line><line x1="8" y1="12" x2="3" y2="12"></line><line x1="21" y1="20" x2="16" y2="20"></line><line x1="12" y1="20" x2="3" y2="20"></line><circle cx="12" cy="4" r="2"></circle><circle cx="10" cy="12" r="2"></circle><circle cx="14" cy="20" r="2"></circle></svg>
+              <span>Customize sidebar</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <div id="your-chats-label" class="side-label">Your chats</div>
       <nav id="history" class="history" aria-label="Chat history"></nav>
 
       <div class="sidebar-footer">
-        <button id="settings" class="settings-link" type="button">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-          <span>Settings</span>
-        </button>
-        <div class="sidebar-bottom">
-          <span class="avatar" id="avatar" aria-hidden="true">T</span>
-          <div class="account-meta">
-            <strong id="profile">My workspace</strong>
-            <small id="account-subtitle">Local workspace</small>
+        <div class="account-menu-anchor">
+          <div id="account-menu" class="popover account-menu" role="menu" aria-label="Account and workspace menu" hidden>
+            <button type="button" role="menuitem" id="acct-header" class="acct-header-btn">
+              <span class="avatar acct-menu-avatar" id="acct-menu-avatar" aria-hidden="true">T</span>
+              <span class="acct-header-meta">
+                <strong id="acct-menu-name">Personal</strong>
+                <small id="acct-menu-sub">Local workspace</small>
+              </span>
+              <svg class="acct-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+            </button>
+            <div class="acct-sep" role="separator"></div>
+            <button type="button" role="menuitem" id="acct-workspace">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+              <span>Workspace settings</span>
+            </button>
+            <button type="button" role="menuitem" id="acct-personalization">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg>
+              <span>Personalization</span>
+            </button>
+            <button type="button" role="menuitem" id="acct-profile">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.5 3.6-6 8-6s8 2.5 8 6"/></svg>
+              <span>Profile</span>
+            </button>
+            <button type="button" role="menuitem" id="acct-settings">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>Settings</span>
+            </button>
+            <div class="acct-sep" role="separator"></div>
+            <button type="button" role="menuitem" id="acct-help">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.5 1.5c0 1.5-2 2-2 3.5"/><circle cx="12" cy="17.5" r=".6" fill="currentColor"/></svg>
+              <span>Help</span>
+              <svg class="acct-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+            </button>
           </div>
+          <button id="account-menu-btn" class="account-row-btn" type="button" aria-expanded="false" aria-controls="account-menu" title="Account and settings">
+            <span class="avatar" id="avatar" aria-hidden="true">T</span>
+            <div class="account-meta">
+              <strong id="profile">Personal</strong>
+            </div>
+            <svg class="account-dots" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+          </button>
         </div>
       </div>
     </aside>
-    <button id="backdrop" class="backdrop" aria-label="Close sidebar" tabindex="-1" hidden></button>
-
     <button id="backdrop" class="backdrop" type="button" aria-label="Close sidebar" hidden></button>
 
     <main class="main">
       <header class="topbar">
         <div class="top-left">
           <button id="open-sidebar" class="icon sidebar-open-btn" type="button" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false" title="Open sidebar">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M9 4v16"></path></svg>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M9 4v16"></path></svg>
           </button>
-          <span class="product">
-            <span class="product-name">ThinkFrame AI</span>
-            <span class="crumb-sep" aria-hidden="true">/</span>
-            <b id="topic" title="New chat">New chat</b>
-          </span>
-          <button id="header-delete-chat" class="icon icon-subtle header-chat-delete" type="button" hidden aria-label="Delete current chat" title="Delete chat">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"></path><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>
-          </button>
+          <div class="conv-header-anchor">
+            <button id="conv-header-btn" class="conv-header-btn" type="button" hidden aria-expanded="false" aria-controls="conv-title-menu">
+              <svg id="conv-proj-icon" class="conv-proj-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+              <svg id="conv-proj-chevron" class="conv-proj-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+              <span id="conv-title" class="conv-title"></span>
+              <svg id="conv-title-chevron" class="conv-title-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </button>
+            <div id="conv-title-menu" class="popover conv-title-menu" role="menu" aria-label="Conversation actions" hidden>
+              <button type="button" role="menuitem" id="ctm-pin">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+                <span id="ctm-pin-label">Pin</span>
+              </button>
+              <button type="button" role="menuitem" id="ctm-rename">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                <span>Rename</span>
+              </button>
+              <button type="button" role="menuitem" id="ctm-share">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+                <span>Share</span>
+              </button>
+              <button type="button" role="menuitem" id="ctm-copy-link">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <span>Copy link</span>
+              </button>
+              <div class="acct-sep" role="separator"></div>
+              <button type="button" role="menuitem" id="ctm-open-project" hidden>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                <span>Open project</span>
+              </button>
+              <div class="ctm-submenu-anchor">
+                <button type="button" role="menuitem" id="ctm-move" aria-haspopup="menu" aria-expanded="false">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  <span>Move to project</span>
+                  <svg class="ctm-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+                </button>
+                <div id="ctm-project-submenu" class="popover ctm-submenu" role="menu" aria-label="Select project" hidden></div>
+              </div>
+              <button type="button" role="menuitem" id="ctm-remove-project" hidden>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+                <span id="ctm-remove-project-label">Remove from project</span>
+              </button>
+              <div class="acct-sep" role="separator"></div>
+              <button type="button" role="menuitem" id="ctm-archive">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+                <span>Archive</span>
+              </button>
+              <button type="button" role="menuitem" id="ctm-delete" class="is-danger">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+          <span id="temp-chat-badge" class="temp-badge" hidden>Temporary</span>
         </div>
 
         <div class="top-right">
-          <div class="connection-anchor">
-            <button id="connection" class="connection" type="button" role="status" aria-live="polite" aria-expanded="false" aria-controls="connection-popover" title="View connection details">
-              <span class="status-dot" aria-hidden="true"></span>
-              <span id="connection-label">Connecting…</span>
-            </button>
-            <div id="connection-popover" class="popover connection-popover" role="dialog" aria-label="Connection details" hidden>
-              <div class="popover-row"><span>Status</span><strong id="conn-detail-status">Connecting…</strong></div>
-              <div class="popover-row"><span>Backend</span><strong id="conn-detail-backend">Local backend</strong></div>
-              <div class="popover-row"><span>Chat model</span><strong id="conn-detail-model">TFM-8B</strong></div>
-              <div class="popover-row"><span>Embeddings</span><strong id="conn-detail-embed">Checking…</strong></div>
-            </div>
-          </div>
-          <button id="theme" class="icon theme" type="button" aria-label="Switch color theme" title="Switch color theme">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+          <button id="temp-chat-btn" class="icon header-icon-btn" type="button" aria-pressed="false" title="Temporary chat (won't save to history or memory)" aria-label="Toggle temporary chat">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" stroke-dasharray="3 3"></path></svg>
+          </button>
+          <button id="share-chat-btn" class="icon header-icon-btn" type="button" hidden title="Share conversation" aria-label="Share conversation">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path><polyline points="16 6 12 2 8 6"></polyline><line x1="12" y1="2" x2="12" y2="15"></line></svg>
+          </button>
+          <button id="theme" class="icon header-icon-btn theme" type="button" hidden aria-label="Switch color theme" title="Switch color theme">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
           </button>
         </div>
       </header>
 
       <section id="transcript" class="transcript" aria-label="Conversation">
         <div id="welcome" class="welcome">
-          <div class="emblem" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3.5" y="3.5" width="17" height="17" rx="4.5"></rect>
-              <path d="M8.5 9h7M12 9v7"></path>
-            </svg>
-          </div>
-          <h1 id="greeting">What can I help you with?</h1>
-          <p class="welcome-subtitle">Ask a question, debug code, work through math, or analyze documents with TFM-1.0.</p>
-          <div class="suggestions" aria-label="Conversation starters">
-            <button type="button" data-prompt="Write a clean, well-tested Python function that ">
-              <span class="sug-icon" aria-hidden="true">&lt;/&gt;</span>
-              <span>Write code</span>
-            </button>
-            <button type="button" data-prompt="Draft a clear, structured summary of ">
-              <span class="sug-icon" aria-hidden="true">✎</span>
-              <span>Draft text</span>
-            </button>
-            <button type="button" data-prompt="Explain step by step how ">
-              <span class="sug-icon" aria-hidden="true">◎</span>
-              <span>Explain concept</span>
-            </button>
-            <button type="button" data-prompt="Solve this problem step by step with formulas: ">
-              <span class="sug-icon" aria-hidden="true">∑</span>
-              <span>Solve math</span>
-            </button>
-          </div>
+          <h1 id="greeting">What can I help with?</h1>
         </div>
         <div id="messages" class="messages"></div>
       </section>
 
       <section class="composer-region" aria-label="Message composer">
-        <button id="jump" hidden type="button">↓ Latest response</button><div id="status" aria-hidden="true"></div><div id="status-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-        <button id="jump" class="jump-btn" hidden type="button" aria-label="Scroll to latest response">↓ Latest response</button>
-        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-        <div id="status" class="status-banner" role="status" aria-live="polite" hidden></div>
-        <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
-        <form id="composer" class="composer">
+        <div class="tf-composer-area">
+          <div id="status-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+          <button id="jump" class="tf-scroll-to-bottom hidden" type="button" aria-label="Scroll to bottom">
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6 6-6-6"></path></svg>
+</button>
+          <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+          <form id="composer" class="composer">
           <div id="attachment-bar" class="attachment-bar" hidden>
             <img id="attachment-preview" class="attachment-preview" alt="Selected image preview" hidden>
             <span id="attachment-name" class="attachment-name"></span>
             <button id="remove-file" class="remove-file" type="button" aria-label="Remove attachment" title="Remove attachment">×</button>
           </div>
-          <label class="sr-only" for="message">Message ThinkFrame AI</label>
-          <textarea id="message" placeholder="Ask ThinkFrame AI" rows="1" maxlength="12000"></textarea>
-          <input id="file" type="file" accept=".txt,.md,.csv,.json,.py,.js,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>
-          <div class="composer-actions">
-            <button class="icon composer-icon" type="button" id="attach" aria-label="Attach a text file or image" title="Attach file">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
-            </button>
+          <div id="resource-chips" class="resource-chips" hidden></div>
+          <div id="voice-bar" class="voice-bar" hidden>
+            <span class="voice-dot" aria-hidden="true"></span>
+            <span id="voice-timer" class="voice-timer">0:00</span>
+            <canvas id="voice-wave" class="voice-wave" width="180" height="26" aria-hidden="true"></canvas>
+            <span id="voice-status" class="voice-status">Listening…</span>
+            <button type="button" id="voice-cancel-btn" class="action-btn">Cancel</button>
+            <button type="button" id="voice-stop-btn" class="action-btn retry-emphasis">Stop</button>
+          </div>
+          <div class="composer-row">
+            <label class="sr-only" for="message">Message ThinkFrame AI</label>
+            <textarea id="message" placeholder="Ask anything" rows="1" maxlength="12000"></textarea>
+            <input id="file" type="file" multiple accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.xml,.pdf,.docx,.xlsx,.xls,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>
             <label class="sr-only" for="model">AI model</label>
-            <span class="tfm-assistant-label">TFM-1.0</span>
-            <select title="AI model" id="model" class="model-select" hidden style="display:none" disabled>
+            <select title="AI model" id="model" class="model-select" hidden disabled>
               <option>Loading models…</option>
             </select>
-            <button type="button" id="refresh-models" class="icon composer-icon" aria-label="Refresh installed models" title="Refresh installed models">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>
-            </button>
-            <button type="button" id="provider" class="provider" aria-expanded="false" aria-controls="connection-popover" title="Connection details">
-              <span class="status-dot" aria-hidden="true"></span>
-              <span id="provider-label">Connecting…</span>
-            </button>
-            <div class="action-spacer"></div>
-            <div id="thinking-effort-control" class="thinking-effort" hidden>
-              <button id="thinking-effort-button" class="thinking-effort-button" type="button" aria-expanded="false" aria-controls="thinking-effort-popover">Thinking effort</button>
-              <div id="thinking-effort-popover" class="thinking-effort-popover" role="group" aria-label="Thinking effort settings" hidden>
-                <div id="thinking-effort-title" class="thinking-effort-title">Auto</div>
-                <div id="thinking-effort-track" class="thinking-effort-track">
-                  <div class="thinking-effort-ticks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-                  <input id="thinking-effort-range" type="range" min="0" max="3" step="1" value="0" aria-label="Thinking effort" aria-valuetext="Auto" aria-describedby="thinking-effort-note">
+            <div class="composer-bottom-row">
+              <div class="plus-menu-anchor">
+                <button class="icon composer-icon composer-attach" type="button" id="attach" aria-label="Add files, images, or tools" aria-expanded="false" aria-controls="plus-menu" title="Add files or tools">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+                </button>
+                <div id="plus-menu" class="popover plus-menu" role="menu" aria-label="Tools and attachments" hidden>
+                  <div class="plus-menu-group">
+                    <button type="button" role="menuitem" id="plus-upload-files" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                      <span class="plus-item-label">Add photos &amp; files</span>
+                      <span class="plus-item-desc">Upload from computer</span>
+                    </button>
+                    <button type="button" role="menuitem" id="plus-project-files" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                      <span class="plus-item-label">Add project files</span>
+                      <span class="plus-item-desc">Browse and search your files</span>
+                    </button>
+                    <button type="button" role="menuitem" id="plus-generate-image" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                      <span class="plus-item-label">Create image</span>
+                      <span class="plus-item-desc">Visualize anything</span>
+                    </button>
+                    <button type="button" role="menuitem" id="plus-web-search" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+                      <span class="plus-item-label">Web search</span>
+                      <span class="plus-item-desc">Find real-time news and info</span>
+                    </button>
+                    <button type="button" role="menuitem" id="plus-deep-research" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/><path d="M11 8v6M8 11h6"/></svg>
+                      <span class="plus-item-label">Deep research</span>
+                      <span class="plus-item-desc">Get a detailed report</span>
+                    </button>
+                    <button type="button" role="menuitem" id="plus-sketch" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/></svg>
+                      <span class="plus-item-label">Sketch</span>
+                      <span class="plus-item-desc">Draw and attach an image</span>
+                    </button>
+                  </div>
+                  <div id="plus-dynamic-sep" class="plus-menu-sep" role="separator" hidden></div>
+                  <div id="plus-dynamic-tools" class="plus-menu-group" hidden></div>
+                  <div class="plus-menu-sep" role="separator"></div>
+                  <div class="plus-menu-group">
+                    <button type="button" role="menuitem" id="plus-open-integrations" class="plus-menu-item">
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
+                      <span class="plus-item-label">Manage plugins</span>
+                    </button>
+                  </div>
                 </div>
-                <p id="thinking-effort-note" class="thinking-effort-note">Automatically selects effort for text requests.</p>
-                <p class="thinking-effort-limit">Image and tool requests may use their own settings. Extra High is not supported.</p>
+              </div>
+              <div class="composer-controls">
+                <div id="model-switcher" class="model-switcher">
+                  <button id="model-pill" class="model-pill" type="button" aria-expanded="false" aria-controls="model-menu" aria-label="Intelligence mode">
+                    <span id="model-pill-label" class="model-pill-label">Auto</span>
+                  </button>
+                  <div id="model-menu" class="popover model-menu" role="dialog" aria-label="Model and intelligence selector" hidden>
+                    <button id="ms-top-row" class="ms-top-row" type="button" title="Click to restore Auto routing">
+                      <svg class="ms-bolt" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+                      <span class="ms-brand">TFA 1.1</span>
+                      <span id="ms-level-label" class="ms-level-label">Auto</span>
+                      <svg class="ms-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+                    </button>
+                    <div id="ms-slider" class="ms-slider" role="slider" tabindex="0" aria-label="Intelligence level" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" aria-valuetext="Auto">
+                      <div class="ms-track">
+                        <div id="ms-fill" class="ms-fill"></div>
+                        <span class="ms-marker" style="left:0%"></span>
+                        <span class="ms-marker" style="left:33.33%"></span>
+                        <span class="ms-marker" style="left:66.66%"></span>
+                        <span class="ms-marker" style="left:100%"></span>
+                      </div>
+                      <div id="ms-thumb" class="ms-thumb" aria-hidden="true"></div>
+                    </div>
+                  </div>
+                </div>
+                <button id="mic-btn" class="icon composer-icon composer-mic" type="button" aria-label="Voice input" title="Voice input (English &amp; Tamil)">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 10a7 7 0 0 0 14 0"></path><line x1="12" y1="17" x2="12" y2="22"></line><line x1="8" y1="22" x2="16" y2="22"></line></svg>
+                </button>
+                <div class="composer-primary-action">
+                  <button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">
+                    <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg>
+                  </button>
+                  <button id="stop" class="stop" type="button" hidden aria-label="Stop generating" title="Stop generating">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"></rect></svg>
+                    <span>Stop</span>
+                  </button>
+                </div>
               </div>
             </div>
-            <button id="stop" class="stop" type="button" hidden aria-label="Stop generating">
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>
-              <span>Stop</span>
-            </button>
-            <button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg>
-            </button>
           </div>
         </form>
+      </div>
+      <div id="welcome-suggestions" class="suggestions" aria-label="Conversation starters" hidden>
+          <button type="button" data-prompt="Help me write and understand a Python function.">
+            <span class="sug-icon" aria-hidden="true">&lt;/&gt;</span>
+            <span>Write code</span>
+          </button>
+          <button type="button" data-prompt="Help me write a clear, well-structured document.">
+            <span class="sug-icon" aria-hidden="true">✎</span>
+            <span>Help me write</span>
+          </button>
+          <button type="button" data-prompt="Explain a complex topic with simple explanations.">
+            <span class="sug-icon" aria-hidden="true">◎</span>
+            <span>Learn something</span>
+          </button>
+          <button type="button" data-prompt="Help me solve a problem step by step.">
+            <span class="sug-icon" aria-hidden="true">∑</span>
+            <span>Solve a problem</span>
+          </button>
+          <button type="button" data-prompt="Generate an image of something.">
+            <span class="sug-icon" aria-hidden="true">✦</span>
+            <span>Create an image</span>
+          </button>
+          <button type="button" data-prompt="Search the web for the latest information on a topic.">
+            <span class="sug-icon" aria-hidden="true">⌕</span>
+            <span>Search the web</span>
+          </button>
+        </div>
         <p class="disclaimer">ThinkFrame AI can make mistakes. Verify important information.</p>
+      </section>
+
+      <section id="plugins-page" class="plugins-page" aria-label="Plugins directory" hidden>
+        <div class="plugins-container">
+          <div class="plugins-header">
+            <div class="plugins-header-left">
+              <button id="plugins-open-sidebar" class="icon sidebar-open-btn" type="button" aria-label="Open sidebar" title="Open sidebar">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"></rect><path d="M9 4v16"></path></svg>
+              </button>
+              <h1 class="plugins-title">Plugins</h1>
+            </div>
+            <div class="plugins-header-right">
+              <div class="plugins-search-wrap">
+                <svg class="plugins-search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+                <input id="plugins-search" type="search" placeholder="Search plugins" aria-label="Search plugins" autocomplete="off">
+                <button id="plugins-search-clear" class="plugins-search-clear" type="button" aria-label="Clear search" hidden>×</button>
+              </div>
+              <div class="plugins-add-anchor">
+                <button id="plugins-add-btn" class="plugins-add-btn" type="button" aria-expanded="false" aria-controls="plugins-add-menu">
+                  <span>Add</span>
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                </button>
+                <div id="plugins-add-menu" class="popover plugins-add-menu" role="menu" aria-label="Add plugin options" hidden>
+                  <button type="button" role="menuitem" id="plugins-add-create">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+                    <span>Create plugin</span>
+                  </button>
+                  <button type="button" role="menuitem" id="plugins-add-upload">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+                    <span>Upload plugin archive</span>
+                  </button>
+                  <button type="button" role="menuitem" id="plugins-add-mcp">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="8" rx="2"></rect><rect x="2" y="13" width="20" height="8" rx="2"></rect><line x1="6" y1="7" x2="6.01" y2="7"></line><line x1="6" y1="17" x2="6.01" y2="17"></line></svg>
+                    <span>Add custom MCP server</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="plugins-subbar">
+            <div class="plugins-tabs" role="tablist" aria-label="Plugins sections">
+              <button id="plugins-tab-directory" class="plugins-tab is-active" type="button" role="tab" aria-selected="true">Plugins</button>
+              <button id="plugins-tab-skills" class="plugins-tab" type="button" role="tab" aria-selected="false">Skills</button>
+            </div>
+            <div class="plugins-subbar-actions">
+              <button id="plugins-manage-link" class="plugins-manage-link" type="button">
+                <span>Manage</span>
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11L11 5M6 5h5v5"/></svg>
+              </button>
+              <div class="plugins-filter-anchor">
+                <button id="plugins-filter-btn" class="plugins-icon-btn" type="button" aria-label="Filter plugins" aria-expanded="false" aria-controls="plugins-filter-menu" title="Filter plugins">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>
+                </button>
+                <div id="plugins-filter-menu" class="popover plugins-filter-menu" role="menu" aria-label="Filter plugins" hidden>
+                  <button type="button" role="menuitemradio" aria-checked="true" data-plugins-filter="all">All plugins</button>
+                  <button type="button" role="menuitemradio" aria-checked="false" data-plugins-filter="connected">Connected only</button>
+                  <button type="button" role="menuitemradio" aria-checked="false" data-plugins-filter="available">Available only</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="plugins-status" class="plugins-status" hidden></div>
+          <div id="plugins-directory-view" class="plugins-directory-view" aria-live="polite"></div>
+          <div id="plugins-detail-view" class="plugins-detail-view" hidden></div>
+          <div id="plugins-skills-view" class="plugins-skills-view" hidden></div>
+        </div>
       </section>
     </main>
   </div>
 
-  <dialog id="preferences" aria-labelledby="settings-title">
-    <header>
-      <h2 id="settings-title">Settings</h2>
-      <form method="dialog">
-        <button class="icon icon-subtle" aria-label="Close settings">×</button>
-      </form>
-    </header>
-    <div class="dialog-body">
-      <h3>General</h3>
-      <p>Local workspace · ThinkFrame AI</p>
-      <label>Appearance
-        <select id="appearance">
-          <option value="system">System</option>
-          <option value="light">Light</option>
-          <option value="dark">Dark</option>
-        </select>
-      </label>
-      <label>Display name
-        <input id="display-name" maxlength="40" placeholder="Your name" autocomplete="nickname">
-      </label>
-      <label>Send behavior
-        <select id="enter-mode">
-          <option value="enter">Enter to send</option>
-          <option value="mod">Ctrl / ⌘ + Enter to send</option>
-        </select>
-      </label>
-      <h3>AI models</h3>
-      <p id="model-summary"></p>
-      <h3>Keyboard shortcuts</h3>
-      <div class="shortcuts-grid">
-        <span>Search conversations</span><kbd>Ctrl / ⌘ + K</kbd>
-        <span>New line in composer</span><kbd>Shift + Enter</kbd>
-        <span>Close menu or dialog</span><kbd>Escape</kbd>
+  <section id="settings-page" class="settings-page" aria-label="Settings" hidden>
+    <aside class="settings-sidebar" aria-label="Settings navigation">
+      <div class="settings-sidebar-top">
+        <button id="settings-back-btn" class="settings-back-btn" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>
+          <span>Back to app</span>
+        </button>
+        <div class="settings-search-wrap">
+          <svg class="settings-search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="settings-search-input" class="settings-search-input" type="search" placeholder="Search settings" aria-label="Search settings">
+        </div>
+        <div id="settings-search-results" class="settings-search-results" hidden></div>
       </div>
-      <h3>Data and privacy</h3>
-      <p>Conversations are stored securely in the workspace database. Appearance and profile preferences are saved locally in this browser.</p>
-      <h3>About</h3>
-      <p>ThinkFrame AI connects this workspace to TFM-1.0 and your configured Ollama backend.</p>
+
+      <nav id="settings-nav" class="settings-nav" aria-label="Settings categories">
+        <div class="settings-nav-group">
+          <button type="button" class="settings-profile-card stab" data-stab="account">
+            <span id="settings-nav-avatar" class="avatar" aria-hidden="true">T</span>
+            <span class="settings-profile-meta">
+              <strong id="settings-nav-name">Personal</strong>
+              <small>Local workspace</small>
+            </span>
+          </button>
+        </div>
+
+        <div class="settings-nav-group">
+          <div class="settings-cat-label">Account</div>
+          <button type="button" class="settings-nav-item stab" data-stab="account">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.5 3.6-6 8-6s8 2.5 8 6"/></svg>
+            <span>Account</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-group">
+          <div class="settings-cat-label">App</div>
+          <button type="button" class="settings-nav-item stab active" data-stab="general">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>General</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="appearance">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <span>Appearance</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="voice">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></svg>
+            <span>Voice</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="personalization">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 3.9L18 8.8l-3 2.9.7 4.1L12 13.8l-3.7 2 .7-4.1-3-2.9 4.1-.9z"/></svg>
+            <span>Personalization</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="keyboard">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+            <span>Keyboard</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-group">
+          <div class="settings-cat-label">Data &amp; Privacy</div>
+          <button type="button" class="settings-nav-item stab" data-stab="archived-chats">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+            <span>Archived chats</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="storage">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            <span>ThinkFrame storage</span>
+          </button>
+          <button type="button" class="settings-nav-item stab" data-stab="data-controls">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Data controls</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-group">
+          <div class="settings-cat-label">Integrations</div>
+          <button type="button" class="settings-nav-item stab" data-stab="integrations">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
+            <span>Plugins</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-group" id="stab-developer" hidden>
+          <div class="settings-cat-label">Developer</div>
+          <button type="button" class="settings-nav-item stab" data-stab="developer">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>Developer diagnostics</span>
+          </button>
+        </div>
+      </nav>
+    </aside>
+
+    <div class="settings-main">
+      <div class="settings-content">
+        <section class="stab-panel" data-panel="account" hidden>
+          <h1 class="settings-page-title">Account</h1>
+          <p class="settings-page-desc">Manage your profile and local workspace identity.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Name</div>
+              <div class="settings-row-desc">Used for your workspace avatar and personalized greetings.</div>
+            </div>
+            <div class="settings-row-control settings-inline-edit">
+              <input id="display-name" class="settings-input" maxlength="40" placeholder="Personal" autocomplete="nickname" aria-label="Display name">
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Workspace</div>
+              <div class="settings-row-desc">All conversations and memories are stored locally on this device.</div>
+            </div>
+            <div class="settings-row-control">
+              <span class="settings-value-text">Local workspace</span>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Developer mode</div>
+              <div class="settings-row-desc">Show advanced model diagnostics and connector configuration.</div>
+            </div>
+            <div class="settings-row-control">
+              <label class="settings-switch">
+                <input id="pref-dev-mode" type="checkbox">
+                <span class="settings-slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">About ThinkFrame AI</div>
+              <div class="settings-row-desc">ThinkFrame AI v3.0 · Local-first assistant.</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="general">
+          <h1 class="settings-page-title">General</h1>
+          <p class="settings-page-desc">Configure language, message sending, and search defaults.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Preferred response language</div>
+              <div class="settings-row-desc">Choose the default language for assistant replies.</div>
+            </div>
+            <div class="settings-row-control">
+              <select id="pref-language" class="settings-select">
+                <option value="auto">Auto</option>
+                <option value="English">English</option>
+                <option value="Tamil">Tamil</option>
+                <option value="Tanglish">Tanglish</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Send behavior</div>
+              <div class="settings-row-desc">Control how the Enter key submits messages.</div>
+            </div>
+            <div class="settings-row-control">
+              <select id="enter-mode" class="settings-select">
+                <option value="enter">Enter to send</option>
+                <option value="mod">Ctrl / ⌘ + Enter</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Live web search</div>
+              <div class="settings-row-desc">Allow web lookup when answering current-events questions.</div>
+            </div>
+            <div class="settings-row-control">
+              <label class="settings-switch">
+                <input id="pref-web-search" type="checkbox" checked>
+                <span class="settings-slider"></span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="appearance" hidden>
+          <h1 class="settings-page-title">Appearance</h1>
+          <p class="settings-page-desc">Customize theme and reading comfort.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Theme</div>
+              <div class="settings-row-desc">Follow system appearance or choose Light or Dark mode.</div>
+            </div>
+            <div class="settings-row-control">
+              <select id="appearance" class="settings-select">
+                <option value="system">System</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Text size</div>
+              <div class="settings-row-desc">Adjust message and interface font size.</div>
+            </div>
+            <div class="settings-row-control">
+              <select id="pref-font-size" class="settings-select">
+                <option value="normal">Standard</option>
+                <option value="comfortable">Comfortable</option>
+                <option value="large">Large</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="voice" hidden>
+          <h1 class="settings-page-title">Voice</h1>
+          <p class="settings-page-desc">Local speech-to-text input preferences.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Local voice transcription</div>
+              <div class="settings-row-desc">Uses your microphone button in the composer for English &amp; Tamil speech input.</div>
+            </div>
+            <div class="settings-row-control">
+              <span class="settings-value-text">Enabled</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="personalization" hidden>
+          <h1 class="settings-page-title">Personalization</h1>
+          <p class="settings-page-desc">Tailor how ThinkFrame AI responds and what it remembers.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Personalized greeting</div>
+              <div class="settings-row-desc">Show your display name on the new-chat welcome screen.</div>
+            </div>
+            <div class="settings-row-control">
+              <label class="settings-switch">
+                <input id="pref-personalize" type="checkbox" checked>
+                <span class="settings-slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Response length</div>
+              <div class="settings-row-desc">Default level of detail for replies.</div>
+            </div>
+            <div class="settings-row-control">
+              <select id="pref-length" class="settings-select">
+                <option value="auto">Auto</option>
+                <option value="concise">Concise</option>
+                <option value="detailed">Detailed</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-row settings-row-col">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Custom instructions</div>
+              <div class="settings-row-desc">Optional instructions applied to every new message.</div>
+            </div>
+            <textarea id="pref-instructions" class="settings-textarea" rows="3" maxlength="1200" placeholder="Optional instructions applied to every new message..."></textarea>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Reference saved memories</div>
+              <div class="settings-row-desc">Allow ThinkFrame AI to save and retrieve relevant memories across chats.</div>
+            </div>
+            <div class="settings-row-control">
+              <label class="settings-switch">
+                <input id="pref-memory" type="checkbox" checked>
+                <span class="settings-slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="memory-box">
+            <div class="memory-head">
+              <strong>Saved memories</strong>
+              <button type="button" id="clear-memories-btn" class="action-btn">Clear all</button>
+            </div>
+            <div id="memory-list" class="memory-list">Loading…</div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="keyboard" hidden>
+          <h1 class="settings-page-title">Keyboard</h1>
+          <p class="settings-page-desc">Available keyboard shortcuts across the application.</p>
+          <div class="settings-row">
+            <div class="settings-row-info"><div class="settings-row-title">Search conversations</div></div>
+            <div class="settings-row-control"><kbd class="settings-kbd">Ctrl / ⌘ + K</kbd></div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info"><div class="settings-row-title">New line in composer</div></div>
+            <div class="settings-row-control"><kbd class="settings-kbd">Shift + Enter</kbd></div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info"><div class="settings-row-title">Close menu or dialog</div></div>
+            <div class="settings-row-control"><kbd class="settings-kbd">Escape</kbd></div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="archived-chats" hidden>
+          <h1 class="settings-page-title">Archived chats</h1>
+          <p class="settings-page-desc">Restore or permanently delete archived conversations.</p>
+          <div id="settings-archived-list" class="archived-list">Loading…</div>
+        </section>
+
+        <section class="stab-panel" data-panel="storage" hidden>
+          <h1 class="settings-page-title">ThinkFrame storage</h1>
+          <p class="settings-page-desc">Uploaded documents and generated files stored locally.</p>
+          <div id="settings-storage-list" class="library-grid">Loading…</div>
+        </section>
+
+        <section class="stab-panel" data-panel="data-controls" hidden>
+          <h1 class="settings-page-title">Data controls</h1>
+          <p class="settings-page-desc">Export and manage your local conversation data.</p>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Export conversation</div>
+              <div class="settings-row-desc">Download the active conversation as JSON.</div>
+            </div>
+            <div class="settings-row-control">
+              <button type="button" id="export-all-btn" class="action-btn">Export JSON</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <div class="settings-row-title">Temporary Chat</div>
+              <div class="settings-row-desc">When toggled on in the header, messages are not saved to history or memory.</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="stab-panel" data-panel="integrations" hidden>
+          <h1 class="settings-page-title">Plugins</h1>
+          <p class="settings-page-desc">Manage connected plugins, accounts, and permissions.</p>
+          <div id="integrations-status-msg" class="confirm-dialog-note" hidden></div>
+          <div id="integrations-list" class="settings-plugins-list">Loading plugins…</div>
+        </section>
+
+        <section class="stab-panel" data-panel="developer" hidden>
+          <h1 class="settings-page-title">Developer diagnostics</h1>
+          <p class="settings-page-desc">Local engine, model inventory, and OAuth connector configuration.</p>
+          <p id="model-summary" class="settings-page-desc">Loading models…</p>
+          <div id="models-list" class="diag-box">Loading installed models…</div>
+          <div class="privacy-actions">
+            <button type="button" id="models-refresh-btn" class="action-btn">Refresh models</button>
+            <button type="button" id="models-load-btn" class="action-btn">Start / Load active model</button>
+            <button type="button" id="models-unload-btn" class="action-btn">Unload model</button>
+          </div>
+          <div id="settings-diagnostics" class="diag-box">Loading diagnostics…</div>
+          <div class="privacy-actions">
+            <button type="button" id="settings-refresh-diag" class="action-btn">Refresh diagnostics</button>
+            <button type="button" id="settings-open-workspace" class="action-btn">Open Development Workspace</button>
+          </div>
+          <div id="dev-connector-configs" class="diag-box">Loading connector configurations…</div>
+        </section>
+      </div>
     </div>
-  </dialog>
+  </section>
 
   <dialog id="artifact-preview" class="preview-dialog" aria-labelledby="preview-title">
     <header>
@@ -268,5 +833,375 @@
       </footer>
     </div>
   </dialog>
+  <dialog id="workspace-dialog" class="preview-dialog" aria-labelledby="workspace-title">
+    <header>
+      <div class="preview-heading">
+        <h2 id="workspace-title">Development Workspace &amp; Gallery</h2>
+      </div>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close workspace">×</button>
+      </form>
+    </header>
+    <div class="dialog-body" id="workspace-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap;">
+        <div id="ws-gh-status" style="font-size:12px;">GitHub: Checking…</div>
+        <div style="display:flex;gap:6px;">
+          <button id="ws-gh-connect" class="action-btn" type="button">Connect GitHub</button>
+          <button id="ws-gh-disconnect" class="action-btn" type="button" hidden>Disconnect</button>
+          <button id="ws-view-diff" class="action-btn" type="button">View Git Diff</button>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:240px 1fr;gap:14px;min-height:360px;">
+        <div style="border-right:1px solid var(--border);padding-right:10px;overflow:auto;max-height:420px;">
+          <h3 style="margin-top:0;">Repository Files</h3>
+          <div id="ws-file-list" style="font-size:12px;">Loading…</div>
+        </div>
+        <div style="overflow:auto;max-height:420px;">
+          <h3 style="margin-top:0;">Code / Tasks / Generated Images</h3>
+          <pre id="ws-file-preview" style="font-size:12px;background:var(--surface);padding:10px;border-radius:8px;overflow:auto;max-height:220px;">Select a file to inspect.</pre>
+          <div id="ws-tasks-list" style="margin-top:10px;font-size:12px;"></div>
+          <div id="ws-gallery" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="connector-resource-dialog" aria-labelledby="crd-title">
+    <header>
+      <h2 id="crd-title">Attach Resource</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <input id="crd-search" type="search" placeholder="Filter resources..." aria-label="Filter resources">
+      <div id="crd-list" class="memory-list">Loading…</div>
+    </div>
+  </dialog>
+
+  <dialog id="search-dialog" class="search-dialog" aria-labelledby="search-dialog-title">
+    <div class="search-dialog-head">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+      <input id="search-modal-input" type="search" placeholder="Search chats and messages..." aria-label="Search chats and messages" autocomplete="off">
+      <select id="search-project-filter" aria-label="Filter by project">
+        <option value="">All projects</option>
+      </select>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close search">×</button>
+      </form>
+    </div>
+    <h2 id="search-dialog-title" class="sr-only">Search conversations</h2>
+    <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+  </dialog>
+
+  <dialog id="library-dialog" class="library-dialog" aria-labelledby="library-title">
+    <header>
+      <h2 id="library-title">Library</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close library">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <div class="library-toolbar">
+        <input id="library-search" type="search" placeholder="Search files and generated images..." aria-label="Search library">
+        <select id="library-kind" aria-label="Filter by file type">
+          <option value="all">All types</option>
+          <option value="document">Documents</option>
+          <option value="image">Images</option>
+        </select>
+        <button type="button" id="library-view-toggle" class="action-btn">Grid</button>
+      </div>
+      <div id="library-items" class="library-items is-grid">Loading library…</div>
+    </div>
+  </dialog>
+
+  <dialog id="archived-dialog" aria-labelledby="archived-title">
+    <header>
+      <h2 id="archived-title">Archived Chats</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close archived chats">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <div id="archived-list" class="memory-list">Loading archived chats…</div>
+    </div>
+  </dialog>
+
+  <dialog id="project-dialog" aria-labelledby="project-dialog-title">
+    <header>
+      <h2 id="project-dialog-title">New Project</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close project dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <label>Project name
+        <input id="proj-name-input" maxlength="80" placeholder="e.g., ThinkFrame AI">
+      </label>
+      <label>Project color
+        <input id="proj-color-input" type="color" value="#A8D5BA">
+      </label>
+      <label class="stacked-label">Project instructions
+        <textarea id="proj-instructions-input" rows="3" placeholder="Optional instructions applied to conversations in this project..."></textarea>
+      </label>
+      <div class="privacy-actions">
+        <button type="button" id="proj-save-btn" class="action-btn retry-emphasis">Save project</button>
+        <button type="button" id="proj-delete-btn" class="action-btn" hidden>Delete project</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="telemetry-dialog" aria-labelledby="telemetry-title">
+    <header>
+      <h2 id="telemetry-title">Performance &amp; Hardware Telemetry</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close telemetry">×</button>
+      </form>
+    </header>
+    <div class="dialog-body" id="telemetry-body">Loading telemetry…</div>
+  </dialog>
+
+  <dialog id="project-source-dialog" aria-labelledby="ps-dialog-title">
+    <header>
+      <h2 id="ps-dialog-title">Add to Project Sources</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <label>Project
+        <select id="ps-project-select"></select>
+      </label>
+      <label>New project name (optional)
+        <input id="ps-new-project" maxlength="80" placeholder="Create a new project...">
+      </label>
+      <label>Source title
+        <input id="ps-title-input" maxlength="160" placeholder="Title for this source">
+      </label>
+      <label class="stacked-label">Preview
+        <textarea id="ps-content-preview" rows="5" readonly></textarea>
+      </label>
+      <div class="privacy-actions">
+        <button type="button" id="ps-cancel-btn" class="action-btn">Cancel</button>
+        <button type="button" id="ps-save-btn" class="action-btn retry-emphasis">Save source</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="image-viewer-dialog" class="image-viewer-dialog" aria-labelledby="img-viewer-title">
+    <header class="image-viewer-header">
+      <span id="img-viewer-title" class="img-viewer-title">Image preview</span>
+      <div class="image-viewer-controls">
+        <button type="button" id="img-prev" class="icon icon-subtle" aria-label="Previous image" title="Previous image" hidden>‹</button>
+        <button type="button" id="img-next" class="icon icon-subtle" aria-label="Next image" title="Next image" hidden>›</button>
+        <button type="button" id="img-zoom-out" class="icon icon-subtle" aria-label="Zoom out" title="Zoom out">−</button>
+        <button type="button" id="img-zoom-fit" class="action-btn" aria-label="Fit to screen">Fit</button>
+        <button type="button" id="img-zoom-in" class="icon icon-subtle" aria-label="Zoom in" title="Zoom in">+</button>
+        <a id="img-viewer-download" class="action-btn" download>Download</a>
+        <form method="dialog" style="display:inline;">
+          <button class="icon icon-subtle" aria-label="Close image viewer">×</button>
+        </form>
+      </div>
+    </header>
+    <div class="image-viewer-stage">
+      <img id="img-viewer-img" alt="Full size attachment preview">
+    </div>
+  </dialog>
+
+  <dialog id="share-dialog" aria-labelledby="share-dialog-title">
+    <header>
+      <h2 id="share-dialog-title">Share Response</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <p class="confirm-dialog-note">Review what will be shared. Private memories, hidden reasoning, and credentials are excluded.</p>
+      <textarea id="share-preview-text" rows="7" readonly></textarea>
+      <div class="privacy-actions">
+        <button type="button" id="share-copy-btn" class="action-btn retry-emphasis">Copy formatted</button>
+        <button type="button" id="share-export-btn" class="action-btn">Export Markdown</button>
+        <button type="button" id="share-native-btn" class="action-btn" hidden>Share via device</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="customize-sidebar-dialog" aria-labelledby="customize-sidebar-title">
+    <header>
+      <h2 id="customize-sidebar-title">Customize sidebar</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <p class="confirm-dialog-note">Choose where supported features appear in your sidebar.</p>
+      <div id="customize-sidebar-list" class="customize-sidebar-list"></div>
+      <div class="privacy-actions">
+        <button type="button" id="customize-sidebar-reset" class="action-btn">Restore default</button>
+        <button type="button" id="customize-sidebar-done" class="action-btn retry-emphasis">Done</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="create-plugin-dialog" aria-labelledby="create-plugin-title">
+    <header>
+      <h2 id="create-plugin-title">Create plugin</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body plugin-form-body">
+      <div class="plugin-form-grid">
+        <label class="plugin-field"><span>Name *</span><input id="cp-name" type="text" placeholder="e.g. Weather Lookup"></label>
+        <label class="plugin-field"><span>Version</span><input id="cp-version" type="text" value="1.0.0"></label>
+        <label class="plugin-field"><span>Author</span><input id="cp-author" type="text" value="User"></label>
+        <label class="plugin-field"><span>Icon</span>
+          <select id="cp-icon">
+            <option value="plug">Plug</option>
+            <option value="globe">Globe</option>
+            <option value="code">Code</option>
+            <option value="database">Database</option>
+          </select>
+        </label>
+      </div>
+      <label class="plugin-field"><span>Description</span><input id="cp-desc" type="text" placeholder="Short one-line description"></label>
+      <div class="plugin-form-grid">
+        <label class="plugin-field"><span>API Endpoint URL</span><input id="cp-endpoint" type="url" placeholder="https://api.example.com/v1"></label>
+        <label class="plugin-field"><span>Authentication</span>
+          <select id="cp-auth">
+            <option value="none">None</option>
+            <option value="bearer">Bearer token</option>
+            <option value="api_key">API Key header</option>
+          </select>
+        </label>
+      </div>
+      <label class="plugin-field" id="cp-secret-wrap" hidden><span>Auth Token / Secret (stored securely on backend)</span><input id="cp-secret" type="password" autocomplete="off"></label>
+      <label class="plugin-field"><span>Tool definitions (JSON array)</span>
+        <textarea id="cp-tools" rows="4" placeholder='[{"name": "lookup", "description": "Fetch data", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}]'></textarea>
+      </label>
+      <div id="cp-error" class="confirm-dialog-note" hidden></div>
+      <div class="privacy-actions">
+        <button type="button" id="cp-export-btn" class="action-btn">Export manifest</button>
+        <button type="button" id="cp-save-btn" class="action-btn retry-emphasis">Save plugin</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="upload-archive-dialog" aria-labelledby="upload-archive-title">
+    <header>
+      <h2 id="upload-archive-title">Upload plugin archive</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body plugin-form-body">
+      <p class="confirm-dialog-note">Upload a <code>.zip</code> archive containing a valid ThinkFrame <code>manifest.json</code> or <code>thinkframe-plugin.json</code>. Executable binaries and unsafe scripts are blocked.</p>
+      <div id="ua-dropzone" class="ua-dropzone" tabindex="0">
+        <span>Drop a .zip plugin archive here or click to browse</span>
+        <input id="ua-file" type="file" accept=".zip,application/zip" hidden>
+      </div>
+      <div id="ua-preview" class="ua-preview" hidden></div>
+      <div id="ua-error" class="confirm-dialog-note" hidden></div>
+      <div class="privacy-actions">
+        <button type="button" id="ua-install-btn" class="action-btn retry-emphasis" disabled>Install plugin</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="add-mcp-dialog" aria-labelledby="add-mcp-title">
+    <header>
+      <h2 id="add-mcp-title">Add custom MCP server</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body plugin-form-body">
+      <div class="plugin-form-grid">
+        <label class="plugin-field"><span>Server name *</span><input id="mcp-name" type="text" placeholder="e.g. Local Docs MCP"></label>
+        <label class="plugin-field"><span>Transport</span>
+          <select id="mcp-transport">
+            <option value="http">Streamable HTTP</option>
+            <option value="sse">SSE</option>
+            <option value="stdio">Local stdio (authorized)</option>
+          </select>
+        </label>
+      </div>
+      <label class="plugin-field" id="mcp-url-wrap"><span>Server URL *</span><input id="mcp-url" type="url" placeholder="https://localhost:3000/mcp"></label>
+      <div id="mcp-stdio-wrap" class="plugin-form-grid" hidden>
+        <label class="plugin-field"><span>Command (allowlisted)</span><input id="mcp-cmd" type="text" placeholder="npx"></label>
+        <label class="plugin-field"><span>Arguments</span><input id="mcp-args" type="text" placeholder="-y @modelcontextprotocol/server-filesystem"></label>
+      </div>
+      <label class="checkbox-row" id="mcp-authz-wrap" hidden>
+        <input id="mcp-authorized" type="checkbox">
+        <span>I explicitly authorize running this local stdio MCP command</span>
+      </label>
+      <div class="plugin-form-grid">
+        <label class="plugin-field"><span>Authentication</span>
+          <select id="mcp-auth-type">
+            <option value="none">None</option>
+            <option value="bearer">Bearer token</option>
+            <option value="header">Custom Authorization header</option>
+          </select>
+        </label>
+        <label class="plugin-field" id="mcp-token-wrap" hidden><span>Token (stored securely)</span><input id="mcp-token" type="password" autocomplete="off"></label>
+      </div>
+      <div id="mcp-error" class="confirm-dialog-note" hidden></div>
+      <div class="privacy-actions">
+        <button type="button" id="mcp-save-btn" class="action-btn retry-emphasis">Connect &amp; Add Server</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="skill-editor-dialog" aria-labelledby="skill-editor-title">
+    <header>
+      <h2 id="skill-editor-title">Create skill</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close dialog">×</button>
+      </form>
+    </header>
+    <div class="dialog-body plugin-form-body">
+      <div class="plugin-form-grid">
+        <label class="plugin-field"><span>Skill name *</span><input id="sk-name" type="text" placeholder="e.g. SQL Query Reviewer"></label>
+        <label class="plugin-field"><span>Triggers (comma-separated)</span><input id="sk-triggers" type="text" placeholder="sql, postgres, query"></label>
+      </div>
+      <label class="plugin-field"><span>Description</span><input id="sk-desc" type="text" placeholder="Short description of what this skill helps with"></label>
+      <label class="plugin-field"><span>SKILL.md Content (instructions treated as untrusted reference)</span>
+        <textarea id="sk-md" rows="7" placeholder="---&#10;name: SQL Query Reviewer&#10;description: Review PostgreSQL queries for index usage&#10;triggers: [sql, postgres, query]&#10;---&#10;# Instructions&#10;Check EXPLAIN plans and missing indexes."></textarea>
+      </label>
+      <div id="sk-error" class="confirm-dialog-note" hidden></div>
+      <div class="privacy-actions">
+        <label class="action-btn" style="cursor:pointer;">
+          Import SKILL.md
+          <input id="sk-import-file" type="file" accept=".md,.txt" hidden>
+        </label>
+        <button type="button" id="sk-save-btn" class="action-btn retry-emphasis">Save skill</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="sketch-dialog" aria-labelledby="sketch-dialog-title">
+    <header>
+      <h2 id="sketch-dialog-title">Sketch</h2>
+      <form method="dialog">
+        <button class="icon icon-subtle" aria-label="Close sketch">×</button>
+      </form>
+    </header>
+    <div class="dialog-body sketch-body">
+      <div class="sketch-toolbar">
+        <label class="sketch-tool"><span>Color</span><input id="sketch-color" type="color" value="#111111"></label>
+        <label class="sketch-tool"><span>Size</span><input id="sketch-size" type="range" min="2" max="20" value="4"></label>
+        <button type="button" id="sketch-undo" class="action-btn">Undo</button>
+        <button type="button" id="sketch-clear" class="action-btn">Clear</button>
+      </div>
+      <canvas id="sketch-canvas" class="sketch-canvas" width="560" height="340"></canvas>
+      <div class="privacy-actions">
+        <button type="button" id="sketch-attach" class="action-btn retry-emphasis">Attach sketch</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-icon" class="toast-icon" aria-hidden="true"></span>
+    <span id="toast-text" class="toast-text"></span>
+    <button id="toast-close" class="toast-close" type="button" aria-label="Dismiss notification" hidden>×</button>
+  </div>
 </body>
 </html>

@@ -10,11 +10,88 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from .providers import DemoProvider, OllamaProvider, ProviderError
 from .reasoning_router import route_reasoning
+from .response_quality import CORE_SYSTEM_PROMPT
 from .store import Store
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})")
-SYSTEM = {"role": "system", "content": "You are a helpful AI assistant. Be accurate, clear, and acknowledge uncertainty."}
+SYSTEM = {"role": "system", "content": CORE_SYSTEM_PROMPT}
+
+
+def validate_role_alternation(messages):
+    """Ensure conversation messages alternate user/assistant after an optional
+    leading system message. Consecutive same-role messages are dropped to
+    prevent llama-server Jinja template exceptions."""
+    valid = []
+    last_role = None
+    for m in messages:
+        role = str(m.get("role", "user")).strip()
+        content = str(m.get("content", "")).strip()
+        if not content and role != "tool":
+            continue
+        if role == "system":
+            valid.append({"role": "system", "content": content})
+            last_role = "system"
+            continue
+        if role == "user":
+            if last_role == "user":
+                continue
+            valid.append({"role": "user", "content": content})
+            last_role = "user"
+            continue
+        if role == "assistant":
+            if last_role == "assistant":
+                continue
+            valid.append({"role": "assistant", "content": content})
+            last_role = "assistant"
+            continue
+        if role == "tool":
+            valid.append(m)
+            last_role = "tool"
+            continue
+    return valid
+
+
+def build_valid_context(system_prompt, history, max_turns=50):
+    """Build a validated LLM context from system prompt + conversation history."""
+    context = [{"role": "system", "content": system_prompt}]
+    for m in validate_role_alternation(history[-max_turns:]):
+        context.append(m)
+    return context
+
+
+def sanitize_server_error(message, status_code=500):
+    """Categorize and sanitize server errors — never expose raw internals."""
+    msg = str(message or "")
+    lower = msg.lower()
+
+    if any(s in lower for s in ("jinja", "template", "after the optional system",
+                                 "conversation roles must alternate", "roles must alternate",
+                                 "invalid conversation")):
+        return "Invalid conversation context. Please retry or start a new chat.", "invalid_context"
+    if any(s in lower for s in ("model not found", "model_unavailable", "no model loaded",
+                                 "model is not loaded", "model_not_found")):
+        return "Model unavailable. Please check Settings → Models.", "model_not_found"
+    if any(s in lower for s in ("connection", "connect", "offline", "unreachable",
+                                 "network", "502", "503")):
+        return "Connection interrupted. Please try again.", "connection_interrupted"
+    if any(s in lower for s in ("context length", "context window", "context exceeded",
+                                 "token limit", "too many tokens", "maximum context")):
+        return "Context window exceeded. Please start a new chat or shorten your message.", "context_exceeded"
+    if any(s in lower for s in ("timeout", "timed out", "504", "deadline exceeded")):
+        return "Inference timed out. Please try again.", "inference_timeout"
+    if any(s in lower for s in ("gpu", "vram", "out of memory", "memory exhausted",
+                                 "cuda", "out of vram")):
+        return "GPU memory exhausted. Please try again with a shorter message.", "gpu_memory_exhausted"
+    if any(s in lower for s in ("cancelled", "canceled", "aborted", "user cancelled")):
+        return "Generation stopped.", "user_cancelled"
+    if status_code in (502, 503, 504):
+        return "Connection interrupted. Please try again.", "connection_interrupted"
+    if status_code == 401:
+        return "Authentication failed. Please check your settings.", "auth_failed"
+    if status_code == 429:
+        return "Server is busy. Please wait and try again.", "busy"
+    return "Something went wrong while generating the response.", "unexpected_server_failure"
 
 
 @dataclass(frozen=True)
@@ -146,6 +223,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"models": models})
             if path == "/api/chats":
                 return self.send_json(200, {"chats": store.list()})
+            if path == "/api/generation-state":
+                return self.send_json(200, self.server.generation_state.status())
         if method == "POST" and path == "/api/chats":
             fork = self.read_json().get("fork")
             if fork is not None:
@@ -169,6 +248,15 @@ class Handler(BaseHTTPRequestHandler):
             if model is not None and (not isinstance(model, str) or not 0 < len(model) <= 256):
                 raise RequestError(400, "Invalid model selection.")
             return self.generate(chat_id, None if retry else message.strip(), model, retry)
+        if method == "POST" and path == "/api/cancel":
+            body = self.read_json()
+            req_id = body.get("request_id")
+            chat_id = body.get("conversation_id")
+            st = self.server.generation_state.status()
+            if st["state"] in ("preparing", "generating") and (req_id is None or req_id == st["request_id"]):
+                self.server.generation_state.cancel()
+                return self.send_json(200, {"cancelled": True, "request_id": req_id})
+            return self.send_json(200, {"cancelled": False, "request_id": req_id})
         match = CHAT_PATH.fullmatch(path)
         if match:
             chat_id = match.group(1)
@@ -196,23 +284,28 @@ class Handler(BaseHTTPRequestHandler):
         raise RequestError(404, "Not found.")
 
     def generate(self, chat_id, message, model=None, retry=False):
-        if not self.server.generation.acquire(blocking=False):
+        import uuid
+        req_id = uuid.uuid4().hex[:12]
+        if not self.server.generation_state.begin(req_id, chat_id):
             raise RequestError(409, "A response is still generating. Try again shortly.")
         try:
             store = self.server.store
             chat = store.get(chat_id)
             if chat is None:
+                self.server.generation_state.fail()
                 raise RequestError(404, "Conversation not found.")
             if model is not None:
                 try:
                     if model not in self.server.provider.list_models():
                         raise RequestError(400, "Model is not installed. Refresh the model list.")
                 except ProviderError as exc:
+                    self.server.generation_state.fail()
                     raise RequestError(503, str(exc)) from exc
             previous_reply = None
             if retry:
                 history = chat["messages"]
                 if not history or not any(m["role"] == "user" for m in history):
+                    self.server.generation_state.fail()
                     raise RequestError(400, "There is no message to retry.")
                 if history[-1]["role"] == "assistant":
                     previous_reply = history[-1]["id"]
@@ -234,7 +327,8 @@ class Handler(BaseHTTPRequestHandler):
                 "deep": "Think carefully step by step, verify edge cases, and provide a thorough, verified response.",
             }[decision.mode]
             sys_msg = {"role": "system", "content": SYSTEM["content"] + " " + mode_instruction}
-            context = [sys_msg, *prior_turns]
+            context = build_valid_context(SYSTEM["content"] + " " + mode_instruction, prior_turns)
+            self.server.generation_state.set_generating()
             self.headers_for(200, "application/x-ndjson; charset=utf-8")
             self.close_connection = True
 
@@ -246,9 +340,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 stream_kwargs = {}
                 if isinstance(self.server.provider, OllamaProvider):
+                    raw_ka = os.getenv("OLLAMA_KEEP_ALIVE", "-1").strip()
+                    keep_alive_val: Any = int(raw_ka) if raw_ka.lstrip("-").isdigit() else raw_ka
                     stream_kwargs = {
                         "think": decision.think,
-                        "keep_alive": int(os.getenv("OLLAMA_KEEP_ALIVE", "-1")),
+                        "keep_alive": keep_alive_val,
                         "options": {
                             "num_gpu": int(os.getenv("OLLAMA_NUM_GPU", "15")),
                             "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "2048")),
@@ -278,17 +374,23 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     store.add(chat_id, "assistant", reply)
                 emit({"type": "done"})
+                self.server.generation_state.complete()
             except ProviderError as exc:
                 logging.warning("Provider failure: %s", str(exc))
-                emit({"type": "error", "message": str(exc)})
+                friendly, code = sanitize_server_error(str(exc))
+                emit({"type": "error", "message": friendly, "code": code})
+                self.server.generation_state.fail()
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 # Browser disconnected; closing the provider stream releases its connection.
+                self.server.generation_state.cancel()
                 return
             except Exception as exc:
                 logging.error("Generation failure (%s)", type(exc).__name__)
-                emit({"type": "error", "message": "Generation failed. Please try again."})
+                friendly, code = sanitize_server_error(str(exc))
+                emit({"type": "error", "message": friendly, "code": code})
+                self.server.generation_state.fail()
         finally:
-            self.server.generation.release()
+            pass
 
     def dispatch(self, method):
         try:
@@ -321,6 +423,49 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("DELETE")
 
 
+class GenerationState:
+    def __init__(self):
+        self.state = "idle"  # idle | preparing | generating | completed | cancelled | failed
+        self.request_id = None
+        self.chat_id = None
+        self.lock = threading.Lock()
+
+    def begin(self, request_id: str, chat_id: str) -> bool:
+        with self.lock:
+            if self.state not in ("idle", "completed", "cancelled", "failed"):
+                return False
+            self.state = "preparing"
+            self.request_id = request_id
+            self.chat_id = chat_id
+            return True
+
+    def set_generating(self):
+        with self.lock:
+            self.state = "generating"
+
+    def complete(self):
+        with self.lock:
+            self.state = "completed"
+            self.request_id = None
+            self.chat_id = None
+
+    def cancel(self):
+        with self.lock:
+            self.state = "cancelled"
+            self.request_id = None
+            self.chat_id = None
+
+    def fail(self):
+        with self.lock:
+            self.state = "failed"
+            self.request_id = None
+            self.chat_id = None
+
+    def status(self) -> dict:
+        with self.lock:
+            return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id}
+
+
 def make_server(config):
     if config.provider not in ("ollama", "demo"):
         raise ValueError("AI_APP_PROVIDER must be ollama or demo.")
@@ -334,6 +479,7 @@ def make_server(config):
     server.store = store
     server.provider = provider
     server.generation = threading.Lock()
+    server.generation_state = GenerationState()
     return server
 
 

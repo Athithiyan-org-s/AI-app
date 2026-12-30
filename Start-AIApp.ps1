@@ -31,5 +31,5 @@ if ($Demo) {
     $env:AI_APP_MODEL = $Model
 }
 Write-Host "Open http://127.0.0.1:$Port in your browser. Keep this window open."
-python -X faulthandler -u -m ai_app.server
+python -X faulthandler -u -m uvicorn ai_app.api:app --host 127.0.0.1 --port $Port
 if ($LASTEXITCODE -ne 0) { throw "AI App server exited with code $LASTEXITCODE." }

@@ -3,6 +3,9 @@ __pycache__/
 .venv/
 .env
 .env.*
+!.env.example
+!.env.local.example
+!supabase/functions/.env.example
 /data/
 *.sqlite3
 *.sqlite3-wal
@@ -13,3 +16,49 @@ dist/
 supabase/.temp/
 supabase/.branches/
 *.backup
+
+# AI model weights
+*.gguf
+*.safetensors
+*.ckpt
+
+# Docker and virtual machine disks
+*.vhd
+*.vhdx
+*.vmdk
+*.vdi
+
+# Local runtime data
+/ThinkFrame-AI/Backups/
+/ThinkFrame-AI/DockerDesktopWSL/
+/ThinkFrame-AI/Runtime/Memory/
+/ThinkFrame-AI/Runtime/Index/
+/ThinkFrame-AI/Runtime/*.zip
+
+# Backups and logs
+*.bak
+*.log
+
+# Python cache and environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Node dependencies
+node_modules/
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+

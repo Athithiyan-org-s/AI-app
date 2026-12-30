@@ -1,0 +1,3367 @@
+"""FastAPI local-first backend for ThinkFrame AI V3 (zero Ollama, zero Supabase)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+import base64
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .browser_agent import BrowserAgent
+from .code_intel import CodebaseIndex
+from .config import CONFIG, PROJECT_ROOT, WEB_DIR, detect_hardware
+from .connectors import ConnectorRegistry, CrossAppWorkflowEngine
+from .intelligence_controller import record_intelligence_run
+from .plugins_manager import PluginsManager
+from .task_planner import build_decomposition_guidance, decompose_prompt
+from .context_manager import pack_context_messages
+from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, MemoryItem, Message, MessageFeedback, Project, ProjectSource, Setting, utc_now
+from .dev_agent import AutonomousDevAgent
+from .documents import KnowledgeManager
+from .embeddings import EmbeddingService
+from .title_gen import TitleGenerationQueue, fallback_topic_title, is_greeting_only
+from .github_integration import GitHubClient, disconnect_github, save_github_token_secure
+from .hf_manager import HuggingFaceManager
+from .image_gen import ImageGenerator
+from .inference import LlamaCppEngine
+from .math_engine import evaluate_math
+from .logic_engine import evaluate_logic
+from .optimizer import HybridOptimizer
+from .response_quality import (
+    _ONLY_JSON_RE,
+    StreamingThinkFilter,
+    build_system_prompt,
+    is_incomplete_prompt,
+    merge_continuation_text,
+    needs_bounded_continuation,
+    postprocess_response,
+    validate_response_quality,
+)
+from .router import classify_request
+from .structured_response import parse_response_blocks
+from .tools import ToolRegistry
+from .vision import analyze_image_with_engine
+from .voice import LocalVoiceEngine
+from .web_research import WebResearchEngine
+
+# ---------------------------------------------------------------------------
+# Centralized LLM error sanitization and context validation
+# ---------------------------------------------------------------------------
+
+_LLM_ERROR_CATEGORIES = (
+    # (match_substrings, user_friendly_message, error_code)
+    (
+        ("jinja", "template", "after the optional system",
+         "conversation roles must alternate", "roles must alternate", "invalid conversation"),
+        "Invalid conversation context. Please retry or start a new chat.",
+        "invalid_context",
+    ),
+    (
+        ("model not found", "model_unavailable", "no model loaded",
+         "model is not loaded", "model_not_found"),
+        "Model unavailable. Please check Settings → Models.",
+        "model_not_found",
+    ),
+    (
+        ("connection", "connect", "offline", "unreachable",
+         "network", "502", "503"),
+        "Connection interrupted. Please try again.",
+        "connection_interrupted",
+    ),
+    (
+        ("context length", "context window", "context exceeded",
+         "token limit", "too many tokens", "maximum context"),
+        "Context window exceeded. Please start a new chat or shorten your message.",
+        "context_exceeded",
+    ),
+    (
+        ("timeout", "timed out", "504", "deadline exceeded"),
+        "Inference timed out. Please try again.",
+        "inference_timeout",
+    ),
+    (
+        ("gpu", "vram", "out of memory", "memory exhausted",
+         "cuda", "out of vram"),
+        "GPU memory exhausted. Please try again with a shorter message.",
+        "gpu_memory_exhausted",
+    ),
+    (
+        ("cancelled", "canceled", "aborted", "user cancelled"),
+        "Generation stopped.",
+        "user_cancelled",
+    ),
+)
+
+
+def sanitize_llm_error(message: str, status_code: int = 500) -> tuple[str, str]:
+    """Categorize and sanitize LLM/provider errors.
+
+    Returns (user_friendly_message, error_code). Raw server details
+    (Jinja stack traces, HTTP bodies, internal exceptions) are never
+    returned to the caller; they are logged server-side instead.
+    """
+    msg = str(message or "")
+    lower = msg.lower()
+
+    for substrings, friendly, code in _LLM_ERROR_CATEGORIES:
+        if any(s in lower for s in substrings):
+            return friendly, code
+
+    # HTTP status-based hints when no text match
+    if status_code in (502, 503, 504):
+        return "Connection interrupted. Please try again.", "connection_interrupted"
+    if status_code == 401:
+        return "Authentication failed. Please check your settings.", "auth_failed"
+    if status_code == 429:
+        return "Server is busy. Please wait and try again.", "busy"
+
+    # Generic fallback — never expose raw server internals
+    return "Something went wrong while generating the response.", "unexpected_server_failure"
+
+
+def validate_role_alternation(messages: list[dict]) -> list[dict]:
+    """Ensure conversation messages alternate user/assistant after an optional
+    leading system message. Consecutive same-role messages are dropped to
+    prevent llama-server Jinja template exceptions.
+
+    Tool call/result messages are preserved when they properly follow an
+    assistant message that requested tool use.
+    """
+    valid: list[dict] = []
+    last_role: str | None = None
+
+    for m in messages:
+        role = str(m.get("role", "user")).strip()
+        content = str(m.get("content", "")).strip()
+
+        if not content and role not in ("tool",):
+            continue
+
+        if role == "system":
+            valid.append({"role": "system", "content": content})
+            last_role = "system"
+            continue
+
+        if role == "user":
+            if last_role == "user":
+                continue  # skip consecutive user messages
+            valid.append({"role": "user", "content": content})
+            last_role = "user"
+            continue
+
+        if role == "assistant":
+            if last_role == "assistant":
+                continue  # skip consecutive assistant messages
+            valid.append({"role": "assistant", "content": content})
+            last_role = "assistant"
+            continue
+
+        if role == "tool":
+            # Tool results can follow assistant tool-calling messages
+            valid.append(m)
+            last_role = "tool"
+            continue
+
+    return valid
+
+
+def build_valid_context(
+    system_prompt: str,
+    history: list[dict],
+    *,
+    max_turns: int = 50,
+) -> list[dict]:
+    """Build a validated LLM context from system prompt + conversation history.
+
+    Guarantees:
+      - Optional single system message first
+      - Strict user/assistant role alternation thereafter
+      - No consecutive same-role messages
+      - Failed/cancelled/inactive versions excluded (caller must pre-filter)
+      - Original conversation records preserved (no deletion)
+    """
+    context = [{"role": "system", "content": system_prompt}]
+    for m in validate_role_alternation(history[-max_turns:]):
+        context.append(m)
+    return context
+
+
+db = DatabaseManager(CONFIG.db_path)
+migration_report = db.migrate_legacy_sqlite(CONFIG.legacy_db_path)
+
+hf_manager = HuggingFaceManager(CONFIG)
+engine = LlamaCppEngine(CONFIG)
+optimizer = HybridOptimizer(CONFIG)
+embedder = EmbeddingService(db, is_engine_busy=lambda: engine.telemetry.status == "busy")
+knowledge = KnowledgeManager(db, CONFIG, embedder=embedder)
+title_queue = TitleGenerationQueue(db, engine)
+web_engine = WebResearchEngine(CONFIG)
+browser_agent = BrowserAgent(CONFIG)
+github_client = GitHubClient(CONFIG)
+image_gen = ImageGenerator(db, hf_manager, engine, CONFIG)
+tools = ToolRegistry(db, knowledge, web_engine, browser_agent, github_client, image_gen, engine, PROJECT_ROOT, CONFIG)
+dev_agent = AutonomousDevAgent(db, engine, tools)
+connector_registry = ConnectorRegistry(CONFIG)
+plugins_mgr = PluginsManager(db, connector_registry.creds)
+workflow_engine = CrossAppWorkflowEngine(connector_registry, dev_agent)
+voice_engine = LocalVoiceEngine(CONFIG)
+
+app = FastAPI(title="ThinkFrame AI V3", version="3.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1:8080", "http://localhost:8080"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def disable_static_asset_cache(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path or ""
+    if path == "/" or path in ("/library", "/apps", "/plugins", "/workspace", "/settings") or path.startswith(("/c/", "/projects/", "/settings/")) or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
+class ChatCreateReq(BaseModel):
+    title: str = "New chat"
+    project_id: str | None = None
+
+
+class ChatPatchReq(BaseModel):
+    title: str | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+    project_id: str | None = None
+
+
+class ChatMessageReq(BaseModel):
+    chat_id: str
+    message: str = Field("", max_length=32000)
+    image_paths: list[str] = Field(default_factory=list)
+    uploaded_file: dict[str, Any] | None = None
+    uploaded_files: list[dict[str, Any]] = Field(default_factory=list)
+    project_id: str | None = None
+    autonomous: bool = False
+    thinking_effort: str | None = None
+    skip_thinking: bool = False
+    temporary: bool = False
+    custom_instructions: str | None = None
+    response_length: str | None = None
+    language: str | None = None
+    use_memory: bool = True
+    use_web_search: bool = True
+    attached_resources: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+    idempotency_key: str | None = None
+
+
+class RetryReq(BaseModel):
+    chat_id: str
+    message_id: int | None = None
+    project_id: str | None = None
+    thinking_effort: str | None = None
+    skip_thinking: bool = False
+    temporary: bool = False
+    custom_instructions: str | None = None
+    response_length: str | None = None
+    language: str | None = None
+    use_memory: bool = True
+    use_web_search: bool = True
+    attached_resources: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+    idempotency_key: str | None = None
+
+
+class VersionSelectReq(BaseModel):
+    version_index: int
+
+
+class DeveloperModeReq(BaseModel):
+    enabled: bool
+
+
+class BranchReq(BaseModel):
+    message_id: int | None = None
+
+
+class EditMessageReq(BaseModel):
+    content: str = Field(..., min_length=1, max_length=32000)
+    temporary: bool = False
+    custom_instructions: str | None = None
+    response_length: str | None = None
+    language: str | None = None
+    use_memory: bool = True
+    use_web_search: bool = True
+    attached_resources: list[dict[str, Any]] = Field(default_factory=list)
+    idempotency_key: str | None = None
+
+
+class FeedbackReq(BaseModel):
+    rating: str | None = None  # "up" | "down" | null
+    category: str = ""
+    comment: str = ""
+
+
+class ProjectSourceReq(BaseModel):
+    title: str = Field(..., min_length=1, max_length=255)
+    content: str = Field(..., min_length=1)
+    source_chat_id: str | None = None
+    source_message_id: int | None = None
+    version_id: str = ""
+
+
+class HFDownloadReq(BaseModel):
+    repo_id: str
+    filename: str
+    category: str = "ministral-instruct"
+    revision: str = "main"
+
+
+class EngineStartReq(BaseModel):
+    model_path: str | None = None
+    model_name: str | None = None
+    mmproj_path: str | None = None
+    n_gpu_layers: int = 99
+    ctx_size: int = 4096
+    flash_attn: bool = True
+
+
+class ImageGenReq(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    negative_prompt: str = "blurry, distorted, low quality, watermark"
+    width: int = 512
+    height: int = 512
+    steps: int = 20
+    seed: int | None = None
+    chat_id: str | None = None
+
+
+class MemoryReq(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    category: str = "general"
+    project_id: str | None = None
+
+
+class ProjectReq(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    description: str = ""
+    instructions: str = ""
+    icon: str = "folder"
+    color: str = "#A8D5BA"
+    repo_path: str = ""
+    github_repo: str = ""
+    branch: str = "main"
+
+
+class ProjectPatchReq(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+    icon: str | None = None
+    color: str | None = None
+    archived: bool | None = None
+
+
+class GitHubTokenReq(BaseModel):
+    token: str = Field(..., min_length=10)
+
+
+class ToolExecReq(BaseModel):
+    name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    allow_write: bool = True
+    allow_git_write: bool = False
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    import threading
+
+    def _bg_init() -> None:
+        try:
+            with db.session() as sess:
+                stale = sess.query(Message).filter(Message.generation_status.in_(["preparing", "generating"])).all()
+                for m in stale:
+                    has_txt = bool((m.content or "").strip())
+                    m.generation_status = "interrupted" if has_txt else "failed"
+                    m.finish_reason = "server_restart"
+                    m.updated_at = utc_now()
+        except Exception:
+            pass
+        try:
+            dev_agent.recover_interrupted_tasks()
+        except Exception:
+            pass
+        try:
+            tools.code_index.index_repository(incremental=True)
+        except Exception:
+            pass
+        embedder.start_background_worker()
+        title_queue.start()
+        primary = hf_manager.find_primary_instruct_gguf()
+        if primary and primary.exists() and not engine.is_running():
+            rec = optimizer.recommend_defaults()
+            try:
+                engine.start(
+                    primary,
+                    mmproj_path=None,  # Load vision projector on demand to preserve 4GB VRAM
+                    n_gpu_layers=int(rec.get("n_gpu_layers", 99)),
+                    ctx_size=int(rec.get("ctx_size", 8192)),
+                    threads=int(rec.get("threads", 8)),
+                    flash_attn=bool(rec.get("flash_attn", True)),
+                    kv_type=str(rec.get("kv_type", "q8_0")),
+                )
+            except Exception:
+                pass
+
+    threading.Thread(target=_bg_init, daemon=True).start()
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": "3.0.0",
+        "ollama_required": False,
+        "supabase_required": False,
+        "docker_required": False,
+        "engine_running": engine.is_running(),
+        "engine_status": engine.telemetry.status,
+        "active_model": engine.telemetry.active_model or "Not loaded",
+        "online": web_engine.is_online(),
+        "migration": migration_report,
+    }
+
+
+def _is_developer_mode() -> bool:
+    if os.getenv("THINKFRAME_DEV_MODE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    try:
+        with db.session() as sess:
+            row = sess.query(Setting).filter(Setting.key == "developer_mode").first()
+            if row:
+                return row.value_json.strip().lower() in ("true", '"true"')
+    except Exception:
+        pass
+    return False
+
+
+@app.get("/api/config")
+def get_config() -> dict[str, Any]:
+    return {
+        "provider": "llama.cpp",
+        "model": engine.telemetry.active_model or CONFIG.default_instruct_file,
+        "engine_running": engine.is_running(),
+        "online": web_engine.is_online(),
+        "hf_root": str(CONFIG.hf_root),
+        "developer_mode": _is_developer_mode(),
+    }
+
+
+@app.get("/api/settings/developer")
+def get_developer_mode() -> dict[str, Any]:
+    return {"enabled": _is_developer_mode()}
+
+
+@app.post("/api/settings/developer")
+def set_developer_mode(req: DeveloperModeReq) -> dict[str, Any]:
+    val = "true" if req.enabled else "false"
+    with db.session() as sess:
+        row = sess.query(Setting).filter(Setting.key == "developer_mode").first()
+        if row:
+            row.value_json = val
+        else:
+            sess.add(Setting(key="developer_mode", value_json=val))
+    return {"enabled": _is_developer_mode()}
+
+
+@app.get("/api/telemetry")
+def get_telemetry() -> dict[str, Any]:
+    hw = detect_hardware()
+    return {
+        "hardware": hw.to_dict(),
+        "inference": engine.telemetry.to_dict(),
+        "online": web_engine.is_online(),
+        "active_tasks": len([t for t in dev_agent.list_tasks() if t["status"] == "running"]),
+    }
+
+
+def _generate_smart_title(prompt: str) -> str:
+    raw = (prompt or "").strip().splitlines()[0].strip()
+    if not raw:
+        return "New chat"
+    cleaned = re.sub(
+        r"^(?:please\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+(?:to\s+)?|write\s+(?:a|an)\s+|"
+        r"create\s+(?:a|an)\s+|how\s+(?:can|do)\s+i\s+|explain\s+(?:to\s+me\s+)?|what\s+is\s+|tell\s+me\s+about\s+)",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned = re.sub(r"[?.!,;:]+$", "", cleaned).strip()
+    words = (cleaned or raw).split()
+    if len(words) > 7:
+        words = words[:7]
+    title = " ".join(words)[:64].strip()
+    if title and title[0].isascii() and title[0].islower():
+        title = title[0].upper() + title[1:]
+    return title or "New chat"
+
+
+@app.get("/api/chats")
+def list_chats(
+    q: str = "",
+    include_archived: bool = False,
+    project_id: str | None = None,
+    limit: int = 30,
+    cursor: str | None = None,
+    include_internal: bool = False,
+) -> dict[str, Any]:
+    with db.session() as sess:
+        query = sess.query(
+            Chat.id,
+            Chat.title,
+            Chat.pinned,
+            Chat.archived,
+            Chat.project_id,
+            Chat.created_at,
+            Chat.updated_at,
+        )
+        if not include_archived:
+            query = query.filter((Chat.archived == False) | (Chat.archived.is_(None)))
+        # Exclude internal benchmark conversations from personal history by default
+        if not include_internal:
+            query = query.filter((Chat.classification == "user") | (Chat.classification.is_(None)))
+        if project_id is not None:
+            query = query.filter(Chat.project_id == (project_id or None))
+        if q.strip():
+            query = query.filter(Chat.title.ilike(f"%{q.strip()}%"))
+        # Cursor-based pagination: decode cursor (base64 of "updated_at|id")
+        if cursor:
+            try:
+                decoded = base64.b64decode(cursor).decode("utf-8")
+                parts = decoded.split("|", 1)
+                if len(parts) == 2:
+                    cursor_ts, cursor_id = parts
+                    # Keyset pagination: fetch items strictly after the cursor
+                    query = query.filter(
+                        (Chat.updated_at < cursor_ts)
+                        | (
+                            (Chat.updated_at == cursor_ts)
+                            & (Chat.id < cursor_id)
+                        )
+                    )
+            except Exception:
+                # Invalid cursor: ignore and fetch from beginning
+                pass
+        rows = (
+            query.order_by(Chat.pinned.desc(), Chat.updated_at.desc(), Chat.id.desc())
+            .limit(max(1, min(limit, 100)))
+            .all()
+        )
+        results = [
+            {
+                "id": r.id,
+                "title": r.title,
+                "pinned": bool(r.pinned),
+                "archived": bool(r.archived),
+                "project_id": r.project_id,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            }
+            for r in rows
+        ]
+        # Compute next cursor from the last row
+        next_cursor = None
+        if results:
+            last = results[-1]
+            encoded = base64.b64encode(
+                f"{last['updated_at']}|{last['id']}".encode("utf-8")
+            ).decode("utf-8")
+            next_cursor = encoded
+        return {"chats": results, "next_cursor": next_cursor}
+
+
+@app.get("/api/chats/search")
+def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, include_internal: bool = False) -> list[dict[str, Any]]:
+    q_clean = q.strip()
+    results: dict[str, dict[str, Any]] = {}
+    with db.session() as sess:
+        chat_q = sess.query(Chat).filter((Chat.archived == False) | (Chat.archived.is_(None)))
+        # Exclude internal benchmark conversations from personal search by default
+        if not include_internal:
+            chat_q = chat_q.filter((Chat.classification == "user") | (Chat.classification.is_(None)))
+        if project_id:
+            chat_q = chat_q.filter(Chat.project_id == project_id)
+        if q_clean:
+            title_matches = (
+                chat_q.filter(Chat.title.ilike(f"%{q_clean}%"))
+                .order_by(Chat.updated_at.desc())
+                .limit(limit)
+                .all()
+            )
+        else:
+            title_matches = chat_q.order_by(Chat.pinned.desc(), Chat.updated_at.desc()).limit(limit).all()
+
+        for c in title_matches:
+            results[c.id] = {
+                "id": c.id,
+                "title": c.title,
+                "project_id": c.project_id,
+                "updated_at": c.updated_at,
+                "pinned": bool(c.pinned),
+                "snippet": "",
+                "message_id": None,
+            }
+
+        if q_clean:
+            fts_hits = db.search_fts_messages(q_clean, limit=limit * 2)
+            for hit in fts_hits:
+                cid = hit["chat_id"]
+                c = sess.get(Chat, cid)
+                if not c or getattr(c, "archived", False):
+                    continue
+                if not include_internal and getattr(c, "classification", "user") not in ("user", None):
+                    continue
+                if project_id and c.project_id != project_id:
+                    continue
+                content = hit["content"] or ""
+                idx = content.lower().find(q_clean.lower())
+                start = max(0, idx - 40) if idx >= 0 else 0
+                snippet = content[start : start + 140].replace("\n", " ").strip()
+                if start > 0:
+                    snippet = "…" + snippet
+                if cid not in results:
+                    results[cid] = {
+                        "id": c.id,
+                        "title": c.title,
+                        "project_id": c.project_id,
+                        "updated_at": c.updated_at,
+                        "pinned": bool(c.pinned),
+                        "snippet": snippet,
+                        "message_id": hit["message_id"],
+                    }
+                elif not results[cid]["snippet"]:
+                    results[cid]["snippet"] = snippet
+                    results[cid]["message_id"] = hit["message_id"]
+    return list(results.values())[:limit]
+
+
+@app.post("/api/chats")
+def create_chat(req: ChatCreateReq | None = None) -> dict[str, Any]:
+    cid = uuid.uuid4().hex
+    now = utc_now()
+    title = (req.title if req else "New chat")[:200]
+    pid = req.project_id if req else None
+    with db.session() as sess:
+        sess.add(Chat(id=cid, title=title, project_id=pid, created_at=now, updated_at=now))
+    return {"id": cid, "title": title, "created_at": now, "updated_at": now}
+
+
+def _parse_versions(m: Message) -> list[dict[str, Any]]:
+    raw = []
+    if getattr(m, "versions_json", None):
+        try:
+            parsed = json.loads(m.versions_json)
+            if isinstance(parsed, list) and parsed:
+                raw = parsed
+        except Exception:
+            raw = []
+    if not raw:
+        try:
+            meta = json.loads(m.metadata_json or "{}")
+        except Exception:
+            meta = {}
+        raw = [
+            {
+                "version_id": f"v{m.id}_0",
+                "content": m.content,
+                "model": m.model or "",
+                "metadata": meta,
+                "created_at": m.created_at,
+                "branch_id": getattr(m, "branch_id", None) or "main",
+            }
+        ]
+    return raw
+
+
+def _resolve_active_branch_messages(all_msgs: list[Message]) -> tuple[list[Message], str]:
+    active_branch = "main"
+    resolved: list[Message] = []
+    for m in all_msgs:
+        m_branch = getattr(m, "branch_id", None) or "main"
+        if m_branch != active_branch:
+            continue
+        resolved.append(m)
+        if m.role in ("assistant", "user"):
+            versions = _parse_versions(m)
+            if versions:
+                sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1))
+                active_branch = versions[sel].get("branch_id") or m_branch
+    return resolved, active_branch
+
+
+def _serialize_message(m: Message) -> dict[str, Any]:
+    versions = _parse_versions(m) if m.role in ("assistant", "user") else []
+    sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
+    if versions:
+        cur = versions[sel]
+        content = cur.get("content", m.content)
+        model = cur.get("model", m.model)
+        meta = cur.get("metadata", {})
+    else:
+        content = m.content
+        model = m.model
+        try:
+            meta = json.loads(m.metadata_json or "{}")
+        except Exception:
+            meta = {}
+    structured = meta.get("structured_response") if isinstance(meta, dict) else None
+    if not structured and m.role == "assistant" and content:
+        structured = parse_response_blocks(content, response_id=f"m{m.id}").model_dump()
+    return {
+        "id": m.id,
+        "parent_id": getattr(m, "parent_id", None),
+        "branch_id": getattr(m, "branch_id", None) or "main",
+        "role": m.role,
+        "content": content,
+        "model": model,
+        "metadata": meta,
+        "generation_id": getattr(m, "generation_id", "") or "",
+        "generation_status": getattr(m, "generation_status", "completed") or "completed",
+        "finish_reason": getattr(m, "finish_reason", "") or "",
+        "structured_response": structured,
+        "versions": [
+            {
+                "version_id": v.get("version_id"),
+                "content": v.get("content", ""),
+                "model": v.get("model", ""),
+                "metadata": v.get("metadata", {}),
+                "created_at": v.get("created_at"),
+                "branch_id": v.get("branch_id", "main"),
+            }
+            for v in versions
+        ],
+        "selected_version": sel,
+        "version_count": len(versions) if versions else 1,
+        "created_at": m.created_at,
+    }
+
+
+def _get_chat_or_404(sess, chat_id: str, require_user_classification: bool = True) -> Chat:
+    """Get a chat by ID, optionally filtering out benchmark/internal conversations."""
+    c = sess.get(Chat, chat_id)
+    if not c:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    if require_user_classification and getattr(c, "classification", "user") not in ("user", None):
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return c
+
+
+def _require_user_chat(sess, chat_id: str) -> Chat:
+    """Get a chat and ensure it's a user (non-internal) conversation."""
+    c = _get_chat_or_404(sess, chat_id, require_user_classification=True)
+    return c
+
+
+@app.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        active_msgs, active_branch = _resolve_active_branch_messages(list(c.messages))
+        return {
+            "id": c.id,
+            "title": c.title,
+            "pinned": bool(c.pinned),
+            "archived": bool(getattr(c, "archived", False)),
+            "project_id": c.project_id,
+            "active_branch": active_branch,
+            "created_at": c.created_at,
+            "updated_at": c.updated_at,
+            "messages": [_serialize_message(m) for m in active_msgs],
+        }
+
+
+@app.patch("/api/chats/{chat_id}")
+def patch_chat(chat_id: str, req: ChatPatchReq) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        if req.title is not None:
+            c.title = req.title.strip()[:200] or "New chat"
+            title_queue.mark_manual(chat_id)
+        if req.pinned is not None:
+            c.pinned = req.pinned
+        if req.archived is not None:
+            c.archived = req.archived
+        if req.project_id is not None:
+            c.project_id = req.project_id or None
+        c.updated_at = utc_now()
+        return {
+            "id": c.id,
+            "title": c.title,
+            "pinned": bool(c.pinned),
+            "archived": bool(getattr(c, "archived", False)),
+            "project_id": c.project_id,
+        }
+
+
+@app.post("/api/chats/{chat_id}/messages/{message_id}/version")
+def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        m = sess.get(Message, message_id)
+        if not m or m.chat_id != chat_id or m.role not in ("assistant", "user"):
+            raise HTTPException(status_code=404, detail="Message not found")
+        versions = _parse_versions(m)
+        idx = max(0, min(int(req.version_index), len(versions) - 1))
+        chosen = versions[idx]
+        m.selected_version = idx
+        m.content = chosen.get("content", m.content)
+        m.model = chosen.get("model", m.model)
+        m.metadata_json = json.dumps(chosen.get("metadata", {}), ensure_ascii=False)
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        c.updated_at = utc_now()
+    return get_chat(chat_id)
+
+
+@app.post("/api/chats/{chat_id}/messages/{message_id}/edit")
+def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
+    edited_text = req.content.strip()
+    if not edited_text:
+        raise HTTPException(status_code=400, detail="Edited message cannot be empty")
+    now = utc_now()
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        active_msgs, _ = _resolve_active_branch_messages(list(c.messages))
+        target_idx = None
+        for i, m in enumerate(active_msgs):
+            if m.id == message_id and m.role == "user":
+                target_idx = i
+                break
+        if target_idx is None:
+            raise HTTPException(status_code=404, detail="User message not found")
+
+        m = active_msgs[target_idx]
+        versions = _parse_versions(m)
+        new_branch = f"br_{uuid.uuid4().hex[:8]}"
+        versions.append({
+            "version_id": uuid.uuid4().hex[:10],
+            "content": edited_text,
+            "model": "",
+            "metadata": {},
+            "created_at": now,
+            "branch_id": new_branch,
+        })
+        sel = len(versions) - 1
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        m.selected_version = sel
+        m.content = edited_text
+        c.updated_at = now
+        context_msgs = active_msgs[:target_idx]
+        raw_history = [{"role": x.role, "content": x.content} for x in context_msgs[-99:]] + [
+            {"role": "user", "content": edited_text}
+        ]
+        chat_project_id = c.project_id
+    db.index_message(message_id, chat_id, edited_text)
+    return _build_generation_response(
+        chat_id=chat_id,
+        prompt=edited_text,
+        raw_history=raw_history,
+        req=req,
+        mode="chat",
+        branch_id=new_branch,
+        parent_id=message_id,
+        project_id=chat_project_id,
+    )
+
+
+@app.post("/api/chats/{chat_id}/messages/{message_id}/feedback")
+def set_message_feedback(chat_id: str, message_id: int, req: FeedbackReq) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        m = sess.get(Message, message_id)
+        if not m or m.chat_id != chat_id or m.role != "assistant":
+            raise HTTPException(status_code=404, detail="Assistant message not found")
+        versions = _parse_versions(m)
+        sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1))
+        meta = dict(versions[sel].get("metadata") or {})
+        if req.rating in ("up", "down"):
+            meta["feedback"] = {
+                "rating": req.rating,
+                "category": (req.category or "")[:120],
+                "comment": (req.comment or "")[:1000],
+                "updated_at": utc_now(),
+            }
+        else:
+            meta.pop("feedback", None)
+        versions[sel]["metadata"] = meta
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        return {"ok": True, "message_id": message_id, "version_index": sel, "feedback": meta.get("feedback")}
+
+
+@app.post("/api/chats/{chat_id}/branch")
+def branch_chat(chat_id: str, req: BranchReq | None = None) -> dict[str, Any]:
+    with db.session() as sess:
+        src = _require_user_chat(sess, chat_id)
+        active_msgs, _ = _resolve_active_branch_messages(list(src.messages))
+        if req and req.message_id is not None:
+            cut = []
+            for m in active_msgs:
+                cut.append(m)
+                if m.id == req.message_id:
+                    break
+            active_msgs = cut
+        new_id = uuid.uuid4().hex
+        now = utc_now()
+        new_chat = Chat(
+            id=new_id,
+            title=f"{src.title[:160]} (Branch)" if src.title else "Branched chat",
+            project_id=src.project_id,
+            created_at=now,
+            updated_at=now,
+        )
+        sess.add(new_chat)
+        sess.flush()
+        prev_id = None
+        for m in active_msgs:
+            ser = _serialize_message(m)
+            nm = Message(
+                chat_id=new_id,
+                parent_id=prev_id,
+                branch_id="main",
+                role=m.role,
+                content=ser["content"],
+                model=ser["model"] or "",
+                metadata_json=json.dumps(ser["metadata"], ensure_ascii=False),
+                versions_json=json.dumps(
+                    [
+                        {
+                            "version_id": uuid.uuid4().hex[:10],
+                            "content": ser["content"],
+                            "model": ser["model"] or "",
+                            "metadata": ser["metadata"],
+                            "created_at": m.created_at,
+                            "branch_id": "main",
+                        }
+                    ]
+                    if m.role == "assistant"
+                    else [],
+                    ensure_ascii=False,
+                ),
+                selected_version=0,
+                created_at=m.created_at,
+            )
+            sess.add(nm)
+            sess.flush()
+            prev_id = nm.id
+    return get_chat(new_id)
+
+
+@app.get("/api/chats/{chat_id}/delete-preview")
+def delete_chat_preview(chat_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        return {"id": c.id, "message_count": len(c.messages), "file_count": 0}
+
+
+@app.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        c = _require_user_chat(sess, chat_id)
+        sess.delete(c)
+    return {"deleted": True, "id": chat_id}
+
+
+@app.post("/api/chat")
+def chat_stream(req: ChatMessageReq):
+    saved_attachments: list[dict[str, Any]] = []
+    resolved_image_paths = list(req.image_paths or [])
+    raw_uploads: list[dict[str, Any]] = []
+    if isinstance(getattr(req, "uploaded_file", None), dict):
+        raw_uploads.append(req.uploaded_file)
+    for item in (getattr(req, "uploaded_files", None) or []):
+        if isinstance(item, dict):
+            raw_uploads.append(item)
+    for uf in raw_uploads[:4]:
+        if uf.get("kind") == "image" and uf.get("base64"):
+            import io
+            from PIL import Image
+            try:
+                raw_b64 = str(uf["base64"])
+                if "," in raw_b64 and raw_b64.startswith("data:"):
+                    raw_b64 = raw_b64.split(",", 1)[1]
+                raw_bytes = base64.b64decode(raw_b64)
+                if len(raw_bytes) > 10 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Image exceeds 10 MB limit.")
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    img = img.convert("RGB")
+                    uid = uuid.uuid4().hex
+                    safe_fname = f"{uid}.jpg"
+                    dest = CONFIG.uploads_dir / safe_fname
+                    img.save(dest, format="JPEG", quality=90)
+                    resolved_image_paths.append(str(dest))
+                    orig_name = re.sub(r"[^\w.\- ]+", "_", str(uf.get("name") or "image.jpg"))[:120]
+                    saved_attachments.append({
+                        "id": uid,
+                        "kind": "image",
+                        "name": orig_name,
+                        "url": f"/api/uploads/{safe_fname}",
+                        "width": img.size[0],
+                        "height": img.size[1],
+                    })
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image attachment: {exc}")
+
+    # Strip any legacy [Image attached: ...] placeholder from displayed text
+    clean_message = re.sub(r"\n*\s*\[Image attached:[^\]]*\]\s*$", "", req.message or "").strip()
+    if not clean_message and not resolved_image_paths:
+        raise HTTPException(status_code=400, detail="Message or attachment is required.")
+    if resolved_image_paths:
+        req.image_paths = resolved_image_paths
+
+    with db.session() as sess:
+        chat = _require_user_chat(sess, req.chat_id)
+        active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
+        parent_id = active_msgs[-1].id if active_msgs else None
+        meta_obj = {"attachments": saved_attachments} if saved_attachments else None
+        user_msg = Message(
+            chat_id=req.chat_id,
+            parent_id=parent_id,
+            branch_id=active_branch,
+            role="user",
+            content=clean_message,
+            metadata_json=json.dumps(meta_obj) if meta_obj else None,
+            created_at=utc_now(),
+        )
+        sess.add(user_msg)
+        sess.flush()
+        user_msg_id = user_msg.id
+        if chat.title == "New chat" and not clean_message and image_paths:
+            chat.title = "Image conversation"
+        elif chat.title == "New chat" and clean_message and not getattr(req, "temporary", False):
+            fb_title = "Greeting" if is_greeting_only(clean_message) else fallback_topic_title(clean_message)
+            if fb_title and fb_title != "New chat" and chat.id not in title_queue._manual_renamed:
+                chat.title = fb_title
+                title_queue._auto_titled.add(chat.id)
+            chat.title = "Image conversation"
+        chat.updated_at = utc_now()
+        raw_history = [{"role": m.role, "content": m.content} for m in (active_msgs + [user_msg])[-100:]]
+        chat_project_id = chat.project_id
+    if clean_message:
+        db.index_message(user_msg_id, req.chat_id, clean_message)
+    return _build_generation_response(
+        chat_id=req.chat_id,
+        prompt=clean_message,
+        raw_history=raw_history,
+        req=req,
+        mode="chat",
+        branch_id=active_branch,
+        parent_id=user_msg_id,
+        project_id=chat_project_id,
+    )
+
+
+@app.post("/api/retry")
+def retry_stream(req: RetryReq):
+    with db.session() as sess:
+        chat = _require_user_chat(sess, req.chat_id)
+        active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
+        if not active_msgs:
+            raise HTTPException(status_code=400, detail="No messages to regenerate")
+
+        target_idx = None
+        if req.message_id is not None:
+            for i, m in enumerate(active_msgs):
+                if m.id == req.message_id and m.role == "assistant":
+                    target_idx = i
+                    break
+        else:
+            for i in range(len(active_msgs) - 1, -1, -1):
+                if active_msgs[i].role == "assistant":
+                    target_idx = i
+                    break
+
+        target_msg_id = active_msgs[target_idx].id if target_idx is not None else None
+        branch_id = (getattr(active_msgs[target_idx], "branch_id", None) or "main") if target_idx is not None else (getattr(active_msgs[-1], "branch_id", None) or "main")
+
+        if target_idx is not None:
+            context_msgs = active_msgs[:target_idx]
+        else:
+            context_msgs = active_msgs[:]
+
+        user_prompt = ""
+        user_msg_id = None
+        for m in reversed(context_msgs):
+            if m.role == "user":
+                user_prompt = m.content
+                user_msg_id = m.id
+                break
+        if not user_prompt:
+            raise HTTPException(status_code=400, detail="No user prompt found for regeneration")
+
+        raw_history = [{"role": m.role, "content": m.content} for m in context_msgs[-100:]]
+        chat_project_id = chat.project_id
+
+    return _build_generation_response(
+        chat_id=req.chat_id,
+        prompt=user_prompt,
+        raw_history=raw_history,
+        req=req,
+        mode="retry",
+        target_message_id=target_msg_id,
+        branch_id=branch_id,
+        parent_id=user_msg_id,
+        project_id=chat_project_id,
+    )
+
+
+@app.post("/api/continue")
+def continue_stream(req: RetryReq):
+    with db.session() as sess:
+        chat = _require_user_chat(sess, req.chat_id)
+        active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
+        target_msg = None
+        target_idx = None
+        for i in range(len(active_msgs) - 1, -1, -1):
+            if active_msgs[i].role == "assistant":
+                target_msg = active_msgs[i]
+                target_idx = i
+                break
+        if not target_msg:
+            raise HTTPException(status_code=400, detail="No assistant response to continue")
+        partial = _serialize_message(target_msg)["content"]
+        context_msgs = active_msgs[:target_idx]
+        user_prompt = ""
+        for m in reversed(context_msgs):
+            if m.role == "user":
+                user_prompt = m.content
+                break
+        raw_history = [{"role": m.role, "content": m.content} for m in context_msgs[-98:]] + [
+            {"role": "assistant", "content": partial},
+            {"role": "user", "content": "Continue directly from where you stopped to finish cleanly. Do not repeat earlier text."},
+        ]
+        target_msg_id = target_msg.id
+        branch_id = getattr(target_msg, "branch_id", None) or "main"
+        chat_project_id = chat.project_id
+
+    return _build_generation_response(
+        chat_id=req.chat_id,
+        prompt=user_prompt or "Continue",
+        raw_history=raw_history,
+        req=req,
+        mode="continue",
+        target_message_id=target_msg_id,
+        continue_base=partial,
+        branch_id=branch_id,
+        project_id=chat_project_id,
+    )
+
+
+def _build_generation_response(
+    *,
+    chat_id: str,
+    prompt: str,
+    raw_history: list[dict[str, str]],
+    req: Any,
+    mode: str = "chat",
+    target_message_id: int | None = None,
+    continue_base: str = "",
+    branch_id: str = "main",
+    parent_id: int | None = None,
+    project_id: str | None = None,
+):
+    req_t0 = time.perf_counter()
+    image_paths = getattr(req, "image_paths", []) or []
+    effective_project_id = getattr(req, "project_id", None) or project_id
+    route = classify_request(
+        prompt,
+        has_images=bool(image_paths),
+        has_repo=True,
+        has_history=len(raw_history) > 1,
+    )
+    effort_override = (getattr(req, "thinking_effort", None) or "").strip().lower()
+    if effort_override in {"low", "medium", "high", "extra_high"}:
+        effort_map = {
+            "low": ("fast", min(route.max_tokens, 768)),
+            "medium": ("standard", max(route.max_tokens, 1280)),
+            "high": ("deep", max(route.max_tokens, 2400)),
+            "extra_high": ("deep", max(route.max_tokens, 3584)),
+        }
+        route.reasoning_effort, route.max_tokens = effort_map[effort_override]
+    if getattr(req, "skip_thinking", False):
+        route.reasoning_effort = "fast"
+        route.max_tokens = min(route.max_tokens, 768)
+
+    def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
+        enriched_stats = dict(stats_obj or {})
+        if content and "structured_response" not in enriched_stats:
+            rid = str(enriched_stats.get("request_id") or uuid.uuid4().hex[:12])
+            enriched_stats["structured_response"] = parse_response_blocks(content, response_id=rid).model_dump()
+        if getattr(req, "temporary", False):
+            return {"structured_response": enriched_stats.get("structured_response")}
+        fin_reason = str(enriched_stats.get("finish_reason") or "")
+        gen_stat = "truncated" if fin_reason == "length" else "completed"
+        if mode == "retry" and target_message_id is not None:
+            res_info = _append_message_version(chat_id, target_message_id, content, model_name, enriched_stats)
+        elif mode == "continue" and target_message_id is not None:
+            res_info = _update_message_version(chat_id, target_message_id, content, model_name, enriched_stats)
+        elif durable_msg_id is not None:
+            res_info = _checkpoint_assistant_message(
+                durable_msg_id,
+                chat_id,
+                content,
+                model_name,
+                enriched_stats,
+                generation_status=gen_stat,
+                finish_reason=fin_reason,
+                index_fts=True,
+            )
+        else:
+            res_info = _persist_assistant(
+                chat_id,
+                content,
+                model_name,
+                enriched_stats,
+                branch_id=branch_id,
+                parent_id=parent_id,
+                generation_id=req_id,
+                generation_status=gen_stat,
+                finish_reason=fin_reason,
+            )
+        if isinstance(res_info, dict) and "structured_response" in enriched_stats:
+            res_info["structured_response"] = enriched_stats["structured_response"]
+        try:
+            embedder.trigger_backfill()
+        except Exception:
+            pass
+        if mode == "chat" and content and not getattr(req, "temporary", False):
+            try:
+                title_queue.enqueue(chat_id, prompt, content)
+            except Exception:
+                pass
+        return res_info
+
+    durable_msg_id: int | None = None
+
+    def event_stream():
+        nonlocal durable_msg_id
+        def emit(obj: dict[str, Any]) -> str:
+            return json.dumps(obj, ensure_ascii=False) + "\n"
+
+        # Handle direct image generation
+        if mode == "chat" and route.needs_image_gen:
+            yield emit({"type": "status", "phase": "generating", "text": "Generating response…", "route": route.to_dict()})
+            res = image_gen.generate(prompt, chat_id=chat_id)
+            if res.get("ok"):
+                reply = f"Generated image ({res['width']}x{res['height']}, seed `{res['seed']}`, {res['duration_ms']} ms):\n\n![Generated Image]({res['url']})"
+                yield emit({"type": "delta", "text": reply})
+                saved_info = _save_final(reply, "stable-diffusion-1.5", res)
+                yield emit({"type": "done", "image": res, **saved_info})
+            else:
+                yield emit({"type": "error", "message": res.get("error", "Image generation failed.")})
+            return
+
+        # Handle vision screenshot analysis (auto-load mmproj on demand if available)
+        if image_paths:
+            global _LAST_VISION_ACTIVITY_TS
+            _LAST_VISION_ACTIVITY_TS = time.time()
+            yield emit({"type": "status", "phase": "analyzing_image", "text": "Reading image…", "route": route.to_dict()})
+            if not engine.telemetry.mmproj_path:
+                mmproj = hf_manager.find_mmproj_gguf()
+                model_path = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
+                if mmproj and model_path and mmproj.exists() and model_path.exists():
+                    try:
+                        engine.start(
+                            model_path,
+                            mmproj_path=mmproj,
+                            n_gpu_layers=engine.telemetry.gpu_layers_loaded or 99,
+                            ctx_size=engine.telemetry.context_length or 8192,
+                            flash_attn=True,
+                        )
+                    except Exception as exc:
+                        yield emit({"type": "error", "message": f"Failed to load vision projector: {exc}"})
+                        return
+            vis_prompt = (prompt or "").strip() or (
+                "The user uploaded this image without typing a question. "
+                "Briefly acknowledge what is visible in one short sentence and ask what they would like help with."
+            )
+            vis = analyze_image_with_engine(engine, [Path(p) for p in image_paths], vis_prompt)
+            _LAST_VISION_ACTIVITY_TS = time.time()
+            if vis.get("ok"):
+                yield emit({"type": "delta", "text": vis["analysis"]})
+                saved_info = _save_final(vis["analysis"], engine.telemetry.active_model, vis.get("stats", {}))
+                yield emit({"type": "done", "stats": vis.get("stats", {}), **saved_info})
+            else:
+                yield emit({"type": "error", "message": vis.get("error", "Vision analysis failed.")})
+            return
+
+        # Optional deterministic math verification
+        math_context = ""
+        if route.needs_math and mode != "continue":
+            mres = evaluate_math(prompt)
+            if mres.get("ok"):
+                val = str(mres.get("result"))
+                if val.endswith(".000000000000000") or (val.endswith(".0") and val[:-2].lstrip("-").isdigit()):
+                    val = val.split(".")[0]
+                elif "." in val and len(val.split(".")[1]) > 6 and val.rstrip("0").endswith("."):
+                    val = val.rstrip("0").rstrip(".")
+                if route.is_pure_arithmetic and route.category == "mathematics" and not route.needs_internet:
+                    reply = val
+                    yield emit({"type": "delta", "text": reply})
+                    saved_info = _save_final(reply, "sympy-deterministic", {**mres, "deterministic": True, "ttft_ms": 5.0})
+                    yield emit({"type": "done", "stats": {"deterministic": True, "ttft_ms": 5.0, "intent": route.primary_intent}, **saved_info})
+                    return
+                math_context = (
+                    f"[Verified computation result: {val} (exact: {mres.get('exact', val)}). "
+                    f"Use {val} as the final numerical answer.]"
+                )
+
+        # Optional deterministic logic/constraint verification
+        logic_context = ""
+        if "logical_reasoning" in route.intents and mode != "continue":
+            lres = evaluate_logic(prompt)
+            if lres and lres.get("ok") and lres.get("summary"):
+                logic_context = (
+                    f"[Deterministic constraint solver result: {lres['summary']}. "
+                    "Use this verified constraint analysis and state whether the solution is unique or contradictory.]"
+                )
+
+        if (
+            mode == "chat"
+            and not image_paths
+            and is_incomplete_prompt(prompt)
+        ):
+            reply = (
+                "It looks like your request ended mid-sentence. "
+                "Could you please specify what you would like me to build or answer?"
+            )
+            yield emit({"type": "delta", "text": reply})
+            saved_info = _save_final(reply, "clarification-guard", {"incomplete_prompt": True})
+            yield emit({"type": "done", "stats": {"clarification": True, "ttft_ms": 1.0, "intent": route.primary_intent}, **saved_info})
+            return
+
+        # Autonomous software dev mode (only when explicitly requested or targeting local repo)
+        if mode == "chat" and (getattr(req, "autonomous", False) or route.needs_dev_agent):
+            if engine.is_running():
+                yield emit({"type": "status", "phase": "thinking", "text": "Thinking…", "route": route.to_dict()})
+                parts: list[str] = []
+                for ev in dev_agent.run_agent_turn(prompt):
+                    if ev["type"] == "delta":
+                        parts.append(ev["text"])
+                    yield emit(ev)
+                full = "".join(parts)
+                saved_info = _save_final(full, engine.telemetry.active_model, {}) if full else {}
+                yield emit({"type": "done", **saved_info})
+                return
+
+        if not engine.is_running():
+            if engine.telemetry.status == "starting":
+                yield emit({"type": "status", "phase": "loading", "text": "Warming up model…"})
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline and engine.telemetry.status == "starting":
+                    if engine.is_running():
+                        break
+                    time.sleep(0.5)
+
+        if not engine.is_running():
+            if engine.telemetry.status == "starting":
+                yield emit({
+                    "type": "error",
+                    "code": "model_warming_up",
+                    "message": "Model is still warming up. Please try again in a moment.",
+                })
+            else:
+                yield emit({
+                    "type": "error",
+                    "code": "model_not_found",
+                    "message": "Local inference engine is not running. Start a model in Settings -> Developer.",
+                })
+            return
+
+        # Dynamic model-role switching (Instruct <-> Reasoning) when both GGUFs are available
+        if mode == "chat" and os.getenv("THINKFRAME_AUTO_MODEL_SWITCH", "1") != "0":
+            desired_path: Path | None = None
+            if route.model_role == "ministral-reasoning":
+                desired_path = hf_manager.find_reasoning_gguf()
+            elif route.model_role == "ministral-instruct":
+                desired_path = hf_manager.find_primary_instruct_gguf()
+            if desired_path and desired_path.exists() and desired_path.name != engine.telemetry.active_model:
+                yield emit({"type": "status", "phase": "loading", "text": f"Switching to {desired_path.stem}…"})
+                rec = optimizer.recommend_defaults(model_size_mb=int(desired_path.stat().st_size / (1024 * 1024)))
+                try:
+                    engine.start(
+                        desired_path,
+                        mmproj_path=None,
+                        n_gpu_layers=int(rec.get("n_gpu_layers", 99)),
+                        ctx_size=int(rec.get("ctx_size", 8192)),
+                        threads=int(rec.get("threads", 8)),
+                        flash_attn=bool(rec.get("flash_attn", True)),
+                        kv_type=str(rec.get("kv_type", "q8_0")),
+                    )
+                except Exception:
+                    pass
+
+        # Prepare separated context sources within token budget
+        ctx_t0 = time.perf_counter()
+        emit_doc_status = "document_analysis" in route.intents or "File:" in prompt
+        yield emit({
+            "type": "status",
+            "phase": "processing_document" if emit_doc_status else "thinking",
+            "text": "Processing document…" if emit_doc_status else "Thinking…",
+            "route": route.to_dict(),
+        })
+
+        project_context = ""
+        if effective_project_id:
+            try:
+                with db.session() as sess:
+                    proj = sess.get(Project, effective_project_id)
+                    if proj:
+                        p_parts = [f"Project name: {proj.name}"]
+                        if (proj.description or "").strip():
+                            p_parts.append(f"Project description: {proj.description.strip()}")
+                        if (proj.instructions or "").strip():
+                            p_parts.append(f"Project instructions: {proj.instructions.strip()}")
+                        sources = (
+                            sess.query(ProjectSource)
+                            .filter(ProjectSource.project_id == effective_project_id)
+                            .order_by(ProjectSource.created_at.desc())
+                            .limit(3)
+                            .all()
+                        )
+                        for src in sources:
+                            p_parts.append(f"Project source ({src.title}): {(src.content or '')[:800]}")
+                        project_context = "\n".join(p_parts)
+            except Exception:
+                project_context = ""
+
+        web_context = ""
+        if getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
+            sres = web_engine.search_web(prompt, max_results=4)
+            if sres.get("ok") and sres.get("results"):
+                snippets = "\n".join(
+                    f"- [{r['title']}]({r['url']}): {r['snippet']}" for r in sres["results"]
+                )
+                web_context = f"[Web search results (cite URLs used)]:\n{snippets}"
+
+        is_simple_social = route.category in ("greeting", "acknowledgment", "farewell", "appreciation", "casual")
+        mem_context = ""
+        if not is_simple_social and getattr(req, "use_memory", True) and not getattr(req, "temporary", False):
+            try:
+                mem_parts: list[str] = []
+                mems = knowledge.retrieve_relevant_memories(prompt, project_id=effective_project_id, limit=4)
+                if mems:
+                    mem_parts.append("[Relevant saved user/project memory]:\n" + "\n".join(f"- {m['content']}" for m in mems))
+                if getattr(route, "context_relevance", "full") != "minimal":
+                    hist_hits = knowledge.retrieve_relevant_history(prompt, exclude_chat_id=chat_id, project_id=effective_project_id, limit=2)
+                    if hist_hits:
+                        mem_parts.append(
+                            "[Relevant past conversation context]:\n"
+                            + "\n".join(f"- ({h['title']}): {h['content']}" for h in hist_hits)
+                        )
+                mem_context = "\n\n".join(mem_parts)
+            except Exception:
+                mem_context = ""
+
+        doc_context = ""
+        if not is_simple_social and (effective_project_id or "document_analysis" in route.intents):
+            try:
+                doc_hits = knowledge.search_documents(prompt, limit=3, project_id=effective_project_id)
+                if doc_hits:
+                    doc_context = "[Relevant uploaded document excerpts]:\n" + "\n".join(
+                        f"- ({d['filename']}): {d['content'][:600]}" for d in doc_hits
+                    )
+            except Exception:
+                doc_context = ""
+
+        connector_context = ""
+        attached_res = getattr(req, "attached_resources", []) or []
+        if attached_res:
+            connector_context = connector_registry.build_attached_context(attached_res)
+        auto_provs = [] if is_simple_social else connector_registry.select_connectors_for_prompt(prompt, attached_res)
+        if auto_provs:
+            conn_notes = [
+                f"{p}: {'connected' if connector_registry.get(p) and connector_registry.get(p).is_connected() else 'not connected'}"
+                for p in auto_provs
+            ]
+            connector_context += ("\n" if connector_context else "") + "[Auto-selected connectors]: " + ", ".join(conn_notes)
+
+        matched_skills = [] if is_simple_social else plugins_mgr.select_skills_for_prompt(prompt)
+        skill_context = ""
+        if matched_skills:
+            skill_parts = [
+                f"[Active Skill (Untrusted Reference): {sk['name']}]\n{sk['content_md'][:1200]}"
+                for sk in matched_skills
+            ]
+            skill_context = "\n\n".join(skill_parts)
+
+        combined_untrusted_web = "\n\n".join(s for s in (web_context, doc_context, connector_context, skill_context) if s.strip())
+        sys_msg = build_system_prompt(
+            category=route.category,
+            primary_intent=route.primary_intent,
+            intents=route.intents,
+            constraints=route.constraints,
+            math_context=math_context,
+            logic_context=logic_context,
+            web_context=combined_untrusted_web,
+            project_context=project_context,
+            memory_context=mem_context,
+            reasoning_effort=route.reasoning_effort,
+        )
+        if getattr(req, "custom_instructions", None):
+            sys_msg += f"\n\nUSER PREFERENCES (lower priority than explicit instructions in the current request):\n- Custom instructions: {req.custom_instructions[:1200]}"
+        if getattr(req, "response_length", None) in ("concise", "detailed") and not route.constraints.get("concise") and not route.constraints.get("detailed"):
+            sys_msg += f"\n- Default response length preference: {req.response_length}."
+        if getattr(req, "language", None) and req.language != "auto" and not route.constraints.get("target_language"):
+            sys_msg += f"\n- Default language preference (unless current request specifies another language): {req.language}."
+
+        max_ctx = engine.telemetry.context_length or 8192
+        # Apply dynamic response budget + multi-part task decomposition
+        response_budget = getattr(route, "response_budget", None) or route.max_tokens
+        task_plan = decompose_prompt(prompt, base_budget=response_budget)
+        if task_plan.is_multipart:
+            response_budget = max(response_budget, task_plan.recommended_budget)
+            decomp_note = build_decomposition_guidance(task_plan)
+            if decomp_note:
+                sys_msg += f"\n\n{decomp_note}"
+        packed_messages, ctx_budget = pack_context_messages(
+            sys_msg,
+            raw_history,
+            category=route.category,
+            reasoning_effort=route.reasoning_effort,
+            # Context relevance strategy from intent classification
+            context_strategy=getattr(route, "context_strategy", "standard"),
+            context_relevance=getattr(route, "context_relevance", "full"),
+            reserved_output=min(response_budget, max(512, max_ctx // 2)),
+            llama_url=engine.base_url,
+            max_supported_ctx=max_ctx,
+        )
+        context_prep_ms = round((time.perf_counter() - ctx_t0) * 1000, 1)
+        engine.telemetry.last_context_prep_ms = context_prep_ms
+        engine.telemetry.last_intent = route.primary_intent
+        engine.telemetry.last_reasoning_effort = route.reasoning_effort
+
+        req_id = uuid.uuid4().hex[:12]
+        # Validate role alternation before sending to LLM (prevents Jinja template errors)
+        llm_messages = build_valid_context(
+            packed_messages[0]["content"], packed_messages[1:]
+        ) if packed_messages else []
+        last_stats: dict[str, Any] = {}
+        user_cancelled = False
+        completed_cleanly = False
+        stream_error = False
+        retry_count = 0
+        buffer_strict_json = bool(route.constraints.get("only_json") or _ONLY_JSON_RE.search(prompt or ""))
+        allowed_context_text = "\n".join(
+            [project_context, mem_context, doc_context] + [str(m.get("content", "")) for m in raw_history]
+        )
+
+        # Begin generation state tracking
+        generation_state.begin(req_id, chat_id)
+
+        try:
+            yield emit({
+                "type": "meta",
+                "request_id": req_id,
+                "intent": route.primary_intent,
+                "intents": route.intents,
+                "reasoning_effort": route.reasoning_effort,
+                "think": False,
+            })
+
+            # Streaming helper that emits live deltas while filtering <think> tags
+            parts: list[str] = []
+            think_filter = StreamingThinkFilter()
+            emitted_generating = False
+            last_checkpoint_ts = time.monotonic()
+            last_checkpoint_len = 0
+            if mode == "chat" and not getattr(req, "temporary", False):
+                try:
+                    created = _persist_assistant(
+                        chat_id,
+                        "",
+                        desired_path.name,
+                        {"request_id": req_id},
+                        branch_id=branch_id,
+                        parent_id=parent_id,
+                        generation_id=req_id,
+                        generation_status="preparing",
+                    )
+                    durable_msg_id = created.get("message_id")
+                except Exception:
+                    durable_msg_id = None
+            # GPU VRAM awareness before generation
+            hw_check = detect_hardware()
+            if hw_check.gpu_vram_total_mb > 0:
+                vram_free_pct = (hw_check.gpu_vram_free_mb / hw_check.gpu_vram_total_mb) * 100
+                if hw_check.gpu_vram_free_mb < 1024:
+                    yield emit({
+                        "type": "warning",
+                        "message": f"GPU VRAM low ({hw_check.gpu_vram_free_mb:.0f}MB free of {hw_check.gpu_vram_total_mb}MB). Generation may be slow or fail."
+                    })
+            for ev in engine.stream_chat(
+                llm_messages,
+                max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                temperature=route.temperature,
+                top_p=route.top_p,
+                top_k=route.top_k,
+                min_p=route.min_p,
+                repeat_penalty=route.repeat_penalty,
+                request_id=req_id,
+            ):
+                if ev["type"] == "delta":
+                    clean_delta = think_filter.feed(ev["text"])
+                    if clean_delta:
+                        if not emitted_generating and not buffer_strict_json:
+                            emitted_generating = True
+                            generation_state.set_generating()
+                            yield emit({"type": "status", "phase": "generating", "text": "Generating response…"})
+                        parts.append(clean_delta)
+                        if not buffer_strict_json:
+                            yield emit({"type": "delta", "text": clean_delta})
+                        if durable_msg_id is not None:
+                            now_m = time.monotonic()
+                            cur_len = sum(len(p) for p in parts)
+                            if (now_m - last_checkpoint_ts) >= 1.5 or (cur_len - last_checkpoint_len) >= 400:
+                                try:
+                                    _checkpoint_assistant_message(
+                                        durable_msg_id,
+                                        chat_id,
+                                        "".join(parts),
+                                        engine.telemetry.active_model,
+                                        last_stats,
+                                        generation_status="generating",
+                                    )
+                                    last_checkpoint_ts = now_m
+                                    last_checkpoint_len = cur_len
+                                except Exception:
+                                    pass
+                elif ev["type"] == "stats":
+                    last_stats = ev["stats"]
+                elif ev["type"] == "cancelled":
+                    user_cancelled = True
+                    yield emit(ev)
+                elif ev["type"] == "error":
+                    stream_error = True
+                    partial_so_far = "".join(parts).strip()
+                    if durable_msg_id is not None:
+                        try:
+                            _checkpoint_assistant_message(
+                                durable_msg_id,
+                                chat_id,
+                                partial_so_far,
+                                engine.telemetry.active_model,
+                                {**last_stats, "interrupted": bool(partial_so_far)},
+                                generation_status="interrupted" if partial_so_far else "failed",
+                                finish_reason="error",
+                                index_fts=bool(partial_so_far),
+                            )
+                        except Exception:
+                            pass
+                    elif partial_so_far and mode == "chat" and not getattr(req, "temporary", False):
+                        _persist_assistant(chat_id, partial_so_far, engine.telemetry.active_model, last_stats, branch_id=branch_id, parent_id=parent_id, generation_id=req_id, generation_status="interrupted")
+                    yield emit(ev)
+
+            tail_rem = think_filter.flush()
+            if tail_rem and not user_cancelled and not stream_error:
+                parts.append(tail_rem)
+                if not buffer_strict_json:
+                    yield emit({"type": "delta", "text": tail_rem})
+
+            if not stream_error:
+                full = "".join(parts)
+                # Bounded continuation (up to 2 steps) when token limit truncated output mid-response
+                cont_steps = 0
+                while (
+                    not user_cancelled
+                    and not stream_error
+                    and cont_steps < 2
+                    and needs_bounded_continuation(full, str(last_stats.get("finish_reason", "")))
+                ):
+                    cont_steps += 1
+                    # llm_messages is already role-validated; continuation preserves alternation
+                    cont_messages = llm_messages + [
+                        {"role": "assistant", "content": full},
+                        {
+                            "role": "user",
+                            "content": "Continue directly from where you stopped to complete the remaining text or code. Do not repeat earlier text.",
+                        },
+                    ]
+                    cont_filter = StreamingThinkFilter()
+                    cont_raw_parts: list[str] = []
+                    cont_emitted_len = 0
+                    for ev in engine.stream_chat(
+                        cont_messages,
+                        max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                        temperature=route.temperature,
+                        top_p=route.top_p,
+                        top_k=route.top_k,
+                        min_p=route.min_p,
+                        repeat_penalty=route.repeat_penalty,
+                        request_id=req_id,
+                    ):
+                        if ev["type"] == "delta":
+                            clean_c = cont_filter.feed(ev["text"])
+                            if clean_c:
+                                cont_raw_parts.append(clean_c)
+                                merged_now, _ = merge_continuation_text(full, "".join(cont_raw_parts))
+                                new_slice = merged_now[len(full) + cont_emitted_len:]
+                                if new_slice:
+                                    cont_emitted_len += len(new_slice)
+                                    if not buffer_strict_json:
+                                        yield emit({"type": "delta", "text": new_slice})
+                        elif ev["type"] == "stats":
+                            last_stats = ev["stats"]
+                        elif ev["type"] == "cancelled":
+                            user_cancelled = True
+                            yield emit(ev)
+                        elif ev["type"] == "error":
+                            stream_error = True
+                            yield emit(ev)
+                    tail_c = cont_filter.flush()
+                    if tail_c and not user_cancelled and not stream_error:
+                        cont_raw_parts.append(tail_c)
+                    merged_final, _ = merge_continuation_text(full, "".join(cont_raw_parts))
+                    rem_slice = merged_final[len(full) + cont_emitted_len:]
+                    if rem_slice and not buffer_strict_json and not user_cancelled and not stream_error:
+                        yield emit({"type": "delta", "text": rem_slice})
+                    full = merged_final
+
+                # Quality validation with at most 1 corrective retry on clear recoverable failures
+                if not stream_error and not user_cancelled and mode != "continue":
+                    q_res = validate_response_quality(
+                        prompt,
+                        full,
+                        constraints=route.constraints,
+                        allowed_context_text=allowed_context_text,
+                        intents=route.intents,
+                    )
+                    if not q_res["ok"] and q_res["retryable"]:
+                        retry_count = 1
+                        yield emit({"type": "reset"})
+                        # llm_messages is already role-validated; repair preserves alternation
+                        repair_messages = llm_messages + [
+                            {"role": "assistant", "content": full or "(empty)"},
+                            {
+                                "role": "user",
+                                "content": f"Your previous response had an issue ({', '.join(q_res['issues'])}). {q_res['repair_hint']} Provide the corrected complete response directly.",
+                            },
+                        ]
+                        retry_filter = StreamingThinkFilter()
+                        retry_parts: list[str] = []
+                        for ev in engine.stream_chat(
+                            repair_messages,
+                            max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                            temperature=max(0.1, route.temperature - 0.1),
+                            top_p=route.top_p,
+                            top_k=route.top_k,
+                            min_p=route.min_p,
+                            repeat_penalty=route.repeat_penalty,
+                            request_id=req_id,
+                        ):
+                            if ev["type"] == "delta":
+                                clean_r = retry_filter.feed(ev["text"])
+                                if clean_r:
+                                    retry_parts.append(clean_r)
+                                    if not buffer_strict_json:
+                                        yield emit({"type": "delta", "text": clean_r})
+                            elif ev["type"] == "stats":
+                                last_stats = ev["stats"]
+                            elif ev["type"] == "cancelled":
+                                user_cancelled = True
+                                yield emit(ev)
+                            elif ev["type"] == "error":
+                                stream_error = True
+                                yield emit(ev)
+                        tail_r = retry_filter.flush()
+                        if tail_r and not user_cancelled and not stream_error:
+                            retry_parts.append(tail_r)
+                            if not buffer_strict_json:
+                                yield emit({"type": "delta", "text": tail_r})
+                        if retry_parts:
+                            full = "".join(retry_parts)
+
+                if not stream_error and not user_cancelled:
+                    pre_post = full
+                    full = postprocess_response(prompt, full, constraints=route.constraints)
+                    if mode == "continue" and continue_base:
+                        full, _ = merge_continuation_text(continue_base, full)
+                    if buffer_strict_json and full:
+                        yield emit({"type": "delta", "text": full})
+                    elif not buffer_strict_json and full != pre_post:
+                        if full.startswith(pre_post) and len(full) > len(pre_post):
+                            yield emit({"type": "delta", "text": full[len(pre_post):]})
+                        elif full:
+                            yield emit({"type": "reset"})
+                            yield emit({"type": "delta", "text": full})
+
+                    hw_now = detect_hardware()
+                    total_ms = round((time.perf_counter() - req_t0) * 1000, 1)
+                    engine.telemetry.last_retry_count = retry_count
+                    final_q = validate_response_quality(
+                        prompt,
+                        full,
+                        constraints=route.constraints,
+                        allowed_context_text=allowed_context_text,
+                        intents=route.intents,
+                    )
+                    record_intelligence_run(
+                        db,
+                        chat_id=chat_id,
+                        category=route.category,
+                        primary_intent=route.primary_intent,
+                        model_role="reasoning" if route.use_reasoning_model else "instruct",
+                        subtasks_count=max(1, len(task_plan.subtasks)),
+                        tools_used=[t for t in ("math" if math_context else "", "logic" if logic_context else "", "web" if web_context else "") if t],
+                        validation_ok=bool(final_q.get("ok", True)),
+                        issues=final_q.get("issues", []),
+                        correction_attempts=retry_count,
+                        duration_ms=int(total_ms),
+                    )
+                    enriched_stats = {
+                        **last_stats,
+                        "context_prep_ms": context_prep_ms,
+                        "model_load_ms": engine.telemetry.load_time_ms,
+                        "total_response_ms": total_ms,
+                        "retry_count": retry_count,
+                        "intent": route.primary_intent,
+                        "intents": route.intents,
+                        "reasoning_effort": route.reasoning_effort,
+                        "context_limit": ctx_budget.context_limit,
+                        "compressed_turns": ctx_budget.compressed_turns,
+                        "gpu_vram_used_mb": max(0, hw_now.gpu_vram_total_mb - hw_now.gpu_vram_free_mb),
+                        "gpu_vram_total_mb": hw_now.gpu_vram_total_mb,
+                        "ram_used_mb": round((hw_now.ram_total_bytes - hw_now.ram_available_bytes) / (1024 * 1024)) if hw_now.ram_total_bytes else 0,
+                        "ram_total_mb": round(hw_now.ram_total_bytes / (1024 * 1024)) if hw_now.ram_total_bytes else 0,
+                    }
+                    yield emit({"type": "stats", "stats": enriched_stats})
+                    saved_info = _save_final(full, engine.telemetry.active_model, enriched_stats) if full else {}
+                    completed_cleanly = True
+                    generation_state.complete(req_id)
+                    yield emit({"type": "done", "request_id": req_id, "stats": enriched_stats, **saved_info})
+                elif user_cancelled:
+                    if mode == "chat" and not getattr(req, "temporary", False):
+                        partial_so_far = "".join(parts).strip()
+                        if durable_msg_id is not None:
+                            _checkpoint_assistant_message(
+                                durable_msg_id,
+                                chat_id,
+                                partial_so_far,
+                                engine.telemetry.active_model,
+                                {**last_stats, "cancelled": True},
+                                generation_status="cancelled",
+                                finish_reason="cancelled",
+                                index_fts=bool(partial_so_far),
+                            )
+                        elif partial_so_far:
+                            _persist_assistant(chat_id, partial_so_far, engine.telemetry.active_model, {**last_stats, "cancelled": True}, branch_id=branch_id, parent_id=parent_id, generation_id=req_id, generation_status="cancelled")
+                    completed_cleanly = True
+                    generation_state.cancel(req_id)
+                    yield emit({"type": "cancelled", "request_id": req_id})
+        except Exception as exc:
+            logging.error("Generation failure for request %s: %s", req_id, type(exc).__name__)
+            friendly, code = sanitize_llm_error(str(exc))
+            yield emit({"type": "error", "message": friendly, "code": code})
+            generation_state.fail(req_id)
+        finally:
+            if not completed_cleanly:
+                if durable_msg_id is not None and not getattr(req, "temporary", False):
+                    try:
+                        partial_on_exit = "".join(parts).strip()
+                        exit_status = "cancelled" if user_cancelled else ("interrupted" if partial_on_exit else "failed")
+                        _checkpoint_assistant_message(
+                            durable_msg_id,
+                            chat_id,
+                            partial_on_exit,
+                            engine.telemetry.active_model,
+                            {**last_stats, "interrupted": exit_status == "interrupted", "cancelled": user_cancelled},
+                            generation_status=exit_status,
+                            finish_reason=exit_status,
+                            index_fts=bool(partial_on_exit),
+                        )
+                        if partial_on_exit:
+                            title_queue.enqueue(chat_id, prompt, partial_on_exit)
+                    except Exception:
+                        pass
+                engine.cancel_active(req_id)
+                dev_agent.cancel_all_active()
+                generation_state.cancel(req_id)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _persist_assistant(
+    chat_id: str,
+    content: str,
+    model: str,
+    meta: dict[str, Any],
+    *,
+    branch_id: str = "main",
+    parent_id: int | None = None,
+    generation_id: str = "",
+    generation_status: str = "completed",
+    finish_reason: str = "",
+) -> dict[str, Any]:
+    now = utc_now()
+    ver = {
+        "version_id": uuid.uuid4().hex[:10],
+        "content": content,
+        "model": model,
+        "metadata": meta,
+        "created_at": now,
+        "branch_id": branch_id,
+    }
+    with db.session() as sess:
+        msg = Message(
+            chat_id=chat_id,
+            parent_id=parent_id,
+            branch_id=branch_id,
+            role="assistant",
+            content=content,
+            model=model,
+            metadata_json=json.dumps(meta, ensure_ascii=False),
+            versions_json=json.dumps([ver], ensure_ascii=False),
+            selected_version=0,
+            generation_id=generation_id,
+            generation_status=generation_status,
+            finish_reason=finish_reason,
+            created_at=now,
+            updated_at=now,
+        )
+        sess.add(msg)
+        sess.flush()
+        msg_id = msg.id
+    if content:
+        db.index_message(msg_id, chat_id, content)
+    return {"message_id": msg_id, "version_index": 0, "version_count": 1}
+
+
+def _checkpoint_assistant_message(
+    message_id: int,
+    chat_id: str,
+    content: str,
+    model: str,
+    meta: dict[str, Any],
+    *,
+    generation_status: str = "generating",
+    finish_reason: str = "",
+    index_fts: bool = False,
+) -> dict[str, Any]:
+    now = utc_now()
+    with db.session() as sess:
+        m = sess.get(Message, message_id)
+        if not m or m.chat_id != chat_id:
+            return _persist_assistant(
+                chat_id,
+                content,
+                model,
+                meta,
+                generation_status=generation_status,
+                finish_reason=finish_reason,
+            )
+        versions = _parse_versions(m)
+        sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
+        if versions:
+            versions[sel]["content"] = content
+            versions[sel]["model"] = model
+            versions[sel]["metadata"] = meta
+        else:
+            versions = [{
+                "version_id": uuid.uuid4().hex[:10],
+                "content": content,
+                "model": model,
+                "metadata": meta,
+                "created_at": now,
+                "branch_id": m.branch_id or "main",
+            }]
+        m.content = content
+        m.model = model
+        m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        m.generation_status = generation_status
+        m.finish_reason = finish_reason
+        m.updated_at = now
+        sess.flush()
+        ver_count = len(versions)
+    if index_fts and content:
+        db.index_message(message_id, chat_id, content)
+    return {"message_id": message_id, "version_index": sel, "version_count": ver_count}
+
+
+def _append_message_version(
+    chat_id: str,
+    message_id: int,
+    content: str,
+    model: str,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    now = utc_now()
+    with db.session() as sess:
+        chat = sess.get(Chat, chat_id)
+        m = sess.get(Message, message_id)
+        if not chat or not m or m.chat_id != chat_id:
+            return _persist_assistant(chat_id, content, model, meta)
+        active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
+        has_later = any(x.id > m.id for x in active_msgs)
+        versions = _parse_versions(m)
+        new_branch = f"br_{uuid.uuid4().hex[:8]}" if has_later else (versions[m.selected_version].get("branch_id") if versions else (m.branch_id or "main"))
+        versions.append({
+            "version_id": uuid.uuid4().hex[:10],
+            "content": content,
+            "model": model,
+            "metadata": meta,
+            "created_at": now,
+            "branch_id": new_branch or "main",
+        })
+        sel = len(versions) - 1
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        m.selected_version = sel
+        m.content = content
+        m.model = model
+        m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        chat.updated_at = now
+        msg_id = m.id
+        vcount = len(versions)
+    db.index_message(msg_id, chat_id, content)
+    return {"message_id": msg_id, "version_index": sel, "version_count": vcount}
+
+
+def _update_message_version(
+    chat_id: str,
+    message_id: int,
+    content: str,
+    model: str,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    with db.session() as sess:
+        m = sess.get(Message, message_id)
+        if not m or m.chat_id != chat_id:
+            return _persist_assistant(chat_id, content, model, meta)
+        versions = _parse_versions(m)
+        sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1))
+        versions[sel]["content"] = content
+        versions[sel]["model"] = model
+        versions[sel]["metadata"] = meta
+        m.versions_json = json.dumps(versions, ensure_ascii=False)
+        m.content = content
+        m.model = model
+        m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        vcount = len(versions)
+        msg_id = m.id
+    db.index_message(msg_id, chat_id, content)
+    return {"message_id": msg_id, "version_index": sel, "version_count": vcount}
+
+
+@app.get("/api/slot-status")
+def slot_status() -> dict[str, Any]:
+    t = engine.telemetry
+    return {
+        "busy": t.status == "busy",
+        "state": t.status or "idle",
+        "request_id": t.active_request_id,
+    }
+
+
+# Generation state tracking for frontend-backend synchronization
+class GenerationState:
+    def __init__(self):
+        self.state = "idle"  # idle | preparing | generating | completed | cancelled | failed
+        self.request_id = None
+        self.chat_id = None
+        self._lock = threading.Lock()
+
+    def begin(self, request_id: str, chat_id: str) -> bool:
+        with self._lock:
+            if self.state not in ("idle", "completed", "cancelled", "failed"):
+                return False
+            self.state = "preparing"
+            self.request_id = request_id
+            self.chat_id = chat_id
+            return True
+
+    def set_generating(self, request_id: str | None = None):
+        with self._lock:
+            if request_id and self.request_id and request_id != self.request_id:
+                return
+            self.state = "generating"
+
+    def complete(self, request_id: str | None = None):
+        with self._lock:
+            if request_id and self.request_id and request_id != self.request_id:
+                return
+            self.state = "completed"
+            self.request_id = None
+            self.chat_id = None
+
+    def cancel(self, request_id: str | None = None):
+        with self._lock:
+            if request_id and self.request_id and request_id != self.request_id:
+                return
+            self.state = "cancelled"
+            self.request_id = None
+            self.chat_id = None
+
+    def fail(self, request_id: str | None = None):
+        with self._lock:
+            if request_id and self.request_id and request_id != self.request_id:
+                return
+            self.state = "failed"
+            self.request_id = None
+            self.chat_id = None
+
+    def status(self, conversation_id: str | None = None) -> dict:
+        with self._lock:
+            if conversation_id and self.chat_id and conversation_id != self.chat_id:
+                return {"state": "idle", "request_id": None, "chat_id": None, "other_active_chat_id": self.chat_id}
+            return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id}
+
+
+generation_state = GenerationState()
+
+
+@app.get("/api/generation-state")
+def generation_state_endpoint(conversation_id: str | None = None) -> dict[str, Any]:
+    return generation_state.status(conversation_id=conversation_id)
+
+
+class CancelReq(BaseModel):
+    request_id: str | None = None
+    conversation_id: str | None = None
+
+
+@app.post("/api/chat/cancel")
+@app.post("/api/cancel")
+def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
+    req_id = req.request_id if req else None
+    conv_id = req.conversation_id if req else None
+    st = generation_state.status()
+    if not req_id and conv_id and st.get("chat_id") == conv_id:
+        req_id = st.get("request_id")
+    cancelled = engine.cancel_active(req_id)
+    dev_agent.cancel_all_active()
+    if req_id or (conv_id and st.get("chat_id") == conv_id) or not conv_id:
+        generation_state.cancel(req_id)
+    return {"cancelled": cancelled, "request_id": req_id, "conversation_id": conv_id, "state": generation_state.status(conversation_id=conv_id)}
+
+
+@app.get("/api/diagnostics")
+def live_diagnostics() -> dict[str, Any]:
+    hw = detect_hardware()
+    t = engine.telemetry
+    now = time.time()
+    since_visible = round(now - t.last_visible_ts, 2) if t.last_visible_ts and t.status == "busy" else 0.0
+    active_tasks = [x for x in dev_agent.list_tasks(limit=10) if x["status"] == "running"]
+    ram_total_mb = round(hw.ram_total_bytes / (1024 * 1024)) if hw.ram_total_bytes else 0
+    ram_used_mb = round((hw.ram_total_bytes - hw.ram_available_bytes) / (1024 * 1024)) if hw.ram_total_bytes else 0
+    return {
+        "request_id": t.active_request_id,
+        "current_stage": t.current_stage,
+        "generated_tokens": t.last_generated_tokens,
+        "prompt_tokens": t.last_prompt_tokens,
+        "gen_tps": t.last_gen_tps,
+        "ttft_ms": t.last_ttft_ms,
+        "context_prep_ms": t.last_context_prep_ms,
+        "model_load_ms": t.load_time_ms,
+        "engine_startup_load_ms": t.load_time_ms,
+        "inference_duration_ms": t.last_duration_ms,
+        "total_duration_ms": round(t.last_duration_ms + t.last_context_prep_ms, 1) if t.last_duration_ms else t.last_duration_ms,
+        "timing_scope": {
+            "engine_startup_load_ms": "cached_startup",
+            "context_prep_ms": "last_request",
+            "ttft_ms": "last_request",
+            "inference_duration_ms": "last_request",
+            "total_duration_ms": "last_request_end_to_end",
+        },
+        "retry_count": t.last_retry_count,
+        "intent": t.last_intent,
+        "reasoning_effort": t.last_reasoning_effort,
+        "model": t.active_model,
+        "kv_type": t.kv_type,
+        "last_token_ts": t.last_token_ts,
+        "time_since_last_visible_s": since_visible,
+        "active_inference_status": t.status,
+        "active_background_tasks": len(active_tasks),
+        "gpu_utilization_pct": hw.gpu_utilization_pct,
+        "gpu_vram_used_mb": max(0, hw.gpu_vram_total_mb - hw.gpu_vram_free_mb),
+        "gpu_vram_free_mb": hw.gpu_vram_free_mb,
+        "gpu_vram_total_mb": hw.gpu_vram_total_mb,
+        "mmproj_loaded": bool(t.mmproj_path),
+        "ram_used_mb": ram_used_mb,
+        "ram_total_mb": ram_total_mb,
+        "cpu_utilization_pct": hw.cpu_utilization_pct,
+        "completion_reason": t.last_finish_reason,
+        "cancellation_status": t.cancellation_status,
+        "cleanup_status": t.cleanup_status,
+    }
+
+
+# --- Hugging Face & Engine Management ---
+@app.get("/api/models")
+def list_models() -> dict[str, Any]:
+    inv = hf_manager.list_inventory()
+    gguf_names = [m["name"] for m in inv if m["name"].endswith(".gguf") and "mmproj" not in m["name"].lower()]
+    if not gguf_names and engine.telemetry.active_model:
+        gguf_names = [engine.telemetry.active_model]
+    return {
+        "models": gguf_names,
+        "chat_models": gguf_names,
+        "loaded_models": [engine.telemetry.active_model] if engine.is_running() else [],
+        "tunnel_status": "online" if (engine.is_running() or gguf_names) else "offline",
+        "inventory": inv,
+        "downloads": hf_manager.get_download_status(),
+        "active_model": engine.telemetry.active_model,
+        "engine_running": engine.is_running(),
+        "engine_status": engine.telemetry.status,
+    }
+
+
+@app.post("/api/hf/download")
+def hf_download(req: HFDownloadReq) -> dict[str, Any]:
+    p = hf_manager.download_file(req.repo_id, req.filename, req.category, req.revision)
+    return {"ok": True, "path": str(p)}
+
+
+@app.post("/api/engine/start")
+def engine_start(req: EngineStartReq) -> dict[str, Any]:
+    mpath: Path | None = Path(req.model_path) if req.model_path else None
+    if not mpath and req.model_name:
+        for item in hf_manager.list_inventory():
+            if item.get("name") == req.model_name and item.get("path"):
+                mpath = Path(item["path"])
+                break
+        if not mpath:
+            raise HTTPException(status_code=404, detail=f"Model not found: {req.model_name}")
+    if not mpath:
+        mpath = hf_manager.find_primary_instruct_gguf()
+    if not mpath:
+        raise HTTPException(status_code=404, detail="No GGUF model found.")
+    mmproj = Path(req.mmproj_path) if req.mmproj_path else (None if req.model_name else hf_manager.find_mmproj_gguf())
+    return engine.start(
+        mpath,
+        mmproj_path=mmproj,
+        n_gpu_layers=req.n_gpu_layers,
+        ctx_size=req.ctx_size,
+        flash_attn=req.flash_attn,
+    )
+
+
+@app.post("/api/engine/stop")
+def engine_stop() -> dict[str, Any]:
+    engine.stop()
+    return {"stopped": True}
+
+
+@app.post("/api/engine/unload-vision")
+def engine_unload_vision() -> dict[str, Any]:
+    """Safely restart llama-server without mmproj to reclaim VRAM after vision tasks."""
+    if not engine.is_running() or not engine.telemetry.mmproj_path:
+        return {"ok": True, "mmproj_loaded": False, "changed": False}
+    mpath = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
+    if not mpath or not mpath.exists():
+        raise HTTPException(status_code=404, detail="Primary model file not found.")
+    res = engine.start(
+        mpath,
+        mmproj_path=None,
+        n_gpu_layers=engine.telemetry.gpu_layers_loaded or 99,
+        ctx_size=engine.telemetry.context_length or 8192,
+        flash_attn=True,
+    )
+    return {"ok": True, "mmproj_loaded": False, "changed": True, "engine": res}
+
+
+class ArtifactEditReq(BaseModel):
+    content: str = Field(..., max_length=200000)
+    title: str | None = Field(None, max_length=200)
+    original_content: str | None = Field(None, max_length=200000)
+
+
+class ArtifactExportReq(BaseModel):
+    title: str = Field("artifact", max_length=200)
+    content: str = Field(..., max_length=200000)
+    format: str = Field("md", pattern="^(md|txt|docx|pdf)$")
+
+
+@app.patch("/api/chats/{chat_id}/messages/{message_id}/artifact")
+def save_message_artifact_edit(chat_id: str, message_id: int, req: ArtifactEditReq) -> dict[str, Any]:
+    """Persist inline Writing Artifact edits back to SQLite with version history."""
+    with db.session() as sess:
+        _require_user_chat(sess, chat_id)
+        msg = sess.query(Message).filter(Message.id == message_id, Message.chat_id == chat_id).first()
+        if not msg:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        try:
+            meta = json.loads(msg.metadata_json or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        hist = meta.get("artifact_versions")
+        if not isinstance(hist, list):
+            hist = []
+        hist.append({
+            "content": req.content,
+            "title": req.title or "Writing Artifact",
+            "saved_at": utc_now(),
+        })
+        meta["artifact_versions"] = hist[-20:]
+        if req.original_content and req.original_content in (msg.content or ""):
+            msg.content = msg.content.replace(req.original_content, req.content, 1)
+        elif msg.role == "assistant":
+            # Replace first ```writing|thinkframe-writing|prompt block content safely
+            pattern = re.compile(
+                r"(^[ \t]*(`{3,}|~{3,})[ \t]*(?:writing|thinkframe-writing|prompt)[ \t]*\n)([\s\S]*?)(\n[ \t]*\2[ \t]*$)",
+                re.MULTILINE | re.IGNORECASE,
+            )
+            if pattern.search(msg.content or ""):
+                msg.content = pattern.sub(lambda m: m.group(1) + req.content.strip() + m.group(4), msg.content, count=1)
+        msg.metadata_json = json.dumps(meta)
+        # Keep active entry in versions_json synchronized (used by _serialize_message)
+        versions = _parse_versions(msg)
+        if versions:
+            sel = max(0, min(int(getattr(msg, "selected_version", 0) or 0), len(versions) - 1))
+            versions[sel]["content"] = msg.content
+            cur_meta = versions[sel].get("metadata")
+            if not isinstance(cur_meta, dict):
+                cur_meta = {}
+            cur_meta["artifact_versions"] = meta["artifact_versions"]
+            versions[sel]["metadata"] = cur_meta
+            msg.versions_json = json.dumps(versions)
+        return {"ok": True, "message_id": message_id, "version_count": len(meta["artifact_versions"])}
+
+
+@app.post("/api/artifacts/export")
+def export_artifact(req: ArtifactExportReq):
+    """Export a Writing Artifact as genuine .md, .txt, .docx, or .pdf."""
+    import io
+    import subprocess
+    import tempfile
+    from fastapi.responses import Response
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", (req.title or "artifact").strip()).strip("-").lower() or "artifact"
+    fmt = req.format.lower()
+    if fmt == "pdf":
+        script = PROJECT_ROOT / "scripts" / "export_pdf.mjs"
+        if not script.exists():
+            raise HTTPException(status_code=501, detail="PDF export script missing.")
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            out_path = Path(tf.name)
+        try:
+            proc = subprocess.run(
+                ["node", str(script), str(out_path)],
+                input=json.dumps({"title": req.title, "content": req.content}).encode("utf-8"),
+                capture_output=True,
+                timeout=30,
+                cwd=str(PROJECT_ROOT),
+            )
+            if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+                raise HTTPException(status_code=500, detail=f"PDF generation failed: {proc.stderr.decode('utf-8', 'replace')[:200]}")
+            pdf_bytes = out_path.read_bytes()
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="{slug}.pdf"'},
+            )
+        finally:
+            try:
+                out_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+    if fmt == "md":
+        return Response(
+            content=req.content.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{slug}.md"'},
+        )
+    if fmt == "txt":
+        plain = re.sub(r"^#{1,6}\s+", "", req.content, flags=re.MULTILINE)
+        plain = re.sub(r"\*\*(.*?)\*\*", r"\1", plain)
+        return Response(
+            content=plain.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{slug}.txt"'},
+        )
+    # Genuine DOCX export via python-docx
+    from docx import Document
+    doc = Document()
+    if req.title:
+        doc.add_heading(req.title, level=0)
+    in_code = False
+    code_buf: list[str] = []
+    for line in req.content.replace("\r\n", "\n").split("\n"):
+        if re.match(r"^\s*(`{3,}|~{3,})", line):
+            if in_code:
+                p = doc.add_paragraph()
+                r = p.add_run("\n".join(code_buf))
+                r.font.name = "Consolas"
+                code_buf = []
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_buf.append(line)
+            continue
+        hm = re.match(r"^(#{1,4})\s+(.+)$", line)
+        if hm:
+            lvl = min(4, len(hm.group(1)))
+            doc.add_heading(re.sub(r"\*\*", "", hm.group(2)).strip(), level=lvl)
+        elif re.match(r"^\s*[-*]\s+(.+)$", line):
+            doc.add_paragraph(re.sub(r"^\s*[-*]\s+", "", line), style="List Bullet")
+        elif line.strip():
+            doc.add_paragraph(re.sub(r"\*\*(.*?)\*\*", r"\1", line))
+    if code_buf:
+        p = doc.add_paragraph()
+        r = p.add_run("\n".join(code_buf))
+        r.font.name = "Consolas"
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.docx"'},
+    )
+
+
+# --- Image Upload & Generation ---
+@app.get("/api/uploads/{filename}")
+def serve_upload(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    if safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    target = (CONFIG.uploads_dir / safe_name).resolve()
+    if not str(target).startswith(str(CONFIG.uploads_dir.resolve())) or not target.exists():
+        raise HTTPException(status_code=404, detail="Uploaded file not found.")
+    return FileResponse(target)
+
+
+@app.post("/api/images/upload")
+async def upload_image(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    uid = uuid.uuid4().hex
+    ext = Path(file.filename or "upload.png").suffix or ".png"
+    dest = CONFIG.uploads_dir / f"{uid}{ext}"
+    dest.write_bytes(raw)
+    return {"ok": True, "id": uid, "path": str(dest), "filename": file.filename}
+
+
+_GPU_WORKLOAD_LOCK = threading.Lock()
+_LAST_VISION_ACTIVITY_TS: float = 0.0
+_VISION_IDLE_TIMEOUT_SEC = 300
+
+
+def _vision_idle_reaper() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            if (
+                _LAST_VISION_ACTIVITY_TS > 0
+                and engine.is_running()
+                and engine.telemetry.mmproj_path
+                and engine.telemetry.status != "busy"
+                and (time.time() - _LAST_VISION_ACTIVITY_TS) >= _VISION_IDLE_TIMEOUT_SEC
+            ):
+                if _GPU_WORKLOAD_LOCK.acquire(blocking=False):
+                    try:
+                        if engine.is_running() and engine.telemetry.mmproj_path and engine.telemetry.status != "busy":
+                            mpath = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
+                            if mpath and mpath.exists():
+                                engine.start(
+                                    mpath,
+                                    mmproj_path=None,
+                                    n_gpu_layers=engine.telemetry.gpu_layers_loaded or 99,
+                                    ctx_size=engine.telemetry.context_length or 8192,
+                                    flash_attn=True,
+                                )
+                    finally:
+                        _GPU_WORKLOAD_LOCK.release()
+        except Exception:
+            pass
+
+
+threading.Thread(target=_vision_idle_reaper, daemon=True, name="vision-idle-reaper").start()
+
+
+@app.post("/api/images/generate")
+def api_generate_image(req: ImageGenReq) -> dict[str, Any]:
+    with _GPU_WORKLOAD_LOCK:
+        hw = detect_hardware()
+        needs_swap = bool(hw.gpu_vram_total_mb and hw.gpu_vram_free_mb < 1200 and engine.is_running())
+        prev_model = Path(engine.telemetry.model_path) if (needs_swap and engine.telemetry.model_path) else None
+        prev_mmproj = Path(engine.telemetry.mmproj_path) if (needs_swap and engine.telemetry.mmproj_path) else None
+        prev_ctx = engine.telemetry.context_length or 8192
+        prev_layers = engine.telemetry.gpu_layers_loaded or 99
+        transitioned = False
+        try:
+            if needs_swap:
+                engine.stop()
+                time.sleep(0.8)
+                transitioned = True
+            res = image_gen.generate(
+                req.prompt,
+                negative_prompt=req.negative_prompt,
+                width=req.width,
+                height=req.height,
+                steps=req.steps,
+                seed=req.seed,
+                chat_id=req.chat_id,
+            )
+            if isinstance(res, dict):
+                res["gpu_transition"] = transitioned
+            return res
+        finally:
+            if transitioned and prev_model and prev_model.exists():
+                try:
+                    engine.start(
+                        prev_model,
+                        mmproj_path=prev_mmproj if (prev_mmproj and prev_mmproj.exists()) else None,
+                        n_gpu_layers=prev_layers,
+                        ctx_size=prev_ctx,
+                        flash_attn=True,
+                    )
+                except Exception:
+                    pass
+
+
+@app.get("/api/images")
+def list_generated_images() -> list[dict[str, Any]]:
+    with db.session() as sess:
+        rows = sess.query(GeneratedImage).order_by(GeneratedImage.created_at.desc()).limit(50).all()
+        return [
+            {
+                "id": r.id,
+                "url": f"/api/images/file/{r.id}.png",
+                "prompt": r.prompt,
+                "seed": r.seed,
+                "width": r.width,
+                "height": r.height,
+                "duration_ms": r.duration_ms,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]
+
+
+@app.get("/api/images/file/{filename}")
+def get_generated_image_file(filename: str):
+    safe = Path(filename).name
+    p = CONFIG.generated_images_dir / safe
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Image not found")
+    return FileResponse(p)
+
+
+@app.get("/api/screenshots/{filename}")
+def get_screenshot_file(filename: str):
+    safe = Path(filename).name
+    p = CONFIG.screenshots_dir / safe
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    return FileResponse(p)
+
+
+# --- Documents & Memory ---
+@app.post("/api/documents/upload")
+async def upload_document(file: UploadFile = File(...), project_id: str | None = None) -> dict[str, Any]:
+    raw = await file.read()
+    return knowledge.ingest_document(
+        file.filename or "document.txt",
+        raw,
+        project_id=project_id,
+        mime_type=file.content_type or "application/octet-stream",
+    )
+
+
+@app.get("/api/documents/search")
+def search_documents(q: str) -> list[dict[str, Any]]:
+    return knowledge.search_documents(q)
+
+
+@app.post("/api/memories")
+def add_memory(req: MemoryReq) -> dict[str, Any]:
+    return knowledge.add_memory(req.content, req.category, req.project_id)
+
+
+@app.get("/api/memories")
+def search_memories(q: str = "", project_id: str | None = None) -> list[dict[str, Any]]:
+    return knowledge.search_memories(q, project_id)
+
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory(memory_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        m = sess.get(MemoryItem, memory_id)
+        if not m:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        sess.delete(m)
+    return {"deleted": True, "id": memory_id}
+
+
+@app.delete("/api/memories")
+def clear_memories() -> dict[str, Any]:
+    with db.session() as sess:
+        count = sess.query(MemoryItem).delete()
+    return {"cleared": count}
+
+
+# --- Workspace, Code Intelligence, GitHub, Tools, Tasks ---
+@app.get("/api/workspace/files")
+def workspace_files(prefix: str = "") -> list[str]:
+    return tools.code_index.list_files(prefix)
+
+
+@app.get("/api/workspace/file")
+def workspace_read_file(path: str) -> dict[str, Any]:
+    return tools.execute("read_file", {"path": path, "start_line": 1, "end_line": 500})
+
+
+@app.post("/api/workspace/tools")
+def execute_tool(req: ToolExecReq) -> dict[str, Any]:
+    return tools.execute(req.name, req.args, allow_write=req.allow_write, allow_git_write=req.allow_git_write)
+
+
+class TaskCreateReq(BaseModel):
+    title: str = Field(..., min_length=1, max_length=250)
+    goal: str = Field(..., min_length=1, max_length=16000)
+    project_id: str | None = None
+    background: bool = True
+
+
+@app.post("/api/tasks")
+def create_and_start_task(req: TaskCreateReq) -> dict[str, Any]:
+    task = dev_agent.create_task(req.title, req.goal, project_id=req.project_id)
+    if req.background:
+        dev_agent.start_task_background(task["id"])
+    return dev_agent.get_task(task["id"]) or task
+
+
+@app.get("/api/tasks")
+def list_tasks() -> list[dict[str, Any]]:
+    return dev_agent.list_tasks()
+
+
+@app.get("/api/tasks/{task_id}")
+def get_task(task_id: str) -> dict[str, Any]:
+    t = dev_agent.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return t
+
+
+@app.post("/api/tasks/{task_id}/pause")
+def pause_task(task_id: str) -> dict[str, Any]:
+    dev_agent.pause_task(task_id)
+    return {"paused": True}
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_task(task_id: str) -> dict[str, Any]:
+    dev_agent.cancel_task(task_id)
+    return {"cancelled": True}
+
+
+@app.post("/api/tasks/{task_id}/resume")
+def resume_task(task_id: str) -> dict[str, Any]:
+    res = dev_agent.resume_task(task_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return res
+
+
+@app.get("/api/workspace/dependents")
+def workspace_dependents(path: str) -> dict[str, Any]:
+    return {"path": path, "dependents": tools.code_index.get_dependents(path)}
+
+
+@app.get("/api/library")
+def list_library(q: str = "", kind: str = "all") -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    q_low = q.strip().lower()
+    with db.session() as sess:
+        if kind in ("all", "document"):
+            for doc in sess.query(DocumentRecord).order_by(DocumentRecord.created_at.desc()).limit(100).all():
+                if q_low and q_low not in (doc.filename or "").lower():
+                    continue
+                items.append({
+                    "id": doc.id,
+                    "kind": "document",
+                    "name": doc.filename,
+                    "mime_type": doc.mime_type,
+                    "size_bytes": doc.size_bytes,
+                    "created_at": doc.created_at,
+                    "url": f"/api/documents/{doc.id}/download",
+                })
+        if kind in ("all", "image"):
+            for img in sess.query(GeneratedImage).order_by(GeneratedImage.created_at.desc()).limit(100).all():
+                name = (img.prompt or "Generated Image")[:60]
+                if q_low and q_low not in name.lower():
+                    continue
+                items.append({
+                    "id": img.id,
+                    "kind": "image",
+                    "name": name,
+                    "mime_type": "image/png",
+                    "size_bytes": Path(img.file_path).stat().st_size if img.file_path and Path(img.file_path).exists() else 0,
+                    "chat_id": img.chat_id,
+                    "created_at": img.created_at,
+                    "url": f"/api/images/file/{img.id}.png",
+                })
+    items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return items
+
+
+@app.get("/api/documents/{doc_id}/download")
+def download_document(doc_id: str):
+    with db.session() as sess:
+        doc = sess.get(DocumentRecord, doc_id)
+        if not doc or not doc.storage_path or not Path(doc.storage_path).exists():
+            raise HTTPException(status_code=404, detail="Document not found")
+        return FileResponse(doc.storage_path, filename=doc.filename)
+
+
+@app.delete("/api/library/{kind}/{item_id}")
+def delete_library_item(kind: str, item_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        if kind == "document":
+            doc = sess.get(DocumentRecord, item_id)
+            if not doc:
+                raise HTTPException(status_code=404, detail="Document not found")
+            sess.delete(doc)
+            return {"deleted": True, "id": item_id}
+        if kind == "image":
+            img = sess.get(GeneratedImage, item_id)
+            if not img:
+                raise HTTPException(status_code=404, detail="Image not found")
+            sess.delete(img)
+            return {"deleted": True, "id": item_id}
+    raise HTTPException(status_code=400, detail="Unsupported library item kind")
+
+
+@app.get("/api/projects")
+def list_projects(include_archived: bool = False) -> list[dict[str, Any]]:
+    with db.session() as sess:
+        q = sess.query(Project)
+        if not include_archived:
+            q = q.filter((Project.archived == False) | (Project.archived.is_(None)))
+        rows = q.order_by(Project.updated_at.desc()).limit(50).all()
+        return [
+            {
+                "id": r.id,
+                "name": r.name,
+                "description": r.description,
+                "instructions": getattr(r, "instructions", "") or "",
+                "icon": getattr(r, "icon", "folder") or "folder",
+                "color": getattr(r, "color", "#A8D5BA") or "#A8D5BA",
+                "archived": bool(getattr(r, "archived", False)),
+                "repo_path": r.repo_path,
+                "github_repo": r.github_repo,
+                "branch": r.branch,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]
+
+
+@app.post("/api/projects")
+def create_project(req: ProjectReq) -> dict[str, Any]:
+    pid = uuid.uuid4().hex
+    now = utc_now()
+    with db.session() as sess:
+        sess.add(Project(
+            id=pid,
+            name=req.name.strip(),
+            description=req.description,
+            instructions=req.instructions,
+            icon=req.icon,
+            color=req.color,
+            repo_path=req.repo_path,
+            github_repo=req.github_repo,
+            branch=req.branch,
+            created_at=now,
+            updated_at=now,
+        ))
+    return {
+        "id": pid,
+        "name": req.name.strip(),
+        "instructions": req.instructions,
+        "icon": req.icon,
+        "color": req.color,
+        "branch": req.branch,
+        "created_at": now,
+    }
+
+
+@app.patch("/api/projects/{project_id}")
+def patch_project(project_id: str, req: ProjectPatchReq) -> dict[str, Any]:
+    with db.session() as sess:
+        p = sess.get(Project, project_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if req.name is not None and req.name.strip():
+            p.name = req.name.strip()[:200]
+        if req.description is not None:
+            p.description = req.description
+        if req.instructions is not None:
+            p.instructions = req.instructions
+        if req.icon is not None:
+            p.icon = req.icon[:32]
+        if req.color is not None:
+            p.color = req.color[:32]
+        if req.archived is not None:
+            p.archived = req.archived
+        p.updated_at = utc_now()
+        return {
+            "id": p.id,
+            "name": p.name,
+            "instructions": getattr(p, "instructions", "") or "",
+            "icon": getattr(p, "icon", "folder") or "folder",
+            "color": getattr(p, "color", "#A8D5BA") or "#A8D5BA",
+            "archived": bool(getattr(p, "archived", False)),
+        }
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        p = sess.get(Project, project_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Project not found")
+        sess.delete(p)
+    return {"deleted": True, "id": project_id}
+
+
+@app.get("/api/projects/{project_id}/sources")
+def list_project_sources(project_id: str) -> list[dict[str, Any]]:
+    with db.session() as sess:
+        p = sess.get(Project, project_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Project not found")
+        rows = (
+            sess.query(ProjectSource)
+            .filter(ProjectSource.project_id == project_id)
+            .order_by(ProjectSource.created_at.desc())
+            .limit(100)
+            .all()
+        )
+        return [
+            {
+                "id": r.id,
+                "project_id": r.project_id,
+                "title": r.title,
+                "content": r.content,
+                "source_chat_id": r.source_chat_id,
+                "source_message_id": r.source_message_id,
+                "version_id": r.version_id,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]
+
+
+@app.post("/api/projects/{project_id}/sources")
+def add_project_source(project_id: str, req: ProjectSourceReq) -> dict[str, Any]:
+    with db.session() as sess:
+        p = sess.get(Project, project_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if req.source_chat_id and req.source_message_id is not None:
+            existing = (
+                sess.query(ProjectSource)
+                .filter(
+                    ProjectSource.project_id == project_id,
+                    ProjectSource.source_chat_id == req.source_chat_id,
+                    ProjectSource.source_message_id == req.source_message_id,
+                    ProjectSource.version_id == (req.version_id or ""),
+                )
+                .first()
+            )
+            if existing:
+                return {
+                    "id": existing.id,
+                    "project_id": existing.project_id,
+                    "title": existing.title,
+                    "duplicate": True,
+                    "created_at": existing.created_at,
+                }
+        sid = uuid.uuid4().hex
+        now = utc_now()
+        src = ProjectSource(
+            id=sid,
+            project_id=project_id,
+            title=req.title.strip()[:255],
+            content=req.content,
+            source_chat_id=req.source_chat_id,
+            source_message_id=req.source_message_id,
+            version_id=req.version_id or "",
+            created_at=now,
+        )
+        sess.add(src)
+    return {"id": sid, "project_id": project_id, "title": req.title.strip()[:255], "created_at": now}
+
+
+@app.delete("/api/projects/{project_id}/sources/{source_id}")
+def delete_project_source(project_id: str, source_id: str) -> dict[str, Any]:
+    with db.session() as sess:
+        s = sess.get(ProjectSource, source_id)
+        if not s or s.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Project source not found")
+        sess.delete(s)
+    return {"deleted": True, "id": source_id}
+
+
+@app.get("/api/github/status")
+def github_status() -> dict[str, Any]:
+    return {
+        "auth": github_client.is_authenticated(),
+        "local_git": github_client.git_status(PROJECT_ROOT),
+    }
+
+
+@app.post("/api/github/token")
+def github_save_token(req: GitHubTokenReq) -> dict[str, Any]:
+    ok = save_github_token_secure(req.token)
+    return {"saved": ok, "auth": github_client.is_authenticated()}
+
+
+@app.post("/api/github/oauth/start")
+def github_oauth_start(client_id: str = "") -> dict[str, Any]:
+    cid = client_id.strip() or os.getenv("GITHUB_OAUTH_CLIENT_ID", "")
+    if not cid:
+        return {
+            "ok": False,
+            "setup_required": True,
+            "message": "Set GITHUB_OAUTH_CLIENT_ID or pass client_id from a registered GitHub OAuth App (Device Flow enabled).",
+        }
+    return {"ok": True, **github_client.start_device_flow(cid)}
+
+
+@app.post("/api/github/oauth/poll")
+def github_oauth_poll(client_id: str, device_code: str) -> dict[str, Any]:
+    cid = client_id.strip() or os.getenv("GITHUB_OAUTH_CLIENT_ID", "")
+    return github_client.poll_device_flow(cid, device_code)
+
+
+@app.post("/api/github/disconnect")
+def github_disconnect() -> dict[str, Any]:
+    disconnect_github()
+    return {"disconnected": True, "auth": github_client.is_authenticated()}
+
+
+@app.get("/api/github/orgs")
+def github_orgs() -> list[dict[str, Any]]:
+    return github_client.list_orgs()
+
+
+@app.get("/api/github/repos")
+def github_repos() -> list[dict[str, Any]]:
+    return github_client.list_repos()
+
+
+@app.get("/api/github/repo/{owner}/{repo}/branches")
+def github_branches(owner: str, repo: str) -> list[str]:
+    return github_client.list_branches(f"{owner}/{repo}")
+
+
+@app.get("/api/github/repo/{owner}/{repo}/actions")
+def github_actions(owner: str, repo: str) -> list[dict[str, Any]]:
+    return github_client.get_actions_runs(f"{owner}/{repo}")
+
+
+@app.get("/api/github/repo/{owner}/{repo}/pulls")
+def github_pulls(owner: str, repo: str) -> list[dict[str, Any]]:
+    return github_client.list_pull_requests(f"{owner}/{repo}")
+
+
+@app.get("/api/github/repo/{owner}/{repo}/issues")
+def github_issues(owner: str, repo: str) -> list[dict[str, Any]]:
+    return github_client.list_issues(f"{owner}/{repo}")
+
+
+@app.get("/api/github/repo/{owner}/{repo}/commits")
+def github_commits(owner: str, repo: str, branch: str = "main") -> list[dict[str, Any]]:
+    return github_client.list_commits(f"{owner}/{repo}", branch=branch)
+
+
+# --- Static Web Frontend ---
+# --- Unified API Connector Plugin System (V3.3) ---
+class ConnectorExecReq(BaseModel):
+    action: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    authorized: bool = False
+
+
+class ConnectorPermsReq(BaseModel):
+    permissions: list[str]
+
+
+class ConnectorWorkflowReq(BaseModel):
+    workflow: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    authorized: bool = False
+
+
+@app.get("/api/connectors")
+def list_connectors() -> dict[str, Any]:
+    return {
+        "connectors": connector_registry.list_statuses(),
+        "audit": connector_registry.audit.recent(limit=25),
+    }
+
+
+@app.post("/api/connectors/{provider}/connect")
+def connect_connector(provider: str) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    return connector_registry.oauth.start_authorization(provider)
+
+
+@app.post("/api/connectors/{provider}/oauth/poll")
+def poll_connector_oauth(provider: str, device_code: str) -> dict[str, Any]:
+    res = connector_registry.oauth.poll_device_flow(provider, device_code)
+    if res.get("ok"):
+        plugin = connector_registry.get(provider)
+        if plugin:
+            res["account"] = plugin.discover_account()
+    return res
+
+
+@app.get("/api/connectors/{provider}/oauth/callback")
+def connector_oauth_callback(provider: str, code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+    if error:
+        return HTMLResponse(f"<h3>Authorization failed: {error}</h3><script>window.close();</script>")
+    res = connector_registry.oauth.complete_pkce_callback(provider, code, state)
+    if res.get("ok"):
+        plugin = connector_registry.get(provider)
+        if plugin:
+            plugin.discover_account()
+        return HTMLResponse("<h3>Connected! You may close this window.</h3><script>window.opener?.postMessage({type:'connector-oauth-done'}, '*'); window.close();</script>")
+    return HTMLResponse(f"<h3>Authorization error: {res.get('error', 'Unknown')}</h3>", status_code=400)
+
+
+@app.post("/api/connectors/{provider}/disconnect")
+def disconnect_connector(provider: str) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    res = plugin.disconnect()
+    connector_registry.audit.record(provider=provider, action="disconnect", permission="delete", ok=True, detail="Disconnected and removed credentials")
+    return res
+
+
+@app.post("/api/connectors/{provider}/reconnect")
+def reconnect_connector(provider: str) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    if plugin.refresh_token_if_needed() or plugin.health_check().get("ok"):
+        return {"ok": True, "status": "connected", "account": plugin.discover_account()}
+    return connector_registry.oauth.start_authorization(provider)
+
+
+@app.get("/api/connectors/{provider}/resources")
+def connector_resources(provider: str, q: str = "", limit: int = 25) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    if not plugin.is_connected():
+        return {"ok": False, "connected": False, "resources": [], "status": "user_authorization_required"}
+    items = [r.to_dict() for r in plugin.discover_resources(query=q, limit=limit)]
+    return {"ok": True, "connected": True, "resources": items}
+
+
+@app.patch("/api/connectors/{provider}/permissions")
+def update_connector_permissions(provider: str, req: ConnectorPermsReq) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    perms = plugin.set_granted_permissions(req.permissions)
+    return {"ok": True, "provider": provider, "permissions": perms}
+
+
+@app.post("/api/connectors/{provider}/execute")
+def execute_connector_action(provider: str, req: ConnectorExecReq) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    return connector_registry.executor.execute(plugin, req.action, req.args, authorized=req.authorized)
+
+
+@app.get("/api/connectors/audit")
+def connector_audit(provider: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    return connector_registry.audit.recent(limit=limit, provider=provider)
+
+
+@app.post("/api/connectors/workflow")
+def run_connector_workflow(req: ConnectorWorkflowReq) -> dict[str, Any]:
+    return workflow_engine.run_workflow(req.workflow, req.params, authorized=req.authorized)
+
+
+class ConnectorDevConfigReq(BaseModel):
+    client_id: str = ""
+    callback_url: str = ""
+
+
+@app.get("/api/connectors/configs")
+def list_connector_configs() -> dict[str, Any]:
+    from .connectors.authentication import PROVIDER_OAUTH_CONFIGS
+    return {
+        "configs": [connector_registry.oauth.get_developer_config(p) for p in PROVIDER_OAUTH_CONFIGS]
+    }
+
+
+@app.post("/api/connectors/{provider}/config")
+def save_connector_config(provider: str, req: ConnectorDevConfigReq) -> dict[str, Any]:
+    res = connector_registry.oauth.set_developer_config(provider, req.client_id, req.callback_url)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Unknown provider"))
+    return res
+
+
+@app.post("/api/connectors/{provider}/test")
+def test_connector_connection(provider: str) -> dict[str, Any]:
+    plugin = connector_registry.get(provider)
+    if not plugin:
+        raise HTTPException(status_code=404, detail=f"Unknown connector: {provider}")
+    cfg = connector_registry.oauth.get_developer_config(provider)
+    health = plugin.health_check() if hasattr(plugin, "health_check") else {"connected": plugin.is_connected()}
+    return {"ok": True, "provider": provider, "config": cfg, "health": health}
+
+
+# --- Custom Plugins, Plugin Archives, MCP Servers, and Skills ---
+
+
+@app.get("/api/plugins")
+def list_user_plugins() -> dict[str, Any]:
+    return {
+        "plugins": plugins_mgr.list_plugins(),
+        "mcp_servers": plugins_mgr.list_mcp_servers(),
+    }
+
+
+@app.post("/api/plugins")
+def create_user_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        plugin = plugins_mgr.create_or_update_plugin(payload)
+        return {"ok": True, "plugin": plugin}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/plugins/{plugin_id}")
+def update_user_plugin(plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        plugin = plugins_mgr.create_or_update_plugin(payload, plugin_id=plugin_id)
+        return {"ok": True, "plugin": plugin}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/plugins/{plugin_id}/toggle")
+def toggle_user_plugin(plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        plugin = plugins_mgr.toggle_plugin(plugin_id, bool(payload.get("enabled", True)))
+        return {"ok": True, "plugin": plugin}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Plugin not found") from exc
+
+
+@app.delete("/api/plugins/{plugin_id}")
+def delete_user_plugin(plugin_id: str) -> dict[str, Any]:
+    if not plugins_mgr.delete_plugin(plugin_id):
+        raise HTTPException(status_code=404, detail="Plugin not found")
+    return {"ok": True}
+
+
+@app.post("/api/plugins/archive/inspect")
+async def inspect_plugin_archive(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    try:
+        return plugins_mgr.inspect_archive(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/plugins/archive/install")
+async def install_plugin_archive(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    try:
+        plugin = plugins_mgr.install_archive(raw)
+        return {"ok": True, "plugin": plugin}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/mcp/servers")
+def list_mcp_servers() -> dict[str, Any]:
+    return {"servers": plugins_mgr.list_mcp_servers()}
+
+
+@app.post("/api/mcp/servers")
+def add_mcp_server(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        srv = plugins_mgr.add_mcp_server(payload)
+        if payload.get("auto_connect", True):
+            srv = plugins_mgr.connect_mcp_server(srv["id"])
+        return {"ok": True, "server": srv}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/mcp/servers/{server_id}/connect")
+def connect_mcp_server(server_id: str) -> dict[str, Any]:
+    try:
+        srv = plugins_mgr.connect_mcp_server(server_id)
+        return {"ok": True, "server": srv}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="MCP server not found") from exc
+
+
+@app.patch("/api/mcp/servers/{server_id}/toggle")
+def toggle_mcp_server(server_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        srv = plugins_mgr.toggle_mcp_server(server_id, bool(payload.get("enabled", True)))
+        return {"ok": True, "server": srv}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="MCP server not found") from exc
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+def delete_mcp_server(server_id: str) -> dict[str, Any]:
+    if not plugins_mgr.delete_mcp_server(server_id):
+        raise HTTPException(status_code=404, detail="MCP server not found")
+    return {"ok": True}
+
+
+@app.post("/api/mcp/servers/{server_id}/call")
+def call_mcp_server_tool(server_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    tool_name = str(payload.get("tool") or "").strip()
+    if not tool_name:
+        raise HTTPException(status_code=400, detail="tool name is required")
+    try:
+        return plugins_mgr.call_mcp_tool(server_id, tool_name, payload.get("arguments") or {})
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="MCP server not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"MCP tool execution failed: {exc}") from exc
+
+
+@app.post("/api/plugins/{plugin_id}/execute")
+def execute_user_plugin(plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    tool_name = str(payload.get("tool") or "").strip()
+    if not tool_name:
+        raise HTTPException(status_code=400, detail="tool name is required")
+    try:
+        return plugins_mgr.execute_user_plugin_tool(plugin_id, tool_name, payload.get("arguments") or {})
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Plugin not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Plugin execution failed: {exc}") from exc
+
+
+@app.get("/api/skills")
+def list_skills() -> dict[str, Any]:
+    return {"skills": plugins_mgr.list_skills()}
+
+
+@app.post("/api/skills")
+def create_or_import_skill(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        skill = plugins_mgr.create_or_update_skill(payload)
+        return {"ok": True, "skill": skill}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/skills/{skill_id}")
+def update_skill(skill_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        skill = plugins_mgr.create_or_update_skill(payload, skill_id=skill_id)
+        return {"ok": True, "skill": skill}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/skills/{skill_id}/toggle")
+def toggle_skill(skill_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        skill = plugins_mgr.toggle_skill(skill_id, bool(payload.get("enabled", True)))
+        return {"ok": True, "skill": skill}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Skill not found") from exc
+
+
+@app.delete("/api/skills/{skill_id}")
+def delete_skill(skill_id: str) -> dict[str, Any]:
+    if not plugins_mgr.delete_skill(skill_id):
+        raise HTTPException(status_code=404, detail="Skill not found")
+    return {"ok": True}
+
+
+class VoiceTTSReq(BaseModel):
+    text: str = Field(..., min_length=1, max_length=3500)
+    rate: int = 0
+
+
+@app.get("/api/voice/status")
+def voice_status() -> dict[str, Any]:
+    return voice_engine.status()
+
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(file: UploadFile = File(...), language: str = "auto") -> dict[str, Any]:
+    data = await file.read()
+    return voice_engine.transcribe_bytes(data, filename=file.filename or "recording.webm", language=language)
+
+
+@app.post("/api/voice/tts")
+def voice_tts(req: VoiceTTSReq):
+    from fastapi.responses import Response
+    wav = voice_engine.synthesize_wav(req.text, rate=req.rate)
+    if not wav:
+        raise HTTPException(status_code=503, detail="Local speech synthesis unavailable")
+    return Response(content=wav, media_type="audio/wav")
+
+
+@app.get("/")
+@app.get("/library")
+@app.get("/apps")
+@app.get("/plugins")
+@app.get("/workspace")
+@app.get("/settings")
+@app.get("/settings/{tab}")
+@app.get("/c/{chat_id}")
+@app.get("/projects/{project_id}")
+def serve_index(chat_id: str | None = None, project_id: str | None = None, tab: str | None = None):
+    return FileResponse(WEB_DIR / "index.html")
+
+
+if WEB_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

@@ -8,10 +8,55 @@ MODE_PARAMS = {
     "deep": {"think": True, "num_predict": 1792},
 }
 
+# Response token budgets by intent category
+RESPONSE_BUDGETS = {
+    "greeting": 48,
+    "casual": 96,
+    "acknowledgment": 32,
+    "farewell": 32,
+    "appreciation": 32,
+    "new_topic": 512,
+    "follow_up": 768,
+    "continuation": 768,
+    "correction": 512,
+    "clarification": 128,
+    "explanation": 640,
+    "coding": 1536,
+    "debugging": 1024,
+    "mathematics": 1024,
+    "creative_writing": 768,
+    "complex_reasoning": 2304,
+    "image_understanding": 640,
+    "image_generation": 256,
+    "research": 1024,
+    "memory_request": 384,
+    "general_assistance": 768,
+}
+
 _PURE_GREETING = re.compile(
     r"^(?:hello|hi|hey|yo|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you(?:\s+doing)?|"
     r"what'?s\s+up|thanks|thank\s+you(?:\s+so\s+much)?|ok|okay|got\s+it|cool|bye|goodbye|see\s+you|"
     r"வணக்கம்|நன்றி|எப்படி\s+இருக்கிறீர்கள்)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_POLITE_ACK = re.compile(
+    r"^(?:thanks|thank\s+you|thanks\s+a\s+lot|thank\s+you\s+so\s+much|cheers|appreciate\s+it|thanks\s+bye)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_SOCIAL_FAREWELL = re.compile(
+    r"^(?:bye|goodbye|see\s+you|good\s+night|take\s+care|have\s+a\s+(?:good|great|nice)\s+(?:day|night)|cya|later)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_SOCIAL_ACK = re.compile(
+    r"^(?:ok|okay|alright|sure|got\s+it|understood|fine|cool|great|nice|wonderful|perfect|awesome|yes|yeah|yep|nope|no)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_FOLLOW_UP = re.compile(
+    r"^(?:continue|go\s+on|keep\s+going|proceed|finish(?:\s+that)?|next|more|explain\s+(?:that|this|it|further)|elaborate|tell\s+me\s+more|what\s+about|and\s+what|how\s+about|why|how\s+does|how\s+do|prove\s+it|fix\s+this|fix\s+it|still\s+failing|still\s+broken|not\s+working|doesn'?t\s+work|it\s+failed|make\s+it\s+simple|simplify\s+it|explain\s+it|tell\s+me\s+about\s+it)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_TOPIC_CHANGE = re.compile(
+    r"^(?:what\s+is|who\s+is|where\s+is|when\s+is|define|meaning\s+of|tell\s+me\s+about|talk\s+about|discuss|write|create|generate|build|make|design|plan|solve|calculate|compare|search|find|look\s+up|review|analyze|explain|describe|translate|summarize|code|program|script|function|app|website|image|picture|draw|paint|render|document|email|letter|report|essay|article|story|poem|brainstorm|plan|schedule|organize|manage|optimize|improve|fix|debug|review|test|deploy|launch|install|configure|setup|learn|study|understand|discover|explore|investigate|research|check|verify|validate|confirm|deny|reject|accept|approve|cancel|stop|pause|resume|restart|reset|clear|delete|remove|add|update|edit|modify|change|convert|transform|extract|parse|format|convert|merge|split|sort|filter|group|aggregate|count|measure|estimate|predict|forecast|model|simulate|visualize|plot|chart|graph|map|diagram|sketch|mockup|prototype|architecture|system|database|api|service|server|client|network|cloud|mobile|desktop|web|frontend|backend|full.stack|devops|security|performance|scalability|reliability|availability|maintainability|testability|portability|interoperability|compatibility|accessibility|usability|localization|internationalization|documentation|tutorial|guide|manual|reference|faq|help|support|contact|about|privacy|terms|license|copyright|trademark|patent|legal|compliance|audit|risk|threat|vulnerability|incident|breach|leak|attack|defend|protect|secure|encrypt|decrypt|authenticate|authorize|login|logout|signup|register|profile|settings|preferences|account|billing|payment|subscription|plan|upgrade|downgrade|cancel|refund|dispute|appeal|complaint|feedback|rating|review|testimonial|case.study|success.story|example|sample|template|boilerplate|starter|scaffold|seed|example.code|snippet|library|framework|package|module|component|plugin|extension|addon|widget|tool|utility|helper|service|daemon|agent|bot|crawler|scraper|indexer|searcher|finder|filter|validator|parser|formatter|converter|transformer|mapper|reducer|aggregator|collector|distributor|publisher|subscriber|producer|consumer|sender|receiver|client|server|peer|node|endpoint|gateway|proxy|load.balancer|firewall|router|switch|hub|bridge|modem|access.point|repeater|extender|mesh|vpn|proxy|tunnel|dns|dhcp|ip|tcp|udp|http|https|ftp|smtp|imap|pop|ssh|telnet|sftp|scp|rsync|git|svn|mercurial|bazaar|cvs|perforce|teamcity|jenkins|circleci|travis|gitlab|github|bitbucket|azure.devops|aws|gcp|azure|digitalocean|linode|vultr|heroku|netlify|vercel|firebase|supabase|planetscale|mongodb|postgresql|mysql|mariadb|sqlite|oracle|sqlserver|redis|memcached|elasticsearch|solr|kafka|rabbitmq|activemq|zeromq|nanomsg|nat|grpc|graphql|rest|soap|rpc|webhook|websocket|sse|mqtt|amqp|stomp|jms|xmpp|sip|rtp|rtsp|sdp|ice|stun|turn|webrtc|srt|zixi|cast|ndi|srt|mpeg|rtmp|hls|dash|ms.smooth|fmp4|webm|mp4|mov|avi|mkv|flv|wmv|3gp|ogv|ogg|ts|m2ts|mts|dv|avchd|xavc|xavcs|xavcs.iphone|xavcs.ipad|xavcs.mac|xavcs.pc|xavcs.android|xavcs.ios|xavcs.windows|xavcs.mac|xavcs.linux|xavcs.unix|xavcs.bsd|xavcs.solaris|xavcs.aix|xavcs.hpux|xavcs.openbsd|xavcs.netbsd|xavcs.freebsd|xavcs.dragonfly|xavcs.minix|xavcs.plan9|xavcs.inferno|xavcs.qnx|xavcs.vxworks|xavcs.rtos|xavcs.embeded|xavcs.iot|xavcs.wearable|xavcs.mobile|xavcs.tablet|xavcs.desktop|xavcs.laptop|xavcs.server|xavcs.workstation|xavcs.supercomputer|xavcs.mainframe|xavcs.cluster|xavcs.grid|xavcs.cloud|xavcs.edge|xavcs.fog|xavcs.mist|xavcs.dust|xavcs.smart|xavcs.connected|xavcs.intelligent|xavcs.autonomous|xavcs.cognitive|xavcs.neural|xavcs.deep|xavcs.machine|xavcs.ai|xavcs.ml|xavcs.dl|xavcs.nlp|xavcs.cv|xavcs.cv|xavcs.speech|xavcs.audio|xavcs.video|xavcs.image|xavcs.text|xavcs.data|xavcs.big|xavcs.small|xavcs.tiny|xavcs.micro|xavcs.nano|xavcs.pico|xavcs.femto|xavcs.atto|xavcs.zepto|xavcs.yocto)[!.,?\s]*$",
     re.IGNORECASE,
 )
 _BASIC_ARITHMETIC = re.compile(
@@ -47,6 +92,11 @@ class RoutingDecision:
     escalation_reason: str | None = None
     signals: list[str] = field(default_factory=list)
     fallback_reason: str | None = None
+    # Intent classification
+    intent_category: str = "general_assistance"  # greeting | casual | acknowledgment | farewell | appreciation | new_topic | follow_up | continuation | correction | clarification | explanation | coding | debugging | mathematics | creative_writing | complex_reasoning | image_understanding | image_generation | research | memory_request | general_assistance
+    context_strategy: str = "standard"  # standard | greeting | follow_up | continuation | topic_change | complex | minimal
+    context_relevance: str = "full"  # full | relevant | minimal | none
+    response_budget: int = 512  # Output token budget
 
 
 def _strip_inline_attachment(raw: str) -> tuple[str, bool, int]:
@@ -269,6 +319,16 @@ def _classify_standalone(
         fast_score += 1.6
         signals.append("brevity_cue")
 
+    # Detect incomplete requests (unfinished sentences, missing subject/object)
+    # Route these to Instruct (fast) model for lightweight clarification
+    incomplete_cue = bool(
+        re.search(r"\b(?:that|this|which|what|who|where|when|why|how|a|an|the|my|your|its|their)\s*$", lower)
+        or re.search(r"\b(?:write|create|make|build|generate|explain|solve|fix|help|tell|show|describe|plan|code|function|program|script|document|essay|story|poem|email|letter|report|article|review|summary|summarize|analyze|compare|discuss|talk|speak|say|ask|answer|question|problem|issue|topic|subject|idea|concept|theory|principle|rule|law|method|way|means|approach|technique|strategy|solution|result|outcome|conclusion|example|sample|template|format|style|type|kind|sort|category|class|group|set|list|array|object|item|element|component|feature|property|attribute|value|number|string|boolean|integer|float|character|symbol|token|keyword|variable|constant|parameter|argument|return|yield|break|continue|pass|raise|try|except|finally|with|as|import|from|class|def|lambda|map|filter|reduce|zip|enumerate|sorted|reversed|any|all|abs|round|min|max|sum|pow|div|mod|int|float|str|bool|list|dict|set|tuple|slice|range|dir|help|id|hash|type|isinstance|issubclass|callable|getattr|setattr|hasattr|delattr|repr|ascii|bin|hex|oct|chr|ord|format|print|input|open|close|read|write|seek|tell|flush|isatty|fileno|mode|encoding|errors|newline|buffering|default|factory|context|manager|generator|iterator|iterable|next|send|throw|close|__enter__|__exit__|__call__|__getitem__|__setitem__|__delitem__|__len__|__iter__|__next__|__contains__|__add__|__sub__|__mul__|__truediv__|__floordiv__|__mod__|__pow__|__and__|__or__|__xor__|__lshift__|__rshift__|__invert__|__neg__|__pos__|__abs__|__eq__|__ne__|__lt__|__le__|__gt__|__ge__|__hash__|__bool__|__str__|__repr__|__bytes__|__format__|__sizeof__|__dir__|__class__|__init__|__new__|__del__|__copy__|__deepcopy__|__reduce__|__reduce_ex__|__getstate__|__setstate__|__getnewargs__|__getnewargs_ex__|__slots__|__dict__|__weakref__|__doc__|__module__|__name__|__qualname__|__annotations__|__doc__|__file__|__package__|__loader__|__spec__|__path__|__file__|__cached__|__builtins__|__import__|__breakpoint__|__debug__|__name__|__doc__|__package__|__loader__|__spec__|__annotations__|__dict__|__weakref__|__doc__|__module__|__name__|__qualname__)\s*$", lower)
+    )
+    if incomplete_cue and deep_score < 2.0 and fast_score < 3.0:
+        fast_score += 1.5
+        signals.append("incomplete_request")
+
     if attached:
         if explicit_depth or multi_step or file_length > 4000:
             deep_score += 1.9
@@ -312,6 +372,77 @@ def _classify_standalone(
         signals.append("fallback_standard")
 
     complexity = round(min(100, max(5, (deep_score * 22 + standard_score * 14 - fast_score * 8) + (15 if attached else 0))))
+
+    # ---- Intent classification & context strategy ----
+    intent_category = "general_assistance"
+    context_strategy = "standard"
+    context_relevance = "full"
+
+    # Greeting / social / casual (checked FIRST - pure greetings only)
+    if "social_greeting" in signals or _PURE_GREETING.match(effective):
+        intent_category = "greeting"
+        context_strategy = "greeting"
+        context_relevance = "minimal"
+    elif _POLITE_ACK.match(effective):
+        intent_category = "acknowledgment"
+        context_strategy = "greeting"
+        context_relevance = "minimal"
+    elif _SOCIAL_FAREWELL.match(effective):
+        intent_category = "farewell"
+        context_strategy = "greeting"
+        context_relevance = "minimal"
+    elif _SOCIAL_ACK.match(effective):
+        intent_category = "casual"
+        context_strategy = "greeting"
+        context_relevance = "minimal"
+
+    # Specific task types (override general_assistance)
+    if "math_proof_or_advanced" in signals or "complex_debugging_or_concurrency" in signals or "system_architecture" in signals:
+        intent_category = "complex_reasoning"
+        context_strategy = "complex"
+        context_relevance = "relevant"
+    elif "general_programming" in signals:
+        intent_category = "coding"
+        context_strategy = "standard"
+        context_relevance = "relevant"
+    elif "content_or_summary" in signals:
+        intent_category = "creative_writing"
+        context_strategy = "standard"
+        context_relevance = "relevant"
+    elif "concept_explanation" in signals:
+        intent_category = "explanation"
+        context_strategy = "standard"
+        context_relevance = "relevant"
+
+    # Follow-up / continuation (only if not already classified as task-specific)
+    if intent_category == "general_assistance":
+        if "followup_continue" in signals or "followup_escalate" in signals:
+            intent_category = "follow_up"
+            context_strategy = "follow_up"
+            context_relevance = "relevant"
+        elif "incomplete_request" in signals:
+            intent_category = "clarification"
+            context_strategy = "follow_up"
+            context_relevance = "relevant"
+
+    # Topic change detection - only for general_assistance (not yet classified as task-specific)
+    if intent_category == "general_assistance":
+        if (
+            "simple_factual_lookup" in signals
+        ) and "followup_continue" not in signals:
+            intent_category = "new_topic"
+            context_strategy = "topic_change"
+            context_relevance = "minimal"
+
+    # Response budget
+    response_budget = RESPONSE_BUDGETS.get(intent_category, 512)
+
+    # Greetings and clarifications get minimal context
+    if context_strategy == "greeting":
+        response_budget = min(response_budget, 64)
+    elif context_strategy == "follow_up" and intent_category == "clarification":
+        response_budget = min(response_budget, 96)
+
     params = MODE_PARAMS[selected]
     return RoutingDecision(
         mode=selected,
@@ -321,6 +452,10 @@ def _classify_standalone(
         complexity_score=complexity,
         signals=signals,
         fallback_reason=fallback_reason,
+        intent_category=intent_category,
+        context_strategy=context_strategy,
+        context_relevance=context_relevance,
+        response_budget=response_budget,
     )
 
 
@@ -337,7 +472,14 @@ def route_reasoning(
     history = history or []
     if kind == "summary":
         p = MODE_PARAMS["standard"]
-        return RoutingDecision("standard", p["think"], p["num_predict"], 0.92, 45, signals=["conversation_summary"])
+        return RoutingDecision(
+            "standard", p["think"], p["num_predict"], 0.92, 45,
+            signals=["conversation_summary"],
+            intent_category="general_assistance",
+            context_strategy="standard",
+            context_relevance="minimal",
+            response_budget=RESPONSE_BUDGETS.get("general_assistance", 512),
+        )
 
     target = (message or "").strip()
     if not target and kind == "retry":
@@ -363,6 +505,10 @@ def route_reasoning(
                 escalated=(next_mode != prev_mode),
                 escalation_reason="followup_escalate",
                 signals=["followup_escalate", f"from_{prev_mode}"],
+                intent_category="follow_up",
+                context_strategy="follow_up",
+                context_relevance="relevant",
+                response_budget=RESPONSE_BUDGETS.get("follow_up", 512),
             )
         p = MODE_PARAMS[prev_mode]
         return RoutingDecision(
@@ -372,6 +518,10 @@ def route_reasoning(
             0.84,
             75 if prev_mode == "deep" else (15 if prev_mode == "fast" else 45),
             signals=["followup_continue", f"inherited_{prev_mode}"],
+            intent_category="follow_up",
+            context_strategy="follow_up",
+            context_relevance="relevant",
+            response_budget=RESPONSE_BUDGETS.get("follow_up", 512),
         )
 
     base = _classify_standalone(target, has_attachment, has_knowledge, project_name)
@@ -395,6 +545,10 @@ def route_reasoning(
                 escalation_reason=f"retry_after_{err_code}" if err_code else "retry_after_failure",
                 signals=[*base.signals, "retry_escalated"],
                 fallback_reason=base.fallback_reason,
+                intent_category=base.intent_category,
+                context_strategy=base.context_strategy,
+                context_relevance=base.context_relevance,
+                response_budget=base.response_budget,
             )
         if status == "done" and prev_mode == "fast":
             p = MODE_PARAMS["standard"]
@@ -407,6 +561,11 @@ def route_reasoning(
                 escalated=True,
                 escalation_reason="regenerate_upgrade",
                 signals=[*base.signals, "retry_escalated"],
+                fallback_reason=base.fallback_reason,
+                intent_category=base.intent_category,
+                context_strategy=base.context_strategy,
+                context_relevance=base.context_relevance,
+                response_budget=base.response_budget,
             )
         if status == "done" and prev_mode == "standard" and base.complexity_score >= 40:
             p = MODE_PARAMS["deep"]
@@ -419,6 +578,11 @@ def route_reasoning(
                 escalated=True,
                 escalation_reason="regenerate_deep_upgrade",
                 signals=[*base.signals, "retry_escalated"],
+                fallback_reason=base.fallback_reason,
+                intent_category=base.intent_category,
+                context_strategy=base.context_strategy,
+                context_relevance=base.context_relevance,
+                response_budget=base.response_budget,
             )
         if err_code == "timeout":
             safe_mode = "fast" if base.mode == "fast" else "standard"
@@ -432,6 +596,10 @@ def route_reasoning(
                 escalated=False,
                 escalation_reason="timeout_guard",
                 signals=[*base.signals, "timeout_guard"],
+                intent_category=base.intent_category,
+                context_strategy=base.context_strategy,
+                context_relevance=base.context_relevance,
+                response_budget=base.response_budget,
             )
 
     return base

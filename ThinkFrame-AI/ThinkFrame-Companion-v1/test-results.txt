@@ -1,0 +1,44 @@
+test_bad_mode (test_thinkframe.IntegrationTests.test_bad_mode) ... ok
+test_deep (test_thinkframe.IntegrationTests.test_deep) ... ok
+test_explicit_only (test_thinkframe.IntegrationTests.test_explicit_only) ... ok
+test_fast (test_thinkframe.IntegrationTests.test_fast) ... ok
+test_history (test_thinkframe.IntegrationTests.test_history) ... ok
+test_length_limit (test_thinkframe.IntegrationTests.test_length_limit) ... ok
+test_math_bypass (test_thinkframe.IntegrationTests.test_math_bypass) ... ok
+test_memory_context (test_thinkframe.IntegrationTests.test_memory_context) ... ok
+test_new (test_thinkframe.IntegrationTests.test_new) ... ok
+test_override (test_thinkframe.IntegrationTests.test_override) ... ok
+test_quit (test_thinkframe.IntegrationTests.test_quit) ... ok
+test_recall_bypass (test_thinkframe.IntegrationTests.test_recall_bypass) ... ok
+test_source_filter (test_thinkframe.IntegrationTests.test_source_filter) ... ok
+test_stream (test_thinkframe.IntegrationTests.test_stream) ... ok
+test_stream_truncated (test_thinkframe.IntegrationTests.test_stream_truncated) ... ok
+test_web_failure (test_thinkframe.IntegrationTests.test_web_failure) ... ok
+test_web_no_results (test_thinkframe.IntegrationTests.test_web_no_results) ... ok
+test_web_privacy (test_thinkframe.IntegrationTests.test_web_privacy) ... ok
+test_decimal (test_thinkframe.MathTests.test_decimal) ... ok
+test_fraction (test_thinkframe.MathTests.test_fraction) ... ok
+test_invalid (test_thinkframe.MathTests.test_invalid) ... ok
+test_letters (test_thinkframe.MathTests.test_letters) ... ok
+test_multiply (test_thinkframe.MathTests.test_multiply) ... ok
+test_negative (test_thinkframe.MathTests.test_negative) ... ok
+test_not_expression (test_thinkframe.MathTests.test_not_expression) ... ok
+test_percent (test_thinkframe.MathTests.test_percent) ... ok
+test_power (test_thinkframe.MathTests.test_power) ... ok
+test_reject_exec (test_thinkframe.MathTests.test_reject_exec) ... ok
+test_reject_floor_div (test_thinkframe.MathTests.test_reject_floor_div) ... ok
+test_reject_power (test_thinkframe.MathTests.test_reject_power) ... ok
+test_unicode (test_thinkframe.MathTests.test_unicode) ... ok
+test_zero_division (test_thinkframe.MathTests.test_zero_division) ... ok
+test_delete (test_thinkframe.MemoryTests.test_delete) ... ok
+test_invalid_key (test_thinkframe.MemoryTests.test_invalid_key) ... ok
+test_missing (test_thinkframe.MemoryTests.test_missing) ... ok
+test_persist (test_thinkframe.MemoryTests.test_persist) ... ok
+test_relevance (test_thinkframe.MemoryTests.test_relevance) ... ok
+test_update (test_thinkframe.MemoryTests.test_update) ... ok
+test_value_limit (test_thinkframe.MemoryTests.test_value_limit) ... ok
+
+----------------------------------------------------------------------
+Ran 39 tests in 0.024s
+
+OK

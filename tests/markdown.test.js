@@ -46,3 +46,22 @@ test("keeps Tamil, links and escaped emphasis outside code", () => {
   assert.equal(find(root, "hr").length, 1);
   assert.equal(find(root, "code")[0].textContent, "**literal**");
 });
+test("renders nested lists, blockquotes, strikethrough, and strips think tags", () => {
+  const root = new Node("div");
+  renderMarkdown(
+    root,
+    "<think>hidden</think>1. Phase 1\n   - Security\n   - Performance\n2. Phase 2\n\n> Quoted ~~old~~ **new**\n\n| Col | Expr |\n| --- | --- |\n| A | `x | y` |"
+  );
+  assert.equal(find(root, "ol").length, 1);
+  assert.equal(find(root, "ul").length, 1);
+  assert.equal(find(root, "del")[0].textContent, "old");
+  assert.equal(find(root, "blockquote").length, 1);
+  assert.ok(!root.textContent.includes("hidden"));
+  assert.equal(find(root, "td")[1].textContent, "x | y");
+});
+test("incremental streaming handles inline triple backticks and unclosed fences", () => {
+  const root = new Node("div");
+  renderMarkdownIncremental(root, "Use ```inline``` here.\n\n```python\ndef hi():\n    return 1");
+  assert.equal(find(root, "code").length, 2);
+  assert.ok(root.textContent.includes("def hi():"));
+});

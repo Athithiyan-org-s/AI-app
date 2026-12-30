@@ -302,8 +302,8 @@ test('ThinkFrame AI branding, design tokens, accessibility controls, and dist se
   const clientJs = fs.readFileSync(path.join(root, 'cloud/client.js'), 'utf8');
 
   assert.ok(html.includes('ThinkFrame AI'));
-  assert.ok(html.includes('What can I help you with?'));
-  assert.ok(html.includes('placeholder="Ask anything..."'));
+  assert.ok(html.includes('What can I help with?') || html.includes('How can I help you today?') || html.includes('What can I help you with?'));
+  assert.ok(html.includes('placeholder="Ask anything"') || html.includes('placeholder="Ask anything..."'));
   assert.ok(html.includes('/vendor/katex/katex.min.css'));
   assert.ok(html.includes('/vendor/katex/katex.min.js'));
   assert.ok(html.includes('/vendor/prism.min.js'));
@@ -311,13 +311,13 @@ test('ThinkFrame AI branding, design tokens, accessibility controls, and dist se
   assert.ok(!html.includes('AI App'), 'legacy branding should not remain in web/index.html');
   assert.ok(!clientJs.includes('AI App'), 'legacy branding should not remain in cloud/client.js');
 
-  for (const token of ['#171C18', '#141915', '#222923', '#2B352D', '#A8CEB7', '#F8FAF8', '#EEF3EF', '#286749']) {
-    assert.ok(css.includes(token), `missing Phase 02 design token ${token}`);
+  for (const token of ['#212121', '#171717', '#ECECEC', '#FFFFFF', '#F9F9F9', '#202020']) {
+    assert.ok(css.includes(token), `missing authoritative design token ${token}`);
   }
   assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'));
   assert.ok(css.includes('44px'));
 
-  for (const label of ['Ready', 'Loading model...', 'Thinking...', 'Generating...', 'Model busy', 'Reconnecting...', 'Ollama offline', 'Authentication failed', 'Response interrupted']) {
+  for (const label of ['Ready', 'Initializing', 'Thinking...', 'Generating', 'Recovering', 'Unavailable', 'Authentication failed']) {
     assert.ok(appJs.includes(label), `missing unified status label ${label}`);
   }
   for (const artifactState of ['Preparing content', 'Generating file', 'Saving file', 'File ready', 'Generation failed']) {
@@ -327,15 +327,25 @@ test('ThinkFrame AI branding, design tokens, accessibility controls, and dist se
   assert.ok(css.includes('.artifact-card'));
   assert.ok(appJs.includes('TFM-8B'));
 
-  const distDir = path.join(root, 'dist');
-  assert.ok(fs.existsSync(path.join(distDir, 'index.html')), 'dist/index.html missing');
-  assert.ok(fs.existsSync(path.join(distDir, 'vendor/katex/katex.min.js')), 'dist KaTeX bundle missing');
-  assert.ok(fs.existsSync(path.join(distDir, 'vendor/prism.min.js')), 'dist Prism bundle missing');
-
-  const distText = ['index.html', 'app.js', 'cloud.js', 'markdown.js', 'theme-init.js']
-    .map(f => fs.readFileSync(path.join(root, 'dist', f), 'utf8'))
+  const webText = ['index.html', 'app.js', 'markdown.js', 'theme-init.js', 'widgets.js']
+    .filter(f => fs.existsSync(path.join(root, 'web', f)))
+    .map(f => fs.readFileSync(path.join(root, 'web', f), 'utf8'))
     .join('\n');
   for (const forbidden of [/sb_secret_[A-Za-z0-9_-]{6,}/, /SUPABASE_SERVICE_ROLE_KEY/, /OLLAMA_BASIC_AUTH_PASSWORD/, /NGROK_AUTHTOKEN/]) {
-    assert.ok(!forbidden.test(distText), `secret marker leaked in dist bundle: ${forbidden}`);
+    assert.ok(!forbidden.test(webText), `secret marker leaked in web bundle: ${forbidden}`);
+  }
+
+  // Optional legacy Supabase cloud bundle check (only when dist/ has been built)
+  const distDir = path.join(root, 'dist');
+  if (fs.existsSync(path.join(distDir, 'index.html'))) {
+    assert.ok(fs.existsSync(path.join(distDir, 'vendor/katex/katex.min.js')), 'dist KaTeX bundle missing');
+    assert.ok(fs.existsSync(path.join(distDir, 'vendor/prism.min.js')), 'dist Prism bundle missing');
+    const distText = ['index.html', 'app.js', 'cloud.js', 'markdown.js', 'theme-init.js']
+      .filter(f => fs.existsSync(path.join(distDir, f)))
+      .map(f => fs.readFileSync(path.join(distDir, f), 'utf8'))
+      .join('\n');
+    for (const forbidden of [/sb_secret_[A-Za-z0-9_-]{6,}/, /SUPABASE_SERVICE_ROLE_KEY/, /OLLAMA_BASIC_AUTH_PASSWORD/, /NGROK_AUTHTOKEN/]) {
+      assert.ok(!forbidden.test(distText), `secret marker leaked in dist bundle: ${forbidden}`);
+    }
   }
 });

@@ -1,0 +1,549 @@
+"""Automatic intent classification, constraint extraction, and reasoning-budget router for ThinkFrame AI."""
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass
+class TaskRoute:
+    category: str
+    model_role: str  # ministral-instruct | ministral-reasoning | vision
+    reasoning_effort: str  # fast | standard | deep
+    max_tokens: int
+    temperature: float
+    top_p: float = 0.92
+    top_k: int = 40
+    min_p: float = 0.05
+    repeat_penalty: float = 1.06
+    needs_internet: bool = False
+    needs_tools: list[str] = field(default_factory=list)
+    needs_image_gen: bool = False
+    needs_vision: bool = False
+    needs_math: bool = False
+    is_pure_arithmetic: bool = False
+    needs_dev_agent: bool = False
+    primary_intent: str = "general_assistance"
+    intents: list[str] = field(default_factory=list)
+    constraints: dict[str, Any] = field(default_factory=dict)
+    confidence: float = 0.85
+    context_strategy: str = "standard"
+    context_relevance: str = "full"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you(?:\s+so\s+much)?|"
+    r"ok|okay|cool|bye|goodbye|how\s+are\s+you(?:\s+doing)?|வணக்கம்|நன்றி)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_IMAGE_GEN_RE = re.compile(
+    r"\b(?:generate|create|draw|paint|render|illustrate|design)\s+(?:an?\s+)?(?:[\w-]+\s+){0,5}(?:image|picture|illustration|art|logo|icon|wallpaper|photo|diagram|mockup)\b"
+    r"|\btext-to-image\b|\bimage\s+of\b",
+    re.IGNORECASE,
+)
+_INTERNET_RE = re.compile(
+    r"\b(?:latest|current|today|news|recent|2025|2026|release\s+notes|official\s+docs|documentation\s+for|"
+    r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|price|version\s+of)\b",
+    re.IGNORECASE,
+)
+_MATH_RE = re.compile(
+    r"\b(?:calculate|compute|solve|equation|integral|derivative|matrix|eigen|probability|statistics|"
+    r"standard\s+deviation|variance|factorial|square\s+root|prime|algebra|trigonometry|compound\s+interest|"
+    r"average\s+speed|area\s+of|perimeter\s+of|volume\s+of)\b"
+    r"|\d+(?:\.\d+)?\s*(?:\*\*|[+\-*/^×÷]|%\s+of)\s*\d+|\b\d+!",
+    re.IGNORECASE,
+)
+_PURE_ARITH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:what\s+is|what's|calculate|compute|evaluate|solve|find)?\s*"
+    r"(?:[-+]?\d+(?:\.\d+)?\s*(?:\*\*|[+\-*/^×÷]|%\s+of)\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:\*\*|[+\-*/^×÷])\s*[-+]?\d+(?:\.\d+)?)*|"
+    r"is\s+\d+\s+(?:a\s+)?prime(?:\s+number)?|(?:the\s+)?square\s+root\s+of\s+\d+(?:\.\d+)?|\d+!)"
+    r"(?:\s*(?:reply\s+with\s+(?:just\s+)?(?:the\s+)?(?:final\s+)?number|give\s+(?:the\s+)?final\s+number))?[?.\s]*$",
+    re.IGNORECASE,
+)
+_PROMPT_GEN_RE = re.compile(
+    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:detailed\s+|complete\s+|better\s+|system\s+)?prompt)\b"
+    r"|\bprompt\s+(?:for|to)\s+(?:app|application|build|create|develop|generate|write)\b",
+    re.IGNORECASE,
+)
+_APP_DEV_RE = re.compile(
+    r"\b(?:app\s+development|mobile\s+app(?:lication)?|web\s+app(?:lication)?|full[- ]stack|system\s+architecture|"
+    r"design\s+(?:the\s+)?architecture|build\s+(?:a|an)\s+(?:[\w-]+\s+){0,3}(?:app|application|platform|system|chatbot)|"
+    r"develop\s+(?:a|an)\s+(?:[\w-]+\s+){0,3}(?:app|application|chatbot|system))\b",
+    re.IGNORECASE,
+)
+_CODE_DEBUG_RE = re.compile(
+    r"\b(?:debug|fix\s+(?:the\s+|this\s+)?(?:bug|error|exception|issue|traceback|crash)|"
+    r"traceback|exception|stack\s+trace|modulenotfounderror|typeerror|syntaxerror|valueerror|doesn'?t\s+work|not\s+working|failing)\b",
+    re.IGNORECASE,
+)
+_CODE_REVIEW_RE = re.compile(
+    r"\b(?:code\s+review|review\s+(?:this|the)\s+(?:code|function|query|pr|patch|implementation)|"
+    r"security\s+(?:and\s+reliability\s+)?issues|audit\s+(?:this|the)\s+code|vulnerabilit(?:y|ies))\b",
+    re.IGNORECASE,
+)
+_CODING_RE = re.compile(
+    r"\b(?:python|javascript|typescript|java|c\+\+|rust|go|golang|sql|html|css|bash|powershell|react|vue|flutter|"
+    r"function|class|method|script|program|code|unit\s+test|pytest|regex|json|api|algorithm|debounce|palindrome|component)\b",
+    re.IGNORECASE,
+)
+_CREATIVE_RE = re.compile(
+    r"\b(?:story|poem|haiku|essay|creative|fiction|dialogue|metaphor|slogan|brainstorm|novel|lyrics)\b",
+    re.IGNORECASE,
+)
+# Only route to local AutonomousDevAgent when explicitly targeting the repository/codebase/CI
+_DEV_AGENT_RE = re.compile(
+    r"\b(?:in\s+(?:the\s+|this\s+)?(?:repo|repository|codebase)|"
+    r"(?:fix|update|edit|patch|create|inspect)\s+(?:the\s+)?(?:file|files|tests?|ci|actions?)\s+(?:in|on)\b|"
+    r"run_tests|create_file|apply_patch|ai_app/|tests/|pull\s+request|git\s+diff|analyze_ci_failure)\b",
+    re.IGNORECASE,
+)
+_REASONING_RE = re.compile(
+    r"\b(?:prove|theorem|conclude\s+with\s+certainty|did\s+it\s+definitely|syllogism|logic\s+puzzle|"
+    r"deduce|contradiction|induction|complexity|big[- ]o|trade[- ]?off|multi[- ]step|"
+    r"deep\s+analysis|cost[s]?\s+\$?\d+(?:\.\d+)?\s+more\s+than)\b",
+    re.IGNORECASE,
+)
+_TRANSLATION_RE = re.compile(
+    r"\b(?:translate|translation|how\s+do\s+you\s+say|in\s+(?:tamil|english|spanish|french|german|hindi|japanese|chinese|tanglish))\b"
+    r"|(?:தமிழில்|மொழிபெயர்)",
+    re.IGNORECASE,
+)
+_SUMMARIZATION_RE = re.compile(
+    r"\b(?:summarize|summary|tl;?dr|key\s+points|condense|bullet\s+points)\b",
+    re.IGNORECASE,
+)
+_PLANNING_RE = re.compile(
+    r"\b(?:roadmap|checklist|step[- ]by[- ]step\s+plan|project\s+plan|implementation\s+plan|milestone|launch\s+plan)\b",
+    re.IGNORECASE,
+)
+_DOC_ANALYSIS_RE = re.compile(
+    r"\b(?:read\s+this|from\s+this\s+(?:document|file|config|excerpt|text)|analyze\s+this\s+(?:document|file|config|text)|"
+    r"list\s+all\s+[\w\s]+\s+mentioned)\b|\bFile:\s*",
+    re.IGNORECASE,
+)
+_DETAILED_RE = re.compile(
+    r"\b(?:detailed|in\s+detail|in-depth|comprehensive|thorough|step[- ]by[- ]step|complete|full\s+explanation|elaborate)\b",
+    re.IGNORECASE,
+)
+_CONCISE_RE = re.compile(
+    r"\b(?:briefly|short|concise|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_RE = re.compile(
+    r"^(?:improve\s+this(?:\s+prompt)?|refine\s+(?:this|it)|make\s+it\s+\w+|give\s+only\s+[\w\s]+|"
+    r"continue|go\s+on|explain\s+(?:further|more)|why|how|fix\s+(?:this|it)|give\s+tip\s+\d+|"
+    r"finish\s+the\s+list|what\s+about\b)",
+    re.IGNORECASE,
+)
+_TROUBLESHOOT_RE = re.compile(
+    r"\b(?:troubleshoot|likely\s+causes|how\s+do\s+i\s+fix|why\s+(?:is|does|am\s+i\s+getting)|even\s+though\s+i\s+ran)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_constraints(prompt: str) -> dict[str, Any]:
+    """Extract explicit formatting, length, code-only, JSON-only, and language constraints."""
+    text = (prompt or "").strip()
+    low = text.lower()
+    constraints: dict[str, Any] = {}
+
+    if re.search(r"\b(?:only\s+valid\s+json|valid\s+json\s+only|return\s+only\s+json|json\s+only)\b", low):
+        constraints["only_json"] = True
+
+    m_only_code = re.search(
+        r"\b(?:give|return|output|provide|write)\s+only\s+(?:the\s+)?(python|javascript|typescript|java|c\+\+|rust|go|sql|html|css|bash)\s+code\b"
+        r"|\b(python|javascript|typescript|sql|html)\s+code\s+only\b",
+        low,
+    )
+    if m_only_code:
+        constraints["only_code"] = True
+        constraints["code_language"] = (m_only_code.group(1) or m_only_code.group(2) or "").lower()
+
+    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    m_sent = re.search(r"\b(?:in|using)\s+(?:exactly\s+)?(\d+|one|two|three|four|five)\s+sentences?\b", low)
+    if m_sent:
+        raw_n = m_sent.group(1)
+        constraints["sentence_count"] = word_to_num.get(raw_n, int(raw_n) if raw_n.isdigit() else 2)
+
+    m_words = re.search(r"\b(?:in|under|around|about)\s+(\d+)\s+words?\b", low)
+    if m_words:
+        constraints["word_count"] = int(m_words.group(1))
+
+    m_lang = re.search(r"\bin\s+(tamil|english|spanish|french|german|hindi|tanglish)\b", low)
+    if m_lang:
+        constraints["target_language"] = m_lang.group(1).capitalize()
+    elif re.search(r"[\u0B80-\u0BFF]", text):
+        constraints["target_language"] = "Tamil"
+
+    if _CONCISE_RE.search(low):
+        constraints["concise"] = True
+    elif _DETAILED_RE.search(low):
+        constraints["detailed"] = True
+
+    # Forbidden words: "without using the word X", "never use X", "do not mention X"
+    forb: list[str] = []
+    for mf in re.finditer(
+        r"\b(?:without\s+using(?:\s+the\s+word)?|never\s+use(?:\s+the\s+word)?|do\s+not\s+(?:use|mention)(?:\s+the\s+word)?|avoid\s+the\s+word)\s+['\"]?([a-zA-Z0-9_-]{2,30})['\"]?",
+        low,
+    ):
+        w = mf.group(1).strip()
+        if w and w not in forb:
+            forb.append(w)
+    if forb:
+        constraints["forbidden_words"] = forb
+
+    # Multi-question / multi-part subtask detection
+    numbered = re.findall(r"(?:^|\n)\s*(?:\d+[.)]|\([a-zA-Z0-9]\)|Q\d+[:.)]?)\s+([^\n]{6,})", text)
+    if len(numbered) >= 2:
+        constraints["subtasks"] = [s.strip() for s in numbered[:10]]
+    else:
+        q_marks = [q.strip() for q in re.split(r"(?<=\?)\s+", text) if q.strip().endswith("?") and len(q.strip()) >= 8]
+        if len(q_marks) >= 2:
+            constraints["subtasks"] = q_marks[:10]
+
+    return constraints
+
+
+def classify_request(
+    prompt: str,
+    *,
+    has_images: bool = False,
+    has_documents: bool = False,
+    has_repo: bool = False,
+    has_history: bool = False,
+) -> TaskRoute:
+    text = (prompt or "").strip()
+    low = text.lower()
+    constraints = extract_constraints(text)
+    intents: list[str] = []
+
+    if has_images:
+        intents.append("image_analysis")
+        needs_dev = bool(_DEV_AGENT_RE.search(text))
+        return TaskRoute(
+            category="vision_analysis",
+            model_role="vision",
+            reasoning_effort="standard",
+            max_tokens=1536,
+            temperature=0.2,
+            needs_vision=True,
+            needs_dev_agent=needs_dev,
+            needs_tools=["analyze_image", "search_code", "read_file"] if needs_dev else ["analyze_image"],
+            primary_intent="image_analysis",
+            intents=intents,
+            constraints=constraints,
+        )
+
+    if _IMAGE_GEN_RE.search(text):
+        return TaskRoute(
+            category="image_generation",
+            model_role="ministral-instruct",
+            reasoning_effort="fast",
+            max_tokens=256,
+            temperature=0.4,
+            needs_image_gen=True,
+            needs_tools=["generate_image"],
+            primary_intent="image_generation",
+            intents=["image_generation"],
+            constraints=constraints,
+        )
+
+    if _GREETING_RE.match(text):
+        return TaskRoute(
+            category="conversation",
+            model_role="ministral-instruct",
+            reasoning_effort="fast",
+            max_tokens=128,
+            temperature=0.5,
+            primary_intent="general_conversation",
+            intents=["general_conversation"],
+            constraints=constraints,
+            context_strategy="greeting",
+            context_relevance="minimal",
+        )
+
+    needs_internet = bool(_INTERNET_RE.search(text))
+    needs_math = bool(_MATH_RE.search(text))
+    is_pure_arith = bool(_PURE_ARITH_RE.match(text)) and not _DETAILED_RE.search(text)
+    needs_dev = bool(_DEV_AGENT_RE.search(text))
+    needs_prompt_gen = bool(_PROMPT_GEN_RE.search(text))
+    needs_app_dev = bool(_APP_DEV_RE.search(text))
+    needs_debug = bool(_CODE_DEBUG_RE.search(text))
+    needs_review = bool(_CODE_REVIEW_RE.search(text))
+    needs_coding = bool(_CODING_RE.search(text))
+    needs_creative = bool(_CREATIVE_RE.search(text))
+    needs_reasoning = bool(_REASONING_RE.search(text))
+    needs_translation = bool(_TRANSLATION_RE.search(text))
+    needs_summary = bool(_SUMMARIZATION_RE.search(text))
+    needs_planning = bool(_PLANNING_RE.search(text))
+    needs_doc = has_documents or bool(_DOC_ANALYSIS_RE.search(text))
+    needs_troubleshoot = bool(_TROUBLESHOOT_RE.search(text))
+    is_followup = bool(_FOLLOWUP_RE.match(text)) or (has_history and len(text.split()) <= 10)
+
+    if needs_prompt_gen:
+        intents.append("prompt_generation")
+    if needs_app_dev:
+        intents.append("application_development")
+    if needs_review:
+        intents.append("code_review")
+    if needs_debug:
+        intents.append("code_debugging")
+    if needs_coding and not needs_prompt_gen:
+        intents.append("code_generation")
+    if needs_math:
+        intents.append("mathematics")
+    if needs_reasoning:
+        intents.append("logical_reasoning")
+    if needs_internet:
+        intents.append("research")
+    if needs_doc:
+        intents.append("document_analysis")
+    if needs_creative:
+        intents.append("creative_writing")
+    if needs_translation:
+        intents.append("translation")
+    if needs_summary:
+        intents.append("summarization")
+    if needs_planning:
+        intents.append("planning")
+    if needs_troubleshoot:
+        intents.append("troubleshooting")
+    if is_followup:
+        intents.append("follow_up")
+    if constraints.get("detailed") and "detailed_explanation" not in intents:
+        intents.append("detailed_explanation")
+    if not intents:
+        if len(text) <= 120 and not constraints.get("detailed"):
+            intents.append("question_answering")
+        else:
+            intents.append("detailed_explanation" if re.search(r"\b(?:explain|how\s+does|compare|difference)\b", low) else "question_answering")
+
+    primary_intent = intents[0]
+
+    tools: list[str] = []
+    if needs_internet:
+        tools.extend(["search_web", "read_webpage"])
+    if needs_math:
+        tools.append("calculate")
+    if has_documents:
+        tools.append("search_documents")
+    if needs_dev:
+        tools.extend(["list_files", "read_file", "search_code", "run_tests"])
+
+    # Tamil/non-ASCII scripts consume more tokens per word; give extra output headroom
+    lang_scale = 1.35 if constraints.get("target_language") == "Tamil" else 1.0
+    subtasks = constraints.get("subtasks") or []
+    multi_floor = min(3072, 550 * len(subtasks)) if len(subtasks) >= 2 else 0
+    ctx_strat = "follow_up" if is_followup else ("complex" if len(subtasks) >= 2 or needs_reasoning or needs_app_dev else "standard")
+    ctx_rel = "relevant" if is_followup else "full"
+
+    def _finalize(r: TaskRoute) -> TaskRoute:
+        if multi_floor > r.max_tokens and not constraints.get("concise"):
+            r.max_tokens = multi_floor
+            if r.reasoning_effort == "fast":
+                r.reasoning_effort = "standard"
+        r.context_strategy = ctx_strat
+        r.context_relevance = ctx_rel
+        return r
+
+    # Determine category (preserving V3 compatibility) + reasoning effort + dynamic max_tokens
+    if needs_dev:
+        return _finalize(TaskRoute(
+            category="software_engineering",
+            model_role="ministral-instruct",
+            reasoning_effort="deep",
+            max_tokens=3072,
+            temperature=0.15,
+            top_p=0.90,
+            repeat_penalty=1.05,
+            needs_internet=needs_internet,
+            needs_math=needs_math,
+            needs_dev_agent=True,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_prompt_gen:
+        return _finalize(TaskRoute(
+            category="general_assistance",
+            model_role="ministral-instruct",
+            reasoning_effort="deep" if (needs_app_dev or len(text) > 100) else "standard",
+            max_tokens=3072,
+            temperature=0.3,
+            top_p=0.92,
+            repeat_penalty=1.05,
+            needs_internet=needs_internet,
+            needs_tools=tools,
+            primary_intent="prompt_generation",
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_app_dev or needs_planning:
+        return _finalize(TaskRoute(
+            category="general_assistance",
+            model_role="ministral-instruct",
+            reasoning_effort="deep",
+            max_tokens=int(3072 * lang_scale),
+            temperature=0.25,
+            top_p=0.92,
+            repeat_penalty=1.05,
+            needs_internet=needs_internet,
+            needs_math=needs_math,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_reasoning or (needs_math and not is_pure_arith and len(text) > 80):
+        return _finalize(TaskRoute(
+            category="complex_reasoning",
+            model_role="ministral-reasoning",
+            reasoning_effort="deep",
+            max_tokens=2048,
+            temperature=0.15,
+            top_p=0.90,
+            repeat_penalty=1.05,
+            needs_internet=needs_internet,
+            needs_math=needs_math,
+            is_pure_arithmetic=False,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_debug or needs_review or needs_coding:
+        effort = "deep" if (len(text) > 250 or needs_review) else "standard"
+        max_tok = 3072 if effort == "deep" else 2048
+        if constraints.get("only_code"):
+            max_tok = 1536
+        return _finalize(TaskRoute(
+            category="coding_assistance",
+            model_role="ministral-instruct",
+            reasoning_effort=effort,
+            max_tokens=max_tok,
+            temperature=0.15,
+            top_p=0.90,
+            repeat_penalty=1.04,
+            needs_internet=needs_internet,
+            needs_math=needs_math,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_internet:
+        return _finalize(TaskRoute(
+            category="web_research",
+            model_role="ministral-instruct",
+            reasoning_effort="standard",
+            max_tokens=int(1536 * lang_scale),
+            temperature=0.25,
+            top_p=0.92,
+            repeat_penalty=1.06,
+            needs_internet=True,
+            needs_tools=tools,
+            primary_intent="research",
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_math:
+        return _finalize(TaskRoute(
+            category="mathematics",
+            model_role="ministral-instruct",
+            reasoning_effort="fast" if is_pure_arith else "standard",
+            max_tokens=384 if is_pure_arith else 1024,
+            temperature=0.05,
+            top_p=0.90,
+            repeat_penalty=1.04,
+            needs_math=True,
+            is_pure_arithmetic=is_pure_arith,
+            needs_tools=tools,
+            primary_intent="mathematics",
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if needs_creative:
+        return _finalize(TaskRoute(
+            category="creative_writing",
+            model_role="ministral-instruct",
+            reasoning_effort="standard",
+            max_tokens=int(1536 * lang_scale),
+            temperature=0.7,
+            top_p=0.95,
+            repeat_penalty=1.08,
+            needs_tools=tools,
+            primary_intent="creative_writing",
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if constraints.get("concise") or constraints.get("sentence_count") or constraints.get("only_json"):
+        return _finalize(TaskRoute(
+            category="general_knowledge",
+            model_role="ministral-instruct",
+            reasoning_effort="fast",
+            max_tokens=384,
+            temperature=0.2,
+            top_p=0.90,
+            repeat_penalty=1.05,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if constraints.get("detailed") or "detailed_explanation" in intents:
+        return _finalize(TaskRoute(
+            category="general_assistance",
+            model_role="ministral-instruct",
+            reasoning_effort="standard",
+            max_tokens=int(2400 * lang_scale),
+            temperature=0.3,
+            top_p=0.92,
+            repeat_penalty=1.06,
+            needs_tools=tools,
+            primary_intent="detailed_explanation",
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    if len(text) <= 120 and not needs_summary and not needs_doc and not needs_troubleshoot:
+        return _finalize(TaskRoute(
+            category="general_knowledge",
+            model_role="ministral-instruct",
+            reasoning_effort="fast",
+            max_tokens=int(512 * lang_scale),
+            temperature=0.3,
+            top_p=0.92,
+            repeat_penalty=1.06,
+            needs_tools=tools,
+            primary_intent=primary_intent,
+            intents=intents,
+            constraints=constraints,
+        ))
+
+    return _finalize(TaskRoute(
+        category="general_assistance",
+        model_role="ministral-instruct",
+        reasoning_effort="standard",
+        max_tokens=int(1536 * lang_scale),
+        temperature=0.3,
+        top_p=0.92,
+        repeat_penalty=1.06,
+        needs_tools=tools,
+        primary_intent=primary_intent,
+        intents=intents,
+        constraints=constraints,
+    ))

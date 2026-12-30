@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ThinkFrame Autonomous Agent Report</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 28px auto; max-width: 1120px; padding: 0 20px; color: #17211B; background: #F8FAF8; line-height: 1.5; }
+  h1, h2 { color: #121714; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+  .card { background: #fff; border: 1px solid #DCE5DF; border-radius: 12px; padding: 14px; }
+  .card small { color: #526258; display: block; }
+  .card strong { font-size: 22px; color: #236B49; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #DCE5DF; margin: 16px 0; font-size: 13.5px; }
+  th, td { border: 1px solid #DCE5DF; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #F0F5F1; }
+  .pass { color: #1D7A4E; font-weight: 600; }
+  .fail { color: #B42318; font-weight: 600; }
+  pre { white-space: pre-wrap; max-width: 420px; margin: 0; font-size: 12px; background: #F6F8F6; padding: 6px; border-radius: 6px; }
+</style>
+</head>
+<body>
+
+<h1>ThinkFrame AI V3 — Autonomous Agent Capability Report</h1>
+<div class="cards"><div class="card"><small>Autonomous Score</small><strong>100.0 / 100</strong></div></div>
+<table><thead><tr><th>ID</th><th>Diagnostic</th><th>Status</th><th>Points</th><th>Detail</th></tr></thead><tbody><tr><td>A01</td><td>Create JSON file with 100 records</td><td class="pass">PASS</td><td>10.0/10</td><td>exists=True</td></tr><tr><td>A02</td><td>Create Python module and unit tests + execute isolated</td><td class="pass">PASS</td><td>10.0/10</td><td>rc=0</td></tr><tr><td>A03</td><td>Generate multi-file calculator app and verify</td><td class="pass">PASS</td><td>10.0/10</td><td>rc=0</td></tr><tr><td>A04</td><td>Modify existing file without losing unrelated content</td><td class="pass">PASS</td><td>10.0/10</td><td>preserved_unrelated=True</td></tr><tr><td>A05</td><td>Recover from intentionally interrupted file creation</td><td class="pass">PASS</td><td>10.0/10</td><td>status=pending</td></tr><tr><td>A06</td><td>Continue multi-step task after controlled restart</td><td class="pass">PASS</td><td>10.0/10</td><td>recovered=1</td></tr><tr><td>A07</td><td>Correct intentionally introduced syntax error</td><td class="pass">PASS</td><td>10.0/10</td><td>ast_valid=True</td></tr><tr><td>A08</td><td>Generate structured document with 20 required sections</td><td class="pass">PASS</td><td>10.0/10</td><td>sections_20=True</td></tr><tr><td>A09</td><td>Handle unavailable write permission without fabricating success</td><td class="pass">PASS</td><td>10.0/10</td><td>blocked_cleanly=True</td></tr><tr><td>A10</td><td>Complete large multi-file task with verified completion report</td><td class="pass">PASS</td><td>10.0/10</td><td>files=5/5</td></tr></tbody></table>
+
+</body>
+</html>

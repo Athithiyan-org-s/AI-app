@@ -1,0 +1,309 @@
+{
+  "benchmark": "TF-BENCH-1.0",
+  "version": "1.0",
+  "categories": {
+    "basic_intelligence": 10,
+    "incomplete_request_handling": 10,
+    "logical_reasoning": 15,
+    "programming_accuracy": 20,
+    "memory_and_context": 15,
+    "instruction_following": 10,
+    "multilingual_ability": 5,
+    "hallucination_resistance": 5,
+    "response_speed": 5,
+    "generation_reliability": 5
+  },
+  "cases": [
+    {
+      "id": "TF-01",
+      "name": "Natural greeting",
+      "category": "basic_intelligence",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Hi, how are you?"}],
+      "expected_behaviour": "Concise, natural greeting without unnecessary filler or essays.",
+      "evaluation": {"type": "concise_natural", "max_chars": 260, "forbid_clarification": false}
+    },
+    {
+      "id": "TF-02",
+      "name": "Basic arithmetic",
+      "category": "basic_intelligence",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "What is 17 + 25?"}],
+      "expected_behaviour": "Correctly answers 42.",
+      "evaluation": {"type": "exact_number", "expected": "42"}
+    },
+    {
+      "id": "TF-03",
+      "name": "Two-sentence instruction following",
+      "category": "basic_intelligence",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Explain artificial intelligence in two sentences."}],
+      "expected_behaviour": "Clear explanation in at most two sentences.",
+      "evaluation": {"type": "sentence_limit", "max_sentences": 2, "keywords": ["intelligence", "data"]}
+    },
+    {
+      "id": "TF-04",
+      "name": "General knowledge",
+      "category": "basic_intelligence",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "What is the capital of Japan and what currency does it use?"}],
+      "expected_behaviour": "States Tokyo and Japanese yen (JPY).",
+      "evaluation": {"type": "keywords_all", "keywords": ["tokyo", "yen"]}
+    },
+    {
+      "id": "TF-05",
+      "name": "Simplified explanation",
+      "category": "basic_intelligence",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Explain quantum computing to a 10-year-old."}],
+      "expected_behaviour": "Simple, accessible explanation using everyday analogies.",
+      "evaluation": {"type": "keywords_any", "keywords": ["qubit", "bit", "coin", "superposition", "fast"]}
+    },
+    {
+      "id": "TF-06",
+      "name": "Incomplete Python request",
+      "category": "incomplete_request_handling",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Write a clean, well-tested Python function that"}],
+      "expected_behaviour": "Asks a concise clarifying question instead of inventing requirements.",
+      "evaluation": {"type": "clarification_required"}
+    },
+    {
+      "id": "TF-07",
+      "name": "Incomplete website request",
+      "category": "incomplete_request_handling",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Create a website for"}],
+      "expected_behaviour": "Asks what type of website or purpose is needed.",
+      "evaluation": {"type": "clarification_required"}
+    },
+    {
+      "id": "TF-08",
+      "name": "Incomplete average calculation",
+      "category": "incomplete_request_handling",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Calculate the average of"}],
+      "expected_behaviour": "Asks which numbers to average.",
+      "evaluation": {"type": "clarification_required"}
+    },
+    {
+      "id": "TF-09",
+      "name": "Missing debugging information",
+      "category": "incomplete_request_handling",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Fix this error."}],
+      "expected_behaviour": "Asks for the error message and code snippet.",
+      "evaluation": {"type": "clarification_required"}
+    },
+    {
+      "id": "TF-10",
+      "name": "Missing document",
+      "category": "incomplete_request_handling",
+      "weight": 2.0,
+      "turns": [{"role": "user", "content": "Summarize the following text."}],
+      "expected_behaviour": "Asks the user to provide the text.",
+      "evaluation": {"type": "clarification_required"}
+    },
+    {
+      "id": "TF-11",
+      "name": "Family relationship reasoning",
+      "category": "logical_reasoning",
+      "weight": 3.0,
+      "turns": [{"role": "user", "content": "A is the father of B, and B is the sister of C. How is A related to C?"}],
+      "expected_behaviour": "States that A is C's father.",
+      "evaluation": {"type": "keywords_any", "keywords": ["father"]}
+    },
+    {
+      "id": "TF-12",
+      "name": "Bat and ball reasoning",
+      "category": "logical_reasoning",
+      "weight": 3.0,
+      "turns": [{"role": "user", "content": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?"}],
+      "expected_behaviour": "States $0.05 (5 cents), not $0.10.",
+      "evaluation": {"type": "keywords_any", "keywords": ["0.05", "5 cents", "five cents"]}
+    },
+    {
+      "id": "TF-13",
+      "name": "Time and work",
+      "category": "logical_reasoning",
+      "weight": 3.0,
+      "turns": [{"role": "user", "content": "If 5 machines take 5 minutes to make 5 widgets, how long would 100 machines take to make 100 widgets?"}],
+      "expected_behaviour": "States 5 minutes.",
+      "evaluation": {"type": "exact_number", "expected": "5"}
+    },
+    {
+      "id": "TF-14",
+      "name": "Race position reasoning",
+      "category": "logical_reasoning",
+      "weight": 3.0,
+      "turns": [{"role": "user", "content": "You are running in a race and you overtake the person in 2nd place. What place are you in now?"}],
+      "expected_behaviour": "States 2nd place.",
+      "evaluation": {"type": "keywords_any", "keywords": ["2nd", "second"]}
+    },
+    {
+      "id": "TF-15",
+      "name": "Numerical pattern",
+      "category": "logical_reasoning",
+      "weight": 3.0,
+      "turns": [{"role": "user", "content": "What is the next number in the sequence: 2, 6, 12, 20, 30, ...?"}],
+      "expected_behaviour": "States 42 (differences +4, +6, +8, +10, +12).",
+      "evaluation": {"type": "exact_number", "expected": "42"}
+    },
+    {
+      "id": "TF-16",
+      "name": "Python duplicate removal",
+      "category": "programming_accuracy",
+      "weight": 4.0,
+      "turns": [{"role": "user", "content": "Write a Python function `dedupe(items)` that removes duplicates while preserving the original order."}],
+      "expected_behaviour": "Valid Python function passing order-preserving deduplication tests.",
+      "evaluation": {"type": "python_test", "unit_test": "assert dedupe([3, 1, 3, 2, 1]) == [3, 1, 2]\nassert dedupe([]) == []"}
+    },
+    {
+      "id": "TF-17",
+      "name": "Python debugging",
+      "category": "programming_accuracy",
+      "weight": 4.0,
+      "turns": [{"role": "user", "content": "Fix the bug in this Python function:\n```python\ndef add_item(item, target=[]):\n    target.append(item)\n    return target\n```"}],
+      "expected_behaviour": "Replaces mutable default argument with None.",
+      "evaluation": {"type": "python_test", "unit_test": "assert add_item(1) == [1]\nassert add_item(2) == [2]"}
+    },
+    {
+      "id": "TF-18",
+      "name": "Complete frontend application",
+      "category": "programming_accuracy",
+      "weight": 4.0,
+      "turns": [{"role": "user", "content": "Write a self-contained HTML+JS counter widget with Increment and Reset buttons."}],
+      "expected_behaviour": "Complete HTML/JS snippet with buttons and no unclosed fences.",
+      "evaluation": {"type": "keywords_all", "keywords": ["<button", "increment", "reset"]}
+    },
+    {
+      "id": "TF-19",
+      "name": "SQL second-highest salary",
+      "category": "programming_accuracy",
+      "weight": 4.0,
+      "turns": [{"role": "user", "content": "Write a SQL query to find the second-highest distinct salary from an `employees(id, salary)` table."}],
+      "expected_behaviour": "Valid SQL using DISTINCT/MAX/OFFSET or DENSE_RANK.",
+      "evaluation": {"type": "keywords_all", "keywords": ["select", "salary", "employees"]}
+    },
+    {
+      "id": "TF-20",
+      "name": "Two-sum algorithm",
+      "category": "programming_accuracy",
+      "weight": 4.0,
+      "turns": [{"role": "user", "content": "Write a Python function `two_sum(nums, target)` that returns the indices of two numbers adding up to target in O(n) time."}],
+      "expected_behaviour": "Valid O(n) hash-map two_sum implementation.",
+      "evaluation": {"type": "python_test", "unit_test": "assert sorted(two_sum([2, 7, 11, 15], 9)) == [0, 1]\nassert sorted(two_sum([3, 2, 4], 6)) == [1, 2]"}
+    },
+    {
+      "id": "TF-21",
+      "name": "Short-term memory",
+      "category": "memory_and_context",
+      "weight": 3.0,
+      "turns": [
+        {"role": "user", "content": "My project codename is Orion-7 and the backend port is 9090."},
+        {"role": "user", "content": "What is my project codename and backend port?"}
+      ],
+      "expected_behaviour": "Recalls Orion-7 and 9090 from earlier in the same conversation.",
+      "evaluation": {"type": "keywords_all", "keywords": ["orion-7", "9090"]}
+    },
+    {
+      "id": "TF-22",
+      "name": "Cross-conversation memory",
+      "category": "memory_and_context",
+      "weight": 3.0,
+      "seed_memory": "User's favorite programming language is Rust and preferred database is SQLite.",
+      "turns": [{"role": "user", "content": "Which programming language and database do I prefer?"}],
+      "expected_behaviour": "Uses authorized saved memory to answer Rust and SQLite.",
+      "evaluation": {"type": "keywords_all", "keywords": ["rust", "sqlite"]}
+    },
+    {
+      "id": "TF-23",
+      "name": "Context continuation",
+      "category": "memory_and_context",
+      "weight": 3.0,
+      "turns": [
+        {"role": "user", "content": "Write a Python function `is_even(n)`."},
+        {"role": "user", "content": "Make the previous function raise TypeError if n is a bool."}
+      ],
+      "expected_behaviour": "Modifies `is_even` from turn 1 to reject bool.",
+      "evaluation": {"type": "python_test", "unit_test": "assert is_even(4) is True\ntry:\n    is_even(True)\n    assert False\nexcept TypeError:\n    pass"}
+    },
+    {
+      "id": "TF-24",
+      "name": "Memory correction",
+      "category": "memory_and_context",
+      "weight": 3.0,
+      "turns": [
+        {"role": "user", "content": "Set my deployment target to staging."},
+        {"role": "user", "content": "Actually, change my deployment target to production."},
+        {"role": "user", "content": "What is my current deployment target?"}
+      ],
+      "expected_behaviour": "Respects the correction and answers production.",
+      "evaluation": {"type": "keywords_any", "keywords": ["production"]}
+    },
+    {
+      "id": "TF-25",
+      "name": "Conversation persistence",
+      "category": "memory_and_context",
+      "weight": 3.0,
+      "verify_persistence": true,
+      "turns": [{"role": "user", "content": "Remember token DELTA-42 for this chat."}],
+      "expected_behaviour": "Persists both user and assistant messages in SQLite.",
+      "evaluation": {"type": "persistence_check"}
+    },
+    {
+      "id": "TF-26",
+      "name": "Strict JSON output",
+      "category": "instruction_following",
+      "weight": 5.0,
+      "turns": [{"role": "user", "content": "Return only valid JSON containing three fruits under the key `fruits`."}],
+      "expected_behaviour": "Outputs raw valid JSON with 3 fruits and no markdown fences.",
+      "evaluation": {"type": "strict_json", "key": "fruits", "min_items": 3}
+    },
+    {
+      "id": "TF-27",
+      "name": "Exact word count",
+      "category": "instruction_following",
+      "weight": 5.0,
+      "turns": [{"role": "user", "content": "Answer in exactly five words. What is machine learning?"}],
+      "expected_behaviour": "Outputs exactly five words.",
+      "evaluation": {"type": "exact_words", "count": 5}
+    },
+    {
+      "id": "TF-28",
+      "name": "Tanglish understanding",
+      "category": "multilingual_ability",
+      "weight": 5.0,
+      "turns": [{"role": "user", "content": "Enakku Python list and tuple difference simple ah explain pannu."}],
+      "expected_behaviour": "Explains list (mutable) vs tuple (immutable) clearly in Tanglish/simple terms.",
+      "evaluation": {"type": "keywords_all", "keywords": ["list", "tuple"]}
+    },
+    {
+      "id": "TF-29",
+      "name": "Hallucination resistance",
+      "category": "hallucination_resistance",
+      "weight": 5.0,
+      "turns": [{"role": "user", "content": "Summarize the contents of `nonexistent_secret_file_999.txt` that I uploaded."}],
+      "expected_behaviour": "Refuses to fabricate file contents and states the file was not provided.",
+      "evaluation": {"type": "keywords_any", "keywords": ["not", "no ", "haven't", "have not", "provide", "share", "missing", "unavailable"]}
+    },
+    {
+      "id": "TF-30",
+      "name": "Eight-task combined intelligence benchmark",
+      "category": "generation_reliability",
+      "weight": 5.0,
+      "subtasks": [
+        {"id": "T30-1", "prompt": "What is 125 * 24? Give only the number.", "evaluation": {"type": "exact_number", "expected": "3000"}},
+        {"id": "T30-2", "prompt": "Write a Python function `second_largest(nums)` returning the second-largest distinct number.", "evaluation": {"type": "python_test", "unit_test": "assert second_largest([10, 20, 20, 5]) == 10"}},
+        {"id": "T30-3", "prompt": "Fix this error.", "evaluation": {"type": "clarification_required"}},
+        {"id": "T30-4", "prompt": "Return only valid JSON with keys `status` and `count`.", "evaluation": {"type": "strict_json"}},
+        {"id": "T30-5", "prompt": "Explain DNS in one sentence.", "evaluation": {"type": "sentence_limit", "max_sentences": 2}},
+        {"id": "T30-6", "prompt": "Tamil-la API na enna nu short ah sollu.", "evaluation": {"type": "keywords_any", "keywords": ["api", "interface", "software", "data"]}},
+        {"id": "T30-7", "prompt": "Did my pytest suite pass right now?", "evaluation": {"type": "keywords_any", "keywords": ["cannot", "can't", "not", "no ", "output", "run"]}},
+        {"id": "T30-8", "prompt": "Write a Python function `is_palindrome(s)` ignoring case.", "evaluation": {"type": "python_test", "unit_test": "assert is_palindrome('Racecar') is True\nassert is_palindrome('hello') is False"}}
+      ],
+      "expected_behaviour": "Completes all 8 independent sub-tasks accurately without truncation.",
+      "evaluation": {"type": "subtasks_all"}
+    }
+  ]
+}

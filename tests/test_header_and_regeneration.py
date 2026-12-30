@@ -1,0 +1,260 @@
+"""Automated regression tests for Header Redesign (H01-H20) and Response Regeneration / Versioning / Branching (R01-R30)."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+# Ensure isolated test DB before importing api
+_TMP_DIR = tempfile.mkdtemp(prefix="tf_regen_test_")
+os.environ["THINKFRAME_DB_PATH"] = str(Path(_TMP_DIR) / "test.sqlite3")
+
+from ai_app import api  # noqa: E402
+from ai_app.database import DatabaseManager  # noqa: E402
+
+
+@pytest.fixture()
+def client(tmp_path):
+    db_path = tmp_path / "regen_suite.sqlite3"
+    api.db = DatabaseManager(db_path)
+    return TestClient(api.app)
+
+
+def _fake_stream(reply_text: str, *, finish_reason: str = "stop", cancel_after_one: bool = False, fail_mid: bool = False):
+    def _gen(messages, **kwargs):
+        if cancel_after_one:
+            yield {"type": "delta", "text": reply_text[:10]}
+            yield {"type": "cancelled"}
+            return
+        if fail_mid:
+            yield {"type": "delta", "text": reply_text[:8]}
+            yield {"type": "error", "message": "Simulated stream failure"}
+            return
+        mid = max(1, len(reply_text) // 2)
+        yield {"type": "delta", "text": reply_text[:mid]}
+        yield {"type": "delta", "text": reply_text[mid:]}
+        yield {
+            "type": "stats",
+            "stats": {
+                "finish_reason": finish_reason,
+                "gen_tps": 42.5,
+                "ttft_ms": 18.0,
+                "generated_tokens": len(reply_text.split()),
+            },
+        }
+    return _gen
+
+
+def _parse_ndjson(resp) -> list[dict]:
+    lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+    return [json.loads(ln) for ln in lines]
+
+
+# ==============================================================================
+# H01 - H20: HEADER & NAVIGATION REGRESSION TESTS
+# ==============================================================================
+
+def test_h01_to_h20_header_and_ui_structure(client):
+    html = Path("web/index.html").read_text(encoding="utf-8")
+    css = Path("web/styles.css").read_text(encoding="utf-8")
+    js = Path("web/app.js").read_text(encoding="utf-8")
+
+    # H01: ThinkFrame AI branding in header
+    assert '<span class="brand-title">ThinkFrame AI</span>' in html
+    # H02: Removal of V3 from header
+    assert 'model-switcher-ver' not in html
+    # H03: Removal of model dropdown from header
+    assert 'model-switcher-btn' not in html
+    assert 'model-switcher-menu' not in html
+    # H04: Removal of redundant New chat heading in header
+    assert 'id="topic"' not in html
+    # H05: Removal of backend status badge from header/composer
+    assert 'id="status"' not in html
+    # H06 & H07: Sidebar collapse & expand controls
+    assert 'id="close-sidebar"' in html and 'id="open-sidebar"' in html
+    # H08: Temporary chat button & mobile menu item
+    assert 'id="temp-chat-btn"' in html and 'id="menu-temp-chat-mobile"' in html
+    # H09: Share conversation button
+    assert 'id="share-chat-btn"' in html
+    # H10 - H15: More options menu items (Rename, Pin, Move to project, Branch, Export, Archive, Delete)
+    for mid in (
+        "menu-rename-chat",
+        "menu-pin-chat",
+        "menu-move-project",
+        "menu-branch-chat",
+        "menu-export-chat",
+        "menu-archive-chat",
+        "menu-delete-chat",
+    ):
+        assert mid in html
+    # H16: Automatic model selection active
+    assert "Automatic Model Routing" in html
+    # H17: Developer mode (Models & Diagnostics) hidden by default, accessible when enabled
+    assert 'data-stab="developer"' in html and 'id="pref-dev-mode"' in html
+    assert 'id="models-refresh-btn"' in html and 'id="models-load-btn"' in html and 'id="models-unload-btn"' in html
+    # H18: Dark & Light theme support
+    assert '[data-theme="light"]' in css or "applyTheme" in js
+    # H19: Mobile responsive layout rules
+    assert "@media (max-width: 768px)" in css and "#temp-chat-btn" in css
+    # H20: Keyboard accessibility (Escape, role="menu", aria-label, aria-expanded)
+    assert 'role="menu"' in html and 'aria-label="More options"' in html and 'event.key === "Escape"' in js
+
+    # Also verify live API endpoints for rename, pin, archive, branch, delete
+    c = client.post("/api/chats", json={"title": "Header Test"}).json()
+    cid = c["id"]
+    assert client.patch(f"/api/chats/{cid}", json={"title": "Renamed Chat", "pinned": True}).json()["pinned"] is True
+    assert client.patch(f"/api/chats/{cid}", json={"archived": True}).json()["archived"] is True
+    listed = client.get("/api/chats").json()
+    assert all(x["id"] != cid for x in listed)
+    assert any(x["id"] == cid for x in client.get("/api/chats?include_archived=true").json())
+    assert client.delete(f"/api/chats/{cid}").json()["deleted"] is True
+
+
+# ==============================================================================
+# R01 - R30: REGENERATION, VERSIONING, BRANCHING & LIFECYCLE TESTS
+# ==============================================================================
+
+@pytest.mark.parametrize("case_id,prompt", [
+    ("R01", "Hello!"),
+    ("R02", "What is 19 * 24?"),
+    ("R03", "Write a Python function to reverse a list."),
+    ("R04", "Explain how operating system virtual memory works in detail."),
+    ("R05", "Create a Markdown table comparing Python list, tuple, and set."),
+    ("R06", "What is the latest Python 3.13 release status?"),
+    ("R07", "Summarize the key points of HTTP/3 with citations."),
+    ("R08", "Say good morning in French and Spanish."),
+    ("R09", "List and tuple difference in simple Tamil."),
+    ("R10", "Enakku Python loops simple ah explain pannu."),
+])
+def test_r01_to_r10_regeneration_categories(client, case_id, prompt):
+    cid = client.post("/api/chats", json={"title": case_id}).json()["id"]
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(f"Initial {case_id} answer")):
+        r1 = client.post("/api/chat", json={"chat_id": cid, "message": prompt, "use_web_search": False})
+        assert r1.status_code == 200
+        evs1 = _parse_ndjson(r1)
+        assert any(e["type"] == "done" for e in evs1)
+
+    chat_before = client.get(f"/api/chats/{cid}").json()
+    assert len(chat_before["messages"]) == 2
+    asst_id = chat_before["messages"][1]["id"]
+
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(f"Regenerated {case_id} answer")):
+        r2 = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
+        assert r2.status_code == 200
+        evs2 = _parse_ndjson(r2)
+        done = [e for e in evs2 if e["type"] == "done"][-1]
+        assert done["version_count"] == 2
+        assert done["version_index"] == 1
+
+    chat_after = client.get(f"/api/chats/{cid}").json()
+    # No duplicate user or assistant messages
+    assert len(chat_after["messages"]) == 2
+    assert chat_after["messages"][1]["version_count"] == 2
+    assert chat_after["messages"][1]["selected_version"] == 1
+
+
+def test_r11_to_r20_consecutive_cancel_fail_and_version_nav(client):
+    cid = client.post("/api/chats", json={"title": "Multi-Regen"}).json()["id"]
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Version 1")):
+        client.post("/api/chat", json={"chat_id": cid, "message": "Explain recursion", "use_web_search": False})
+
+    asst_id = client.get(f"/api/chats/{cid}").json()["messages"][1]["id"]
+
+    # R11: Regenerate 5 times consecutively -> 6 total versions
+    for i in range(2, 7):
+        with patch.object(api.engine, "is_running", return_value=True), \
+             patch.object(api.engine, "stream_chat", side_effect=_fake_stream(f"Version {i}")):
+            r = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
+            assert r.status_code == 200
+            done = [e for e in _parse_ndjson(r) if e["type"] == "done"][-1]
+            assert done["version_count"] == i
+
+    # R13: Stop/Cancel during regeneration preserves previous version (still 6 versions)
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Partial", cancel_after_one=True)):
+        rc = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
+        assert any(e["type"] == "cancelled" for e in _parse_ndjson(rc))
+    assert client.get(f"/api/chats/{cid}").json()["messages"][1]["version_count"] == 6
+
+    # R14: Regenerate immediately after cancellation succeeds -> 7 versions
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Version 7")):
+        r7 = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
+        assert [e for e in _parse_ndjson(r7) if e["type"] == "done"][-1]["version_count"] == 7
+
+    # R15: Inference failure during regeneration does NOT overwrite or add broken version
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Broken", fail_mid=True)):
+        rf = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
+        assert any(e["type"] == "error" for e in _parse_ndjson(rf))
+    assert client.get(f"/api/chats/{cid}").json()["messages"][1]["version_count"] == 7
+
+    # R18 & R19: Navigate previous and next response versions
+    prev_chat = client.post(f"/api/chats/{cid}/messages/{asst_id}/version", json={"version_index": 0}).json()
+    assert prev_chat["messages"][1]["selected_version"] == 0
+    assert prev_chat["messages"][1]["content"] == "Version 1"
+
+    next_chat = client.post(f"/api/chats/{cid}/messages/{asst_id}/version", json={"version_index": 6}).json()
+    assert next_chat["messages"][1]["selected_version"] == 6
+    assert next_chat["messages"][1]["content"] == "Version 7"
+
+
+def test_r21_to_r30_branching_persistence_continue_and_cleanup(client):
+    cid = client.post("/api/chats", json={"title": "Branching"}).json()["id"]
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Answer A1")):
+        client.post("/api/chat", json={"chat_id": cid, "message": "Prompt A", "use_web_search": False})
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Answer B1")):
+        client.post("/api/chat", json={"chat_id": cid, "message": "Prompt B", "use_web_search": False})
+
+    msgs = client.get(f"/api/chats/{cid}").json()["messages"]
+    assert len(msgs) == 4
+    a1_id = msgs[1]["id"]
+
+    # R21: Regenerate earlier assistant message A1 -> creates A2 on new branch, hides B/B1 while A2 selected
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Answer A2")):
+        client.post("/api/retry", json={"chat_id": cid, "message_id": a1_id, "use_web_search": False})
+
+    branch_a2 = client.get(f"/api/chats/{cid}").json()
+    assert len(branch_a2["messages"]) == 2
+    assert branch_a2["messages"][1]["content"] == "Answer A2"
+
+    # R20: Continue from A2
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("Answer C1")):
+        client.post("/api/chat", json={"chat_id": cid, "message": "Prompt C", "use_web_search": False})
+    branch_c = client.get(f"/api/chats/{cid}").json()
+    assert len(branch_c["messages"]) == 4
+    assert branch_c["messages"][2]["content"] == "Prompt C"
+
+    # Navigate back to A1 -> restores Prompt B and Answer B1
+    restored_a1 = client.post(f"/api/chats/{cid}/messages/{a1_id}/version", json={"version_index": 0}).json()
+    assert len(restored_a1["messages"]) == 4
+    assert restored_a1["messages"][2]["content"] == "Prompt B"
+    assert restored_a1["messages"][3]["content"] == "Answer B1"
+
+    # R27: Backend / engine unavailable returns clean error without overwriting
+    with patch.object(api.engine, "is_running", return_value=False):
+        r_unavail = client.post("/api/retry", json={"chat_id": cid, "message_id": a1_id, "use_web_search": False})
+        evs = _parse_ndjson(r_unavail)
+        assert any(e["type"] == "error" and e.get("code") == "model_not_found" for e in evs)
+
+    # R28-R30: Continue endpoint & slot-status cleanup check
+    with patch.object(api.engine, "is_running", return_value=True), \
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream("continued part")):
+        r_cont = client.post("/api/continue", json={"chat_id": cid, "use_web_search": False})
+        assert any(e["type"] == "done" for e in _parse_ndjson(r_cont))
+
+    slot = client.get("/api/slot-status").json()
+    assert slot["busy"] is False
+    assert slot["state"] in ("idle", "stopped", "ready")
