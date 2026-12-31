@@ -223,7 +223,7 @@ function trapDialogFocus(dialogEl, event) {
 }
 function status(text, tone = false, announcement = text) {
   const live = $("status-announcement");
-  if (live && announcement && live.textContent !== announcement) live.textContent = announcement;
+  if (live && live.textContent !== announcement) live.textContent = announcement;
   if (text && (tone === true || tone === "error")) {
     showToast(text, "error");
   } else if (text && /^(?:Chat |Conversation |Moved |Removed |Copied |Preferences |Memory |File )/i.test(text)) {
@@ -1902,7 +1902,6 @@ function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId
     return btn;
   };
 
-  const retryItem = makeRow(ICONS.retry, "Retry", () => runGeneration(null, { mode: "retry", targetMessageId: messageId }));
   const branchItem = makeRow(ICONS.branch, "Branch in new chat", async () => {
     if (state.busy || messageId == null || !state.selected) return;
     try {
@@ -1920,7 +1919,7 @@ function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId
     openProjectSourceDialog({ content, messageId, versionId });
   });
 
-  menu.append(ts, retryItem, branchItem, sourceItem);
+  menu.append(ts, branchItem, sourceItem);
   document.body.append(menu);
 
   const rect = anchor.getBoundingClientRect();
@@ -1931,7 +1930,7 @@ function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId
   anchor.setAttribute("aria-expanded", "true");
   activeRespMenu = { menu, anchor };
 
-  const items = [retryItem, branchItem, sourceItem];
+  const items = [branchItem, sourceItem];
   items[0].focus();
   menu.addEventListener("keydown", e => {
     const idx = items.indexOf(document.activeElement);
@@ -2144,7 +2143,12 @@ function attachAssistantToolbar(entry, content, { canContinue = false, stats = n
   moreBtn.setAttribute("aria-haspopup", "menu");
   moreBtn.setAttribute("aria-expanded", "false");
 
-  entry.actions.append(copyBtn, upBtn, downBtn, speakBtn, shareBtn, moreBtn);
+  entry.actions.append(copyBtn, upBtn, downBtn, speakBtn);
+  if (messageId != null) {
+    entry.actions.append(makeIconActionBtn(ICONS.retry, "Regenerate", () =>
+      runGeneration(null, { mode: "retry", targetMessageId: messageId })));
+  }
+  entry.actions.append(shareBtn, moreBtn);
 }
 
 let activeInlineEditor = null;
@@ -2265,7 +2269,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
     }, controller.signal));
     if (!resp.ok) throw new Error("Failed to edit message.");
     let editGenerating = false;
-    await readStream(
+    const completed = await readStream(
       resp,
       d => {
         if (!editGenerating) {
@@ -2285,6 +2289,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
       () => {},
       () => {}
     );
+    if (!completed) throw new Error("Edited response interrupted.");
     answer.thinking?.complete({ think: false });
   } catch (e) {
     answer.thinking?.fail(controller.signal.aborted ? "Response cancelled." : "Edit failed.", controller.signal.aborted ? "cancelled" : "error");
@@ -2295,9 +2300,10 @@ async function runInlineEditGeneration(messageId, editedContent) {
     answer?.text?.classList.remove("is-streaming");
     state.cancelCurrentGeneration = null;
     state.generatingChatId = null;
-    setBusy(false);
+    if (state.controller === controller) state.controller = null;
+    setBusy(false, chatId);
     const saved = await api(`/api/chats/${chatId}`).catch(() => null);
-    if (saved) showChat(saved, false);
+    if (saved && state.selected === chatId) showChat(saved, userScrolledUp);
     refresh().catch(() => {});
     status("");
   }
@@ -2734,9 +2740,13 @@ function setBusy(value, chatId = state.selected, requestId = null) {
 // Sync frontend generation state with backend for the currently selected conversation only
 let lastBackendState = null;
 async function syncBackendGenerationState() {
+  // A locally owned stream finalizes after persistence and history reconciliation.
+  if (state.controller) return;
+  const selected = state.selected;
   try {
     const convParam = state.selected ? `?conversation_id=${encodeURIComponent(state.selected)}` : "";
     const st = await api(`/api/generation-state${convParam}`);
+    if (state.controller || selected !== state.selected) return;
     const stt = st && typeof st === "object" ? st : {};
     if (stt.state !== lastBackendState?.state || stt.request_id !== lastBackendState?.request_id || stt.chat_id !== lastBackendState?.chat_id) {
       lastBackendState = stt;
@@ -3319,6 +3329,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   const start = performance.now();
   let phase = "Getting ready…";
   let activeRequestId = "";
+  let generationChatId = state.selected;
+  let retryPrevSnapshot = null;
   let generationTerminal = false;
   let lastVisibleDeltaAt = Date.now();
   let longNoticeShown = false;
@@ -3356,6 +3368,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let skipRequested = false;
   let skipController = null;
   let stopRequestedByUser = false;
+  let cancelTimeout;
 
   status(reqKind === "continue" ? "Continuing response…" : "Getting ready…");
   let userEntry = null;
@@ -3387,29 +3400,20 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     generationTerminal = true;
     clearInterval(timer);
     status("Stopping generation…", "warning");
-    // Try both endpoint patterns for backend compatibility
-    const cancelPayload = { request_id: activeRequestId || null, conversation_id: state.selected || null };
-    Promise.all([
-      (window.workspaceFetch || fetch)("/api/chat/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cancelPayload),
-        keepalive: true
-      }).catch(() => {}),
-      (window.workspaceFetch || fetch)("/api/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cancelPayload),
-        keepalive: true
-      }).catch(() => {})
-    ]);
-    controller.abort();
+    if (!activeRequestId) { controller.abort(); return; }
+    const cancelPayload = { request_id: activeRequestId, conversation_id: generationChatId };
+    cancelTimeout = setTimeout(() => controller.abort(), 3500);
+    (window.workspaceFetch || fetch)("/api/chat/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cancelPayload), keepalive: true
+    }).catch(() => controller.abort());
   };
 
   try {
     if (!state.selected) {
       state.selected = (await api("/api/chats", json("POST", state.fork ? { fork: state.fork } : {}))).id;
       state.fork = null;
+      generationChatId = state.selected;
       state.generatingChatId = state.selected;
       state.pendingNewChatGen = null;
       setChatGenState(state.selected, {
@@ -3425,7 +3429,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (reqKind === "retry" || reqKind === "continue") {
       await ensureSlotReadyBeforeRetry(6500);
     }
-    let retryPrevSnapshot = null;
     if (!retry) {
       const liveAtts = uploadedFile?.kind === "image" && uploadedFile?.base64
         ? [{ kind: "image", name: uploadedFile.name || "image.jpg", url: "data:image/jpeg;base64," + uploadedFile.base64 }]
@@ -3714,7 +3717,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       );
     };
 
-    const generationChatId = state.selected;
     state.cancelReason = "";
     let attemptError = null;
     try {
@@ -3802,7 +3804,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         error: error.message || "Generation failed."
       });
     }
-    const abortedByUser = stopRequestedByUser || (signal.aborted && !skipRequested);
+    const abortedByUser = error.code === "cancelled" || stopRequestedByUser || (signal.aborted && !skipRequested);
     state.generationState = abortedByUser ? "cancelled" : "failed";
     failureCode = abortedByUser ? "cancelled" : (error.code || "");
     if (error.stats && typeof error.stats === "object") {
@@ -3847,6 +3849,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   } finally {
     generationTerminal = true;
     clearInterval(timer);
+    clearTimeout(cancelTimeout);
     const deletedDuringRun = state.cancelReason === "deleted";
     const keepExpandedAfterRender = answer?.thinking?.isExpanded?.() || false;
     const clientThinkingMs = answer?.thinking?.getMeasuredThinkingMs?.() || 0;
@@ -3859,10 +3862,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       try {
         // Capture scroll position before refreshing chat
         const shouldPreserveScroll = userScrolledUp;
-        const scrollTop = shouldPreserveScroll ? transcript.scrollTop : 0;
+
         
-        const saved = await api("/api/chats/" + state.selected);
-        if (pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
+        const saved = await api("/api/chats/" + generationChatId);
+        if (state.selected === generationChatId && pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
           if (stats && Object.keys(stats).length) {
             stats = { ...stats, model: stats.model || $("model").value };
           }
@@ -3875,7 +3878,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             stats,
             incompleteNote: describeIncompleteStats({ ...(stats || {}), interrupted: true, termination_reason: failureCode || stats?.termination_reason })?.label || "Response was interrupted before finishing."
           });
-        } else {
+        } else if (state.selected === generationChatId) {
           if (saved.messages?.length && saved.messages[saved.messages.length - 1].role === "assistant") {
             const lastMsg = saved.messages[saved.messages.length - 1];
             if (streamedArtifacts.length && (!lastMsg.artifacts || !lastMsg.artifacts.length)) {
@@ -3894,12 +3897,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               lastMsg.stats = mergedStats;
               state.statsMap.set(key, mergedStats);
             }
-            const savedIncomplete = describeIncompleteStats({
-              ...(lastMsg.stats || lastMsg.metadata || {}),
-              truncated: Boolean(lastMsg.generation_status === "truncated" || lastMsg.finish_reason === "length"),
-              interrupted: Boolean(lastMsg.generation_status === "interrupted")
-            });
-            if (lastMsg.generation_status === "completed" || (!savedIncomplete?.isIncomplete && !lastMsg.stats?.cancelled && !stopRequestedByUser && !deletedDuringRun && failureCode === "stream_interrupted")) {
+            if (failure && activeRequestId && lastMsg.generation_id === activeRequestId &&
+                lastMsg.generation_status === "completed" && !stopRequestedByUser && !deletedDuringRun) {
               // Backend already persisted the complete response; reconcile cleanly without false Retry/Connection interrupted
               failure = "";
               failureCode = "";
@@ -3954,13 +3953,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     clearChatGenState(generationChatId, localGenId);
     if (activeRequestId) clearChatGenState(generationChatId, activeRequestId);
     state.pendingNewChatGen = null;
-    if (!state.chatGenerations.size && !state.pendingNewChatGen) {
-      setBusy(false, generationChatId, localGenId);
-    } else {
-      syncIndicators();
-      updateControls();
-    }
-    if (deletedDuringRun) {
+
+    renderHistory();
+    if (deletedDuringRun || failureCode === "cancelled") {
       state.lastOutcome = "";
       state.interruptedReason = "";
       status("");
@@ -3990,10 +3985,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       status("");
     }
 
-    state.controller = null;
+    if (state.controller === controller) state.controller = null;
     const restoreFocus = document.activeElement === document.body || $("composer").contains(document.activeElement);
     state.generatingChatId = null;
-    setBusy(false);
+    if (!state.chatGenerations.size) setBusy(false, generationChatId, localGenId);
+    else { syncIndicators(); updateControls(); }
     resizeInput();
     if (restoreFocus && $("settings-page")?.hidden && !document.querySelector("main").inert) input.focus({ preventScroll: true });
   }
