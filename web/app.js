@@ -1951,7 +1951,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
   try {
     const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
       content: editedContent,
-      ...effortPayload(editEffort),
+      ...effortPayload(editEffort, editSelection),
       temporary: Boolean(state.temporaryChat),
       custom_instructions: $("pref-instructions")?.value?.trim() || null,
       response_length: $("pref-length")?.value || "auto",
@@ -2676,7 +2676,10 @@ function normalizeSelection(saved, aliases = {}) {
     .trim().toLowerCase().replace(/\s*·\s*/g, " ");
   const match = id => id.toLowerCase() === raw || aliases[id]?.some(name => name.toLowerCase() === raw);
   let choice;
-  if (raw === "auto") choice = "auto";
+  if (raw === "auto") {
+    const level = efforts.includes(saved?.effort) ? saved.effort : "auto";
+    return {model:"auto", choice:level, previous:efforts.indexOf(level) > 0 ? level : previous};
+  }
   else if (match(instantId) || ["instant","instruct","ministral-instruct","tfa 1.1 instant"].includes(raw)) choice = "instant";
   else if (match(thinkingId) || ["thinking","reasoning","ministral-reasoning","tfa 1.1 thinking","tfa 1.1 reasoning","deep reasoning"].includes(raw)) {
     const level = saved?.effort ?? saved?.choice;
@@ -2736,7 +2739,7 @@ function selectionProblem(choice) {
 }
 const modelErrors = {
   invalid_model:"Unknown saved model. Choose an installed model.",
-  model_effort_conflict:"Model and effort do not match. Select the model again.",
+  model_effort_conflict:"The current model cannot apply this effort. Choose a supported level.",
   model_unavailable:"Selected model missing or unverified. Refresh models or choose another model.",
   model_initialization_failed:"The installed model could not start. Check available memory and retry."
 };
@@ -2757,7 +2760,32 @@ function canChooseEffort(choice) {
 }
 let effortDrag = null;
 let previousSelection = null;
+let effortNotice = "";
+function effortLimitation(choice) {
+  const model = state.modelPreference.model;
+  if (!model) return "Choose a model before adjusting effort.";
+  if (!state.manualSelection) return "Manual effort is unavailable on this backend.";
+  if (model === instantId && choice !== "instant") return "Instant supports only Instant effort.";
+  if (model === thinkingId && choice === "instant") return "Thinking supports Low through Extra High.";
+  if (!state.effortModels?.[choice]) return "This effort is unavailable with the current runtime.";
+  return "";
+}
+function commitSliderEffort(choice) {
+  effortNotice = effortLimitation(choice);
+  if (!effortNotice) {
+    const current = state.modelPreference;
+    if (current.choice !== choice) {
+      previousSelection = selectionProblem(current.choice) ? null : current;
+      state.modelPreference = {...current, choice, previous:choice === "instant" ? current.previous : choice};
+      state.preferenceMigrated = true;
+      persistSelection(state.modelPreference);
+    }
+    clearModelWarning();
+  }
+  syncModelPill();
+}
 function selectEffort(choice) {
+  effortNotice = "";
   if (!canChooseEffort(choice)) {
     const problem = selectionProblem(choice) || "This effort is unavailable.";
     state.modelWarning = problem;
@@ -2766,7 +2794,7 @@ function selectEffort(choice) {
     return;
   }
   clearModelWarning();
-  if (choice !== state.modelPreference.choice && !selectionProblem(state.modelPreference.choice)) {
+  if ((choice !== state.modelPreference.choice || modelForEffort(choice) !== state.modelPreference.model) && !selectionProblem(state.modelPreference.choice)) {
     previousSelection = state.modelPreference;
   }
   state.modelPreference = normalizeSelection({choice, previous:state.modelPreference.previous});
@@ -2776,8 +2804,11 @@ function selectEffort(choice) {
 }
 function rejectEffort(submitted, code) {
   if (!Object.hasOwn(modelErrors, code)) return null;
-  let reason = modelErrors[code];
+  let reason = code === "model_unavailable" && submitted?.model === "auto" && submitted.choice !== "auto"
+    ? "This effort is unavailable for automatic routing. Choose another effort or reset Auto."
+    : modelErrors[code];
   if (submitted === state.modelPreference && previousSelection &&
+      (code !== "model_effort_conflict" || previousSelection.model === submitted.model) &&
       code !== "model_initialization_failed" && !selectionProblem(previousSelection.choice) &&
       !(code === "model_unavailable" && previousSelection.model === submitted.model)) {
     state.modelPreference = previousSelection;
@@ -2790,25 +2821,28 @@ function rejectEffort(submitted, code) {
   state.modelWarning = reason;
   return reason;
 }
-function effortPayload(choice) {
-  return {model:modelForEffort(choice), thinking_effort:choice === "auto" ? undefined : choice};
+function effortPayload(choice, preference = state.modelPreference) {
+  return {model:preference.model, thinking_effort:choice === "auto" ? undefined : choice};
 }
 function snapshotEffort() {
   const choice = state.modelPreference.choice;
-  const problem = selectionProblem(choice);
+  const manualAuto = state.modelPreference.model === "auto" && choice !== "auto";
+  const problem = manualAuto && state.online && !state.registryError
+    ? effortLimitation(choice) : selectionProblem(choice);
   if (!problem) {
     clearModelWarning();
     return choice;
   }
   state.modelWarning = problem;
   status(problem, true);
-  showPicker("models");
+  showPicker(manualAuto ? "effort" : "models");
   return null;
 }
 function syncModelPill() {
   const {previous} = state.modelPreference;
-  const choice = effortDrag?.choice ?? state.modelPreference.choice;
-  const mode = efforts.indexOf(choice) > 0 ? "thinking" : choice;
+  const choice = (effortDrag && !effortNotice ? effortDrag.choice : null) ?? state.modelPreference.choice;
+  const model = state.modelPreference.model;
+  const mode = model === thinkingId ? "thinking" : model === instantId ? "instant" : model;
   const index = efforts.indexOf(efforts.includes(choice) ? choice : previous);
   const label = choice === "invalid" ? "Choose model" : choice === "auto" ? "Auto" : effortNames[index];
   const pill = $("model-pill");
@@ -2817,16 +2851,19 @@ function syncModelPill() {
   $("ms-level-label").textContent = "TFA 1.1 " + label;
   const slider = $("ms-slider");
   if (slider.valueAsNumber !== index) slider.valueAsNumber = index;
-  slider.dataset.auto = String(mode === "auto");
+  slider.dataset.auto = String(choice === "auto");
   slider.setAttribute("aria-valuetext", choice === "auto" ? "Automatic. Adjust to choose effort." : label);
-  slider.disabled = !efforts.some(canChooseEffort);
+  slider.disabled = !model || !state.manualSelection || !state.efforts?.length;
+  document.querySelectorAll(".effort-track i").forEach((point, i) => {
+    point.classList.toggle("unsupported", Boolean(effortLimitation(efforts[i])));
+  });
   const warning = $("ms-update");
-  warning.textContent = state.contract !== undefined && !state.manualSelection && state.online &&
-    !state.registryError && state.chatModels.length && choice !== "invalid"
-    ? "Manual choices are saved locally. Only Auto can run on this backend."
-    : selectionProblem(state.modelPreference.choice);
+  warning.textContent = effortNotice || (slider.disabled && model && state.contract !== undefined
+    ? "Manual effort is unavailable on this backend."
+    : model === "auto" && state.modelPreference.choice !== "auto" && state.online && !state.registryError
+      ? effortLimitation(state.modelPreference.choice) : selectionProblem(state.modelPreference.choice));
   warning.hidden = !warning.textContent;
-  const selected = choice === "auto" ? state.activeModel : modelForEffort(choice);
+  const selected = model === "auto" ? state.activeModel : model;
   if ($("model").value !== selected) $("model").value = selected || "";
   for (const option of $("model-choices").children) {
     const key = option.dataset.mode;
@@ -2883,6 +2920,7 @@ function previewEffort(event) {
   const index = Math.round(Math.max(0, Math.min(1, fraction)) * (efforts.length - 1));
   if (effortDrag.choice !== efforts[index]) {
     effortDrag.choice = efforts[index];
+    effortNotice = effortLimitation(effortDrag.choice);
     syncModelPill();
   }
 }
@@ -2891,7 +2929,8 @@ function finishEffortDrag(commit) {
   const {id, choice} = effortDrag;
   effortDrag = null;
   if (effortRange.hasPointerCapture(id)) effortRange.releasePointerCapture(id);
-  if (commit && choice) selectEffort(choice);
+  effortNotice = "";
+  if (commit && choice) commitSliderEffort(choice);
   else syncModelPill();
   positionModelMenu();
 }
@@ -2918,7 +2957,7 @@ for (const type of ["pointercancel", "lostpointercapture"]) {
 window.addEventListener("blur", () => finishEffortDrag(false));
 // Keep native range behavior for keyboard and assistive technology.
 effortRange.oninput = () => {
-  if (!effortDrag) selectEffort(efforts[effortRange.valueAsNumber]);
+  if (!effortDrag) commitSliderEffort(efforts[effortRange.valueAsNumber]);
 };
 effortRange.addEventListener("keydown", event => {
   if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -2928,7 +2967,7 @@ effortRange.addEventListener("keydown", event => {
   }
   if (event.key === "Home" || event.key === "End") {
     event.preventDefault();
-    selectEffort(event.key === "Home" ? "instant" : "extra_high");
+    commitSliderEffort(event.key === "Home" ? "instant" : "extra_high");
   }
 });
 for (const option of $("model-choices").children) option.onclick = () => {
@@ -3002,6 +3041,7 @@ async function loadModels() {
     state.manualSelection = capabilities.compatible;
     state.registryError = "";
     state.effortModels = capabilities.models;
+    effortNotice = "";
     state.efforts = Object.keys(capabilities.models);
     if (!state.preferenceMigrated) {
       if (!state.modelPreference.model) state.modelPreference = readModelPreference(null, data.model_aliases);

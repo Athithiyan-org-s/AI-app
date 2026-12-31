@@ -4100,7 +4100,7 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 #model-choices button { align-items: center; min-height: 38px; font-size: 14px; }
 #model-switcher :focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .effort-track {
-  --thumb-size: 16px;
+  --thumb-size: 17px;
   position: relative;
   height: 44px;
   margin: 0 9px;
@@ -4123,6 +4123,8 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   background: var(--point);
   border-radius: 50%;
 }
+.effort-track i.unsupported { opacity: .3; }
+#ms-slider[data-auto="true"] { --handle: var(--point); }
 .effort-track i:first-child { margin-left: -2.5px; }
 .effort-track i:last-child { margin-right: -2.5px; }
 #ms-slider {

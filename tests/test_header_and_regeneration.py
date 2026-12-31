@@ -418,3 +418,15 @@ def test_settings_initializes_selected_reasoning_model_without_defaults(monkeypa
     with patch.object(api.engine, "ensure_resident") as acquire, patch.object(api.engine, "is_running", return_value=False):
         api.engine_start(api.EngineStartReq(model_name="TFA 1.1 Thinking"))
         acquire.assert_called_once_with(target, api.optimizer)
+
+
+@pytest.mark.parametrize("level", ["instant", "low", "medium", "high", "extra_high"])
+def test_auto_route_with_explicit_effort_is_request_scoped(monkeypatch, level):
+    installed = api.CONFIG.default_instruct_file if level == "instant" else api.CONFIG.default_reasoning_file
+    monkeypatch.setattr(api, "_approved_choices", lambda: {level: installed})
+    req = api.RetryReq(chat_id="a", model="auto", thinking_effort=level)
+    api._check_saved_effort(req)
+    assert (req.model, req.thinking_effort) == (installed, level)
+    automatic = api.RetryReq(chat_id="a", model="auto")
+    api._check_saved_effort(automatic)
+    assert automatic.model == "auto" and not automatic.thinking_effort

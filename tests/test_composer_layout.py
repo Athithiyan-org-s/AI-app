@@ -108,10 +108,9 @@ def test_preference_migration_contract_recovery_and_cold_selection():
         page.wait_for_function("state.contract === 1 && !state.modelLoading")
         page.click("#model-pill")
         page.wait_for_function("!state.modelLoading")
-        assert page.locator("#ms-slider").is_enabled()
-        page.locator("#ms-slider").press("End")
-        assert page.evaluate("state.modelPreference.choice") == "extra_high"
-        page.locator("#ms-slider").press("Home")
+        assert page.locator("#ms-slider").is_disabled()
+        assert "Manual effort" in page.locator("#ms-update").inner_text()
+        assert page.evaluate("state.modelPreference.choice") == "instant"
         assert page.evaluate("snapshotEffort()") is None
         assert "manual" in page.locator("#toast-text").text_content()
         assert page.evaluate("state.modelPreference.model") == instruct
@@ -175,7 +174,9 @@ def test_effort_pointer_touch_keyboard_and_request(width, height):
             assert slider.get_attribute("aria-valuetext") == labels[index]
             assert page.locator("#ms-level-label").text_content() == "TFA 1.1 " + labels[index]
             assert page.evaluate("effortPayload(snapshotEffort())") == {
-                "model": reasoning if index else instruct, "thinking_effort": keys[index]}
+                "model": "auto", "thinking_effort": keys[index]}
+            assert page.locator('[data-mode="auto"]').get_attribute("aria-checked") == "true"
+            assert slider.get_attribute("data-auto") == "false"
 
         assert len(points) == 5
         for i, point in enumerate(points):
@@ -218,6 +219,26 @@ def test_effort_pointer_touch_keyboard_and_request(width, height):
         page.wait_for_function("state.manualSelection && !state.modelLoading")
         page.click("#model-pill")
         check(4)
+        page.click("#ms-top-row")
+        page.click('[data-mode="thinking"]')
+        slider.press("Home")
+        assert slider.input_value() == "4"
+        assert "Thinking supports" in page.locator("#ms-update").inner_text()
+        slider.press("ArrowLeft")
+        assert page.evaluate("effortPayload(snapshotEffort())") == {
+            "model": reasoning, "thinking_effort": "high"}
+        assert page.locator("#ms-update").is_hidden()
+        page.click("#ms-top-row")
+        page.click('[data-mode="instant"]')
+        slider.press("End")
+        assert slider.input_value() == "0"
+        assert "only Instant" in page.locator("#ms-update").inner_text()
+        assert page.evaluate("effortPayload(snapshotEffort())") == {
+            "model": instruct, "thinking_effort": "instant"}
+        page.click("#ms-top-row")
+        page.click('[data-mode="auto"]')
+        assert slider.get_attribute("data-auto") == "true"
+        assert page.evaluate("effortPayload(snapshotEffort())") == {"model":"auto"}
         page.keyboard.press("Escape")
         assert menu.is_hidden()
         browser.close()

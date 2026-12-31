@@ -1033,7 +1033,8 @@ def _model_aliases():
 
 
 def _selection_error(code, message, status=409):
-    raise HTTPException(status, detail={"code": code, "message": message, "action": "select_model"})
+    action = "select_effort" if code == "model_effort_conflict" else "select_model"
+    raise HTTPException(status, detail={"code": code, "message": message, "action": action})
 
 
 def _canonical_model(value):
@@ -1059,7 +1060,7 @@ def _check_saved_effort(req):
         return
     expected = CONFIG.default_instruct_file if choice == "instant" else CONFIG.default_reasoning_file
     if requested and requested != expected:
-        _selection_error("model_effort_conflict", "The selected model and effort disagree. Select the model again.", 422)
+        _selection_error("model_effort_conflict", "This model does not support the requested effort. Choose a compatible level.", 422)
     installed = _approved_choices().get(choice)
     if not installed:
         _selection_error("model_unavailable", "Selected model is missing or unverified. Refresh models or choose another installed model.")
