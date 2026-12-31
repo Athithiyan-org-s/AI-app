@@ -230,6 +230,38 @@
     node.append(document.createTextNode(code.slice(offset)));
   }
 
+  function exportControl(parent, formats, getContent, getTitle) {
+    if (!root.ThinkFrameExport || !formats.length) return;
+    const options = root.ThinkFrameExportOptions();
+    const select = el("select");
+    select.className = "action-btn artifact-export";
+    select.setAttribute("aria-label", "Download or save file");
+    select.append(new Option("Export", ""));
+    for (const save of options.library ? [false, true] : [false]) {
+      const group = el("optgroup");
+      group.label = save ? "Save to Library" : "Download";
+      for (const format of formats) group.append(new Option("." + format, (save ? "save:" : "get:") + format));
+      select.append(group);
+    }
+    select.onchange = async () => {
+      if (!select.value) return;
+      const [mode, format] = select.value.split(":");
+      select.disabled = true;
+      try {
+        await root.ThinkFrameExport({content:getContent(), title:getTitle(), format, save:mode === "save"});
+      } catch (error) {
+        const note = el("span", String(error.message || "Export failed"));
+        note.setAttribute("role", "alert");
+        parent.append(note);
+        setTimeout(() => note.remove(), 5000);
+      } finally {
+        select.selectedIndex = 0;
+        select.disabled = false;
+      }
+    };
+    parent.append(select);
+  }
+
   function codeBlock(container, lines, language, copy) {
     const box = el("div"), header = el("div"), body = el("div"), pre = el("pre"), code = el("code");
     box.className = "code-card";
@@ -249,6 +281,12 @@
     const langLabel = el("span", language || "text");
     langLabel.className = "code-lang";
     header.append(langLabel, btn);
+    const lang = String(language || "txt").toLowerCase();
+    const extension = new Map([["python","py"], ["javascript","js"], ["typescript","ts"], ["c++","cpp"],
+      ["rust","rs"], ["bash","sh"], ["powershell","ps1"], ["markdown","md"]]).get(lang) || lang;
+    const supported = ["py","js","ts","jsx","tsx","html","css","sql","java","c","cpp","rs","go","sh","ps1","yaml","xml","json","md","txt"];
+    const formats = ["csv","tsv"].includes(lang) ? ["csv","xlsx"] : [supported.includes(extension) ? extension : "txt"];
+    exportControl(header, formats, () => source, () => "snippet");
 
     if (lines.length >= 3) {
       const gutter = el("div");
@@ -310,6 +348,9 @@
     }
     t.append(head, body);
     wrapper.append(t);
+    exportControl(wrapper, ["csv", "xlsx"], () =>
+      [headers, ...rows].map(row => row.map(v => '"' + String(v).replaceAll('"','""') + '"').join(",")).join("\r\n"),
+      () => "table");
     container.append(wrapper);
   }
 
@@ -614,71 +655,11 @@
             copyBtn.textContent = copied === true ? "Copied" : "Select text to copy";
             setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
           });
-          const dlBtn = el("button", "Download .md");
-          dlBtn.type = "button";
-          dlBtn.className = "action-btn";
-          dlBtn.addEventListener("click", () => {
-            const current = editor.value;
-            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
-            const blob = new Blob([current], { type: "text/markdown;charset=utf-8" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = slug + ".md";
-            a.click();
-            URL.revokeObjectURL(url);
-          });
-          const docxBtn = el("button", "DOCX");
-          docxBtn.type = "button";
-          docxBtn.className = "action-btn";
-          docxBtn.title = "Download as Word document (.docx)";
-          docxBtn.addEventListener("click", async () => {
-            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
-            try {
-              const resp = await fetch("/api/artifacts/export", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title, content: editor.value, format: "docx" }),
-              });
-              if (!resp.ok) throw new Error("Export failed");
-              const blob = await resp.blob();
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = slug + ".docx";
-              a.click();
-              URL.revokeObjectURL(url);
-            } catch {
-              docxBtn.textContent = "Failed";
-              setTimeout(() => { docxBtn.textContent = "DOCX"; }, 1500);
-            }
-          });
-          const pdfBtn = el("button", "PDF");
-          pdfBtn.type = "button";
-          pdfBtn.className = "action-btn";
-          pdfBtn.title = "Download as PDF document (.pdf)";
-          pdfBtn.addEventListener("click", async () => {
-            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact";
-            try {
-              const resp = await fetch("/api/artifacts/export", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title, content: editor.value, format: "pdf" }),
-              });
-              if (!resp.ok) throw new Error("Export failed");
-              const blob = await resp.blob();
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = slug + ".pdf";
-              a.click();
-              URL.revokeObjectURL(url);
-            } catch {
-              pdfBtn.textContent = "Failed";
-              setTimeout(() => { pdfBtn.textContent = "PDF"; }, 1500);
-            }
-          });
-          actions.append(editBtn, cancelBtn, copyBtn, dlBtn, docxBtn, pdfBtn);
+          actions.append(editBtn, cancelBtn, copyBtn);
+          const formats = ["md","txt","docx","pdf"];
+          if (root.ThinkFrameExportOptions?.().slides) formats.push("pptx");
+          if (/^\s*\|.*\|/m.test(rawBody)) formats.push("csv","xlsx");
+          exportControl(actions, formats, () => editor.value, () => title);
           header.append(titleEl, actions);
           card.append(header, bodyView, editor);
           container.append(card);

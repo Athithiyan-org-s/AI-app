@@ -2866,6 +2866,7 @@ async function loadModels() {
     const data = await api("/api/models");
     if (state.busy) return;
 
+    state.presentationExport = data.presentation_export === true;
     state.contract = data.generation_contract || 1;
     state.efforts = state.contract === 2 ? data.efforts || [] :
       (data.chat_models || data.models || []).some(name => /reasoning/i.test(name)) ? efforts : ["instant"];
@@ -7826,6 +7827,36 @@ $("voice-cancel-btn")?.addEventListener("click", () => {
   if (voiceRecorder && voiceRecorder.state !== "inactive") voiceRecorder.stop();
   else stopVoiceUi();
 });
+
+window.ThinkFrameExportOptions = () => ({
+  library: Boolean(state.selected && !state.temporaryChat && state.contract === 2),
+  slides: state.presentationExport === true
+});
+window.ThinkFrameExport = async ({title, content, format, save}) => {
+  if (save && !window.ThinkFrameExportOptions().library) throw Error("Open a saved chat first.");
+  const data = {title, content, format};
+  if (save) data.library_chat = state.selected;
+  const response = await (window.workspaceFetch || fetch)("/api/artifacts/export", json("POST", data));
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw Error(error.detail || "Export unavailable. Check the local server version.");
+  }
+  if (save) {
+    const record = await response.json();
+    if (!record.id || !record.size_bytes) throw Error("Library save was not confirmed.");
+    status("Saved " + record.filename + " to Library.");
+    return;
+  }
+  const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
+  if (!filename?.endsWith("." + format)) throw Error("Unexpected export response.");
+  const blob = await response.blob();
+  if (!blob.size) throw Error("The file is empty.");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+};
 
 window.ThinkFrameArtifactSave = async function ({ card, content, title, originalContent }) {
   const msgEl = card?.closest?.(".message.assistant");

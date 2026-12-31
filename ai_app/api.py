@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import importlib.util
 import json
 import logging
 import os
@@ -50,6 +52,7 @@ from .response_quality import (
     postprocess_response,
     validate_response_quality,
 )
+from .artifact_formats import MIME, SOURCE, export_bytes
 from .router import EFFORTS, classify_request, configure_effort
 from .structured_response import parse_response_blocks, revise_writing
 from .tools import ToolRegistry
@@ -1546,6 +1549,19 @@ def _build_generation_response(
             memory_context=mem_context,
             reasoning_effort=route.reasoning_effort,
         )
+        if mode == "chat" and not route.constraints.get("only_json") and not route.constraints.get("only_code"):
+            target = re.search(r"\b(?:export|create|generate|make|prepare|write|give me)\b.{0,80}?\b(xlsx|spreadsheet|csv|pptx|slide deck|powerpoint|docx|pdf)\b", prompt, re.I)
+            if target and not route.constraints.get("deliverable") == "prompt":
+                fmt = target.group(1).lower()
+                if fmt in ("csv", "xlsx", "spreadsheet"):
+                    sys_msg += "\nProvide the requested data as one complete rectangular CSV code block labelled csv with a header. Quote fields correctly."
+                elif fmt in ("pptx", "slide deck", "powerpoint"):
+                    sys_msg += "\nUse one writing fence with a Markdown level-two heading for each slide and short points below."
+                    if importlib.util.find_spec("pptx") is None:
+                        sys_msg += " State briefly outside it that slide-file export is unavailable locally."
+                else:
+                    sys_msg += "\nPlace the complete reusable document in one writing fence."
+                sys_msg += " Do not claim a file was saved, invent download links or include control names in the content."
         if reasoning and route.constraints.get("review"):
             sys_msg += "\n" + route.constraints["review"] + " Perform these checks privately. Return only the requested answer and useful supporting evidence."
         if doc_context or web_context:
@@ -2372,6 +2388,7 @@ def list_models() -> dict[str, Any]:
         "models": gguf_names,
         "chat_models": gguf_names,
         "temporary_text": True,
+        "presentation_export": importlib.util.find_spec("pptx") is not None,
         "generation_contract": 2,
         "efforts": ["auto", *EFFORTS] if hf_manager.find_reasoning_gguf() else ["auto", "instant"],
         "loaded_models": [engine.telemetry.active_model] if ready else [],
@@ -2453,7 +2470,8 @@ class ArtifactEditReq(BaseModel):
 class ArtifactExportReq(BaseModel):
     title: str = Field("artifact", max_length=200)
     content: str = Field(..., max_length=200000)
-    format: str = Field("md", pattern="^(md|txt|docx|pdf)$")
+    format: str = Field("md", max_length=12)
+    library_chat: str | None = None
 
 
 @app.patch("/api/chats/{chat_id}/messages/{message_id}/artifact")
@@ -2504,13 +2522,54 @@ def save_message_artifact_edit(chat_id: str, message_id: int, req: ArtifactEditR
 
 @app.post("/api/artifacts/export")
 def export_artifact(req: ArtifactExportReq):
-    """Export a Writing Artifact as genuine .md, .txt, .docx, or .pdf."""
+    if not req.content.strip():
+        raise HTTPException(422, "Empty content cannot be exported.")
+    if req.format not in {"md", "txt", "pdf", "docx"} | SOURCE | set(MIME):
+        raise HTTPException(422, "Unknown export format.")
+    if req.library_chat:
+        with db.session() as sess:
+            project = _require_user_chat(sess, req.library_chat).project_id
+    try:
+        result = _render_artifact(req)
+    except ImportError as exc:
+        raise HTTPException(501, "The local exporter is not installed.") from exc
+    except (ValueError, csv.Error, RecursionError) as exc:
+        raise HTTPException(422, "Check the content and selected file format.") from exc
+    result.headers["X-Content-Type-Options"] = "nosniff"
+    result.headers["Cache-Control"] = "no-store"
+    if not req.library_chat:
+        return result
+    filename = result.headers["Content-Disposition"].split('filename="')[-1].rstrip('"')
+    doc_id = uuid.uuid4().hex
+    folder = CONFIG.uploads_dir / "exports"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / (doc_id + ".bin")
+    try:
+        path.write_bytes(result.body)
+        with db.session() as sess:
+            if _require_user_chat(sess, req.library_chat).project_id != project:
+                raise HTTPException(409, "Conversation scope changed. Please retry.")
+            sess.add(DocumentRecord(id=doc_id, filename=filename, storage_path=str(path),
+                                    project_id=project, mime_type=result.media_type.split(";")[0],
+                                    size_bytes=len(result.body), summary="Saved export", extracted_text=req.content))
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": doc_id, "filename": filename, "size_bytes": len(result.body)}
+
+
+def _render_artifact(req: ArtifactExportReq):
     import io
     import subprocess
     import tempfile
     from fastapi.responses import Response
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (req.title or "artifact").strip()).strip("-").lower() or "artifact"
     fmt = req.format.lower()
+    slug = slug[:100]
+    if fmt in SOURCE or fmt in MIME:
+        return Response(content=export_bytes(fmt, req.content, req.title),
+                        media_type=MIME.get(fmt, "application/octet-stream"),
+                        headers={"Content-Disposition": f'attachment; filename="{slug}.{fmt}"'})
     if fmt == "pdf":
         script = PROJECT_ROOT / "scripts" / "export_pdf.mjs"
         if not script.exists():
@@ -2938,7 +2997,8 @@ def download_document(doc_id: str):
         doc = sess.get(DocumentRecord, doc_id)
         if not doc or not doc.storage_path or not Path(doc.storage_path).exists():
             raise HTTPException(status_code=404, detail="Document not found")
-        return FileResponse(doc.storage_path, filename=doc.filename)
+        return FileResponse(doc.storage_path, filename=doc.filename, media_type=doc.mime_type,
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
 @app.delete("/api/library/{kind}/{item_id}")

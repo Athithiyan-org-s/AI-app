@@ -6642,3 +6642,11 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 .tf-writing-actions button[hidden], .tf-writing-editor[hidden], .tf-writing-body[hidden] { display:none; }
 
 .message.assistant .response-wait::before { background-color: currentColor; }
+
+.artifact-export { max-width: 6em; background: var(--bg); color: var(--text); font: inherit; }
+.code-head .artifact-export { margin-left: 6px; font-size: 12px; }
+.is-streaming .artifact-export { display: none; }
+.code-head { user-select: none; }
+
+.table-scroll > .artifact-export { margin: 6px; position: sticky; left: 6px; }
+.tf-writing-body .artifact-export { display: none; }
