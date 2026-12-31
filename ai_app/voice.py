@@ -24,11 +24,21 @@ class LocalVoiceEngine:
         self._model: Any = None
         self._lock = threading.Lock()
 
-    def _cached(self, size: str) -> bool:
+    def _snapshot(self, size: str) -> Path | None:
         if size not in {"tiny", "small"}:
-            return False
+            return None
         root = self.download_root / f"models--Systran--faster-whisper-{size}"
-        return any(p.is_file() for p in root.glob("snapshots/*/model.bin"))
+        ref = root / "refs" / "main"
+        try:
+            revision = ref.read_text(encoding="utf8").strip() if ref.is_file() else ""
+            candidates = sorted((root / "snapshots").glob("*"), key=lambda p: (p.name == revision, p.name), reverse=True)
+            required = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
+            return next((p for p in candidates if all((p / f).is_file() and (p / f).stat().st_size for f in required)), None)
+        except OSError:
+            return None
+
+    def _cached(self, size: str) -> bool:
+        return self._snapshot(size) is not None
 
     def is_stt_available(self) -> bool:
         import importlib.util
@@ -44,10 +54,12 @@ class LocalVoiceEngine:
             if not self.is_stt_available():
                 raise RuntimeError("Local speech recognition has not been configured.")
             from faster_whisper import WhisperModel
-            self.download_root.mkdir(parents=True, exist_ok=True)
+            snapshot = self._snapshot(self.model_size)
+            if snapshot is None:
+                raise RuntimeError("Local speech files are incomplete.")
             # Run on CPU int8 so Ministral keeps full 4 GB RTX 3050 VRAM without unloading
             self._model = WhisperModel(
-                self.model_size,
+                str(snapshot),
                 device="cpu",
                 compute_type="int8",
                 cpu_threads=4,
@@ -61,6 +73,7 @@ class LocalVoiceEngine:
             "stt_available": self.is_stt_available(),
             "stt_engine": "faster-whisper",
             "stt_model": self.model_size,
+            "stt_revision": snapshot.name if (snapshot := self._snapshot(self.model_size)) else None,
             "stt_device": "cpu (int8)",
             "tts_available": os.name == "nt",
             "languages": ["en", "ta", "auto"],

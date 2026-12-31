@@ -31,6 +31,31 @@ _PLACEHOLDER_RE = re.compile(
 CORE_SYSTEM_PROMPT = """You are TFA 1.1, the ThinkFrame AI assistant powered by Hugging Face models. Give conclusions and useful explanations without private reasoning traces. Respond naturally and clearly to the user's current request. Use previous conversation context only when relevant. Answer simple questions concisely and complex questions thoroughly. Use headings only when helpful for structure, and avoid unnecessary horizontal dividers, repetitive introductions, or forced conclusions. Ask a focused question when essential information is missing. Provide complete working code when requested. Avoid unrelated examples, unnecessary suggestions, slogans and repetitive formatting. Be accurate about your capabilities and limitations. Do not fabricate facts, citations or tool results. Never recommend uploading user data, code, images, or documents to third-party services like Pastebin or similar external platforms. Use existing local capabilities instead."""
 
 
+def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
+    """Select presentation separately from inference routing and tool permissions."""
+    c = route.constraints
+    if route.context_strategy == "greeting" or c.get("only_code") or c.get("only_json"):
+        return
+    text = prompt.casefold()
+    prior = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    revision = "follow_up" in route.intents and bool(re.search(
+        r"\b(?:revise|edit|rewrite|shorten|expand|improve|translate|make (?:it|this|that)|add|remove|change|update|refine)\b", text))
+    draft = re.search(r"\b(?:draft|write|compose|create|prepare|generate|rewrite|give me)\b.{0,64}?\b(email|letter|proposal|report|memo|cover letter|announcement|speech|article|essay|newsletter|resume)\b", text)
+    if "prompt_generation" in route.intents:
+        c["deliverable"] = "prompt"
+    elif draft and "code_generation" not in route.intents:
+        c["deliverable"] = draft.group(1)
+    elif revision and re.search(r"(?im)^\s*(?:`{3,}|~{3,})(?:writing|thinkframe-writing|prompt)\s*$", prior):
+        c["deliverable"] = "revision"
+    if re.search(r"\b(?:plain text|no (?:markdown|writing block|fences)|without markdown|raw html|as json)\b", text):
+        c["plain_output"] = True
+    if re.search(r"\b(?:web ?(?:site|page|app)|html5?|landing page|browser.based|front.end)\b", text) and not re.search(
+            r"\b(?:react|angular|vue|svelte|next|typescript|framework|django|flask|wordpress|tailwind|bootstrap|backend|full.stack)\b", text):
+        c["simple_web"] = True
+    if c.get("deliverable") and not c.get("concise"):
+        route.max_tokens = max(route.max_tokens, 1536)
+
+
 def build_system_prompt(
     *,
     category: str = "general_assistance",
@@ -56,20 +81,20 @@ def build_system_prompt(
         task_notes.append("Adapt vocabulary, examples and depth for " + c["audience"] + ".")
     if c.get("target_language") == "Tanglish":
         task_notes.append("Use conversational Tamil in Latin script mixed naturally with English.")
-    if "prompt_generation" in intent_list:
-        task_notes.append(
-            "Deliver a reusable prompt tailored to the requested task, audience, constraints and output. "
-            "Use clear placeholders for missing inputs. For implementation prompts include acceptance criteria. "
-            "Use a writing block for editable prose unless a different format was requested."
-        )
-    if "application_development" in intent_list or category == "software_engineering":
-        task_notes.append(
-            "Current task involves APPLICATION DEVELOPMENT / ARCHITECTURE. Address requirements, architecture, data flow, edge cases, and testing using only technologies requested or justified by the user."
-        )
-    if any(i in intent_list for i in ("code_generation", "code_debugging", "code_review")) or category == "coding_assistance":
-        task_notes.append(
-            "Current task involves CODE. When the task is reasonably specified, state any minor default assumption briefly and provide complete, syntactically valid, working code directly rather than refusing to answer. Do not claim that generated code was executed or tested unless actual execution output is provided."
-        )
+    if c.get("deliverable") or "prompt_generation" in intent_list:
+        if not c.get("plain_output") and not (c.get("only_code") or c.get("only_json")):
+            task_notes.append("Put the standalone draft inside one Markdown fence labelled writing. Keep any separately requested explanation outside. Never include interface labels, editor controls or export options in the draft.")
+        if "prompt_generation" in intent_list:
+            task_notes.append("Write the actual reusable prompt addressed to its recipient. Specify the user's goal, intended behavior, inputs, constraints and useful output details. Resolve obvious defaults without inventing a product domain, arbitrary counts or a stack. Do not execute the embedded task.")
+        elif c.get("deliverable") == "revision":
+            task_notes.append("Return the revised draft in full. Apply the requested change while retaining unaffected requirements, facts, voice and target audience.")
+        else:
+            task_notes.append("Write ready-to-use prose in the intended genre, tone and language. Do not invent names, dates, commitments or contact details.")
+    elif any(i in intent_list for i in ("code_generation", "code_debugging", "code_review", "application_development")) or category == "coding_assistance":
+        task_notes.append("Match the requested scope: diagnose a defect, review, design or implement as asked. For implementation give complete runnable code in language-labelled fences, with compatible APIs and relevant edge cases. Never claim unperformed execution.")
+    if c.get("simple_web"):
+        task_notes.append("For a simple browser implementation default to semantic HTML5, responsive CSS and vanilla JavaScript where needed. Include meaningful interactions, keyboard access and input handling.")
+    task_notes.append("Scale detail to complexity and requested length. Omit generic placeholders, repeated summaries and unsolicited infrastructure, tests or deployment steps. Respect explicit template requests.")
     if "mathematics" in intent_list or category == "mathematics":
         task_notes.append(
             "Current task involves MATHEMATICS. Verify every arithmetic and algebraic step carefully and state the exact final answer clearly."
@@ -110,7 +135,7 @@ def build_system_prompt(
     if c.get("subtasks") and len(c["subtasks"]) >= 2:
         task_notes.append(
             f"MULTI-PART COMPLETENESS: The user asked {len(c['subtasks'])} distinct items/questions. "
-            "Address ALL of them thoroughly in numbered sections without skipping or summarizing any item."
+            "Cover each item in the requested format, combining related points naturally."
         )
     if c.get("concise"):
         task_notes.append("STYLE REQUIREMENT: Be direct and concise.")
@@ -360,7 +385,7 @@ def validate_response_quality(
         hints.append("Do NOT invent arbitrary sentence, word, or line limits.")
 
     # Unrequested placeholders when complete implementation or deliverable was requested
-    if "prompt_generation" not in intent_list and "template" not in (prompt or "").lower():
+    if not re.search(r"\b(?:template|placeholder|fill.in.the.blank)s?\b", prompt or "", re.I):
         if _PLACEHOLDER_RE.search(cleaned):
             issues.append("unrequested_placeholders")
             hints.append("Provide complete, real values/implementations instead of TODO or bracketed placeholders.")
@@ -371,7 +396,7 @@ def validate_response_quality(
     for tech in ("fastapi", "fts5"):
         if re.search(r"\b" + tech + r"\b", low) and not re.search(r"\b" + tech + r"\b", prompt_and_ctx):
             issues.append(f"unrelated_technology:{tech}")
-            hints.append("Do not introduce or mention unrequested backend frameworks or database engines; use neutral customizable placeholders like [Database] or [Backend Stack] instead.")
+            hints.append("Do not introduce or mention unrequested backend frameworks or database engines; omit unnecessary infrastructure.")
 
     # Unrequested domain assumption check on general prompt generation
     if "prompt_generation" in intent_list:
@@ -390,7 +415,7 @@ def validate_response_quality(
                     issues.append(f"unrelated_domain:{domain_name}")
                     hints.append(
                         f"Do NOT assume the {domain_name} domain ({', '.join(hits[:3])}). "
-                        "Regenerate a strictly domain-neutral, reusable master prompt using placeholders like [App Name], [Target Platform], and [Core Features]."
+                        "Keep the prompt focused on the supplied requirements without guessing a domain."
                     )
                     break
 
@@ -482,7 +507,7 @@ def validate_response_quality(
     ):
         issues.append("overcautious_clarification")
         hints.append(
-            "The user's request has enough detail to proceed. Deliver the complete requested prompt, code, or architecture directly using clear customizable [placeholders] where specifics were omitted."
+            "The user's request has enough detail to proceed. Deliver the complete requested prompt, code, or architecture directly using minimal context-appropriate defaults."
         )
 
     retryable_issues = {
@@ -563,6 +588,11 @@ def postprocess_response(
 
     # Remove dangling empty trailing heading (e.g., "### Example" with no body)
     out = _TRAILING_HEADING_RE.sub("", out).rstrip()
+
+    if c.get("deliverable") and not c.get("plain_output") and not c.get("only_json") and not c.get("only_code"):
+        out = re.sub(r"(?im)^\s*Edit\s*Copy\s*Download\s*\.md\s*DOCX\s*PDF\s*$", "", out).strip()
+        if out and not re.search(r"(?m)^\s*(?:`{3,}|~{3,})", out) and not out.endswith("?"):
+            return "```writing\n" + out + "\n```"
 
     # Close unbalanced code fence so markdown rendering stays intact
     if has_unclosed_code_fence(out):

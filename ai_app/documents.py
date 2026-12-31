@@ -239,7 +239,9 @@ class KnowledgeManager:
             if len(results) >= limit:
                 break
 
-        if len(results) < limit and getattr(self.db, "is_postgres", False) and self.embedder is not None:
+        # Reciprocal rank fusion keeps lexical and semantic matches comparable.
+        scores = {row["chunk_id"]: 1 / (60 + rank) for rank, row in enumerate(results, 1)}
+        if getattr(self.db, "is_postgres", False) and self.embedder is not None:
             try:
                 qvec = self.embedder.embed_one(query)
                 if qvec:
@@ -269,7 +271,8 @@ class KnowledgeManager:
                                 ),
                                 {"v": vstr, "lim": limit},
                             ).fetchall()
-                    for r in vrows:
+                    for rank, r in enumerate(vrows, 1):
+                        scores[r[1]] = scores.get(r[1], 0) + 1 / (60 + rank)
                         norm = re.sub(r"\s+", " ", (r[2] or "").strip().lower())
                         if not norm or norm in seen_content:
                             continue
@@ -282,12 +285,11 @@ class KnowledgeManager:
                             "project_id": r[4],
                             "similarity": round(float(r[5]), 3),
                         })
-                        if len(results) >= limit:
-                            break
             except Exception:
                 pass
 
-        return results
+        results.sort(key=lambda row: scores[row["chunk_id"]], reverse=True)
+        return results[:limit]
 
     def add_memory(self, content: str, category: str = "general", project_id: str | None = None) -> dict[str, Any]:
         mem_id = uuid.uuid4().hex

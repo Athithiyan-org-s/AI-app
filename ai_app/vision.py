@@ -29,6 +29,7 @@ def analyze_image_with_engine(
     engine: LlamaCppEngine,
     image_path: Path | list[Path],
     prompt: str = "Analyze this image in detail. If it shows a UI or error screenshot, extract all error messages and identify the affected component.",
+    *, request_id: str | None = None,
 ) -> dict[str, Any]:
     paths = [image_path] if isinstance(image_path, Path) else list(image_path)
     if not paths:
@@ -50,5 +51,17 @@ def analyze_image_with_engine(
         }
 
     messages = [{"role": "user", "content": content_parts}]
-    res = engine.complete_sync(messages, max_tokens=1024, temperature=0.2)
+    parts, stats = [], {}
+    for event in engine.stream_chat(messages, max_tokens=1024, temperature=0.2, request_id=request_id):
+        if event["type"] == "cancelled":
+            raise InterruptedError
+        if event["type"] == "error":
+            return {"ok": False, "error": "Image analysis failed. Please retry."}
+        if event["type"] == "delta":
+            parts.append(event["text"])
+        elif event["type"] == "stats":
+            stats = event["stats"]
+    res = {"text": "".join(parts), "stats": stats}
+    if not res["text"].strip():
+        return {"ok": False, "error": "No image description was returned."}
     return {"ok": True, "dimensions": ", ".join(dims_list), "analysis": res["text"], "stats": res["stats"]}

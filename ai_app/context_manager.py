@@ -131,8 +131,8 @@ def pack_context_messages(
             kept_recent.append(cleaned_history[-1])
         cleaned_history = list(reversed(kept_recent))
     elif context_strategy == "follow_up" and context_relevance == "relevant":
-        # Keep recent turns but limit to ~4 exchanges for follow-up
-        cleaned_history = cleaned_history[-8:]
+        # Let the token budget below retain older requirements when they fit.
+        cleaned_history = cleaned_history[-20:]
     elif context_strategy == "continuation":
         # Keep more history for continuation - up to 20 turns
         cleaned_history = cleaned_history[-20:]

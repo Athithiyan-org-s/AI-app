@@ -65,7 +65,7 @@ _PURE_ARITH_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_GEN_RE = re.compile(
-    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:detailed\s+|complete\s+|better\s+|system\s+)?prompt)\b"
+    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:(?:detailed|complete|better|system|advanced|master|professional|comprehensive|development|reusable|effective|good|perfect|best|ai|coding|high-quality)\s+){0,5}prompt)\b"
     r"|\bprompt\s+(?:for|to)\s+(?:app|application|build|create|develop|generate|write)\b",
     re.IGNORECASE,
 )
@@ -289,7 +289,7 @@ def classify_request(
     needs_troubleshoot = bool(_TROUBLESHOOT_RE.search(text))
     topic_change = bool(re.match(r"^(?:new topic|unrelated question|switch topics|start over)\b", low))
     is_followup = has_history and not topic_change and bool(_FOLLOWUP_RE.match(text) or re.search(
-        r"^(?:next|continue|update|revise|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
+        r"^(?:next|continue|update|revise|refine|improve it|make this|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
 
     if needs_prompt_gen:
         intents.append("prompt_generation")

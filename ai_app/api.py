@@ -25,7 +25,7 @@ from .connectors import ConnectorRegistry, CrossAppWorkflowEngine
 from .intelligence_controller import record_intelligence_run
 from .plugins_manager import PluginsManager
 from .task_planner import build_decomposition_guidance, decompose_prompt
-from .context_manager import pack_context_messages
+from .context_manager import count_tokens, pack_context_messages
 from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, MemoryItem, Message, MessageFeedback, Project, ProjectSource, Setting, utc_now
 from .dev_agent import AutonomousDevAgent
 from .documents import KnowledgeManager
@@ -41,6 +41,7 @@ from .optimizer import HybridOptimizer
 from .response_quality import (
     _ONLY_JSON_RE,
     StreamingThinkFilter,
+    adapt_delivery,
     build_system_prompt,
     is_incomplete_prompt,
     merge_continuation_text,
@@ -49,7 +50,7 @@ from .response_quality import (
     validate_response_quality,
 )
 from .router import classify_request
-from .structured_response import parse_response_blocks
+from .structured_response import parse_response_blocks, revise_writing
 from .tools import ToolRegistry
 from .vision import analyze_image_with_engine
 from .voice import LocalVoiceEngine
@@ -410,27 +411,20 @@ def _on_startup() -> None:
             dev_agent.recover_interrupted_tasks()
         except Exception:
             pass
+        primary = hf_manager.find_primary_instruct_gguf()
+        if primary:
+            try:
+                with engine.workload:
+                    if not engine.is_running():
+                        engine.ensure_resident(primary, optimizer)
+            except Exception as exc:
+                logging.error("Startup warm-up failed (%s)", type(exc).__name__)
+        title_queue.start()
+        embedder.start_background_worker()
         try:
             tools.code_index.index_repository(incremental=True)
         except Exception:
-            pass
-        embedder.start_background_worker()
-        title_queue.start()
-        primary = hf_manager.find_primary_instruct_gguf()
-        if primary and primary.exists() and not engine.is_running():
-            rec = optimizer.recommend_defaults()
-            try:
-                engine.start(
-                    primary,
-                    mmproj_path=None,  # Load vision projector on demand to preserve 4GB VRAM
-                    n_gpu_layers=int(rec.get("n_gpu_layers", 99)),
-                    ctx_size=int(rec.get("ctx_size", 8192)),
-                    threads=int(rec.get("threads", 8)),
-                    flash_attn=bool(rec.get("flash_attn", True)),
-                    kv_type=str(rec.get("kv_type", "q8_0")),
-                )
-            except Exception:
-                pass
+            logging.warning("Background repository indexing unavailable")
 
     threading.Thread(target=_bg_init, daemon=True).start()
 
@@ -992,6 +986,8 @@ def delete_chat(chat_id: str) -> dict[str, Any]:
 
 @app.post("/api/chat")
 def chat_stream(req: ChatMessageReq):
+    if generation_state.status()["request_id"]:
+        raise HTTPException(409, "A response is already in progress.")
     if req.temporary:
         if req.image_paths or req.uploaded_files or req.uploaded_file or req.autonomous or req.attached_resources:
             raise HTTPException(400, "Temporary chats support text only.")
@@ -1012,7 +1008,9 @@ def chat_stream(req: ChatMessageReq):
     for item in (getattr(req, "uploaded_files", None) or []):
         if isinstance(item, dict):
             raw_uploads.append(item)
-    for uf in raw_uploads[:4]:
+    if len(raw_uploads) + len(resolved_image_paths) > 4:
+        raise HTTPException(400, "Choose up to four images.")
+    for uf in raw_uploads:
         if uf.get("kind") == "image" and uf.get("base64"):
             import io
             from PIL import Image
@@ -1211,6 +1209,7 @@ def _build_generation_response(
         has_repo=True,
         has_history=len(raw_history) > 1,
     )
+    adapt_delivery(route, prompt, raw_history[:-1])
     effort_override = (getattr(req, "thinking_effort", None) or "").strip().lower()
     if effort_override in {"low", "medium", "high", "extra_high"}:
         effort_map = {
@@ -1279,12 +1278,13 @@ def _build_generation_response(
                 pass
         return res_info
 
+    req_id = uuid.uuid4().hex[:12]
     durable_msg_id: int | None = None
 
     def event_stream():
         nonlocal durable_msg_id
-        def emit(obj: dict[str, Any]) -> str:
-            return json.dumps(obj, ensure_ascii=False) + "\n"
+        def emit(obj: dict[str, Any]) -> dict[str, Any]:
+            return obj
 
         if getattr(req, "temporary", False) and (route.needs_image_gen or route.needs_dev_agent):
             yield emit({"type": "error", "message": "Temporary chats support text conversation only."})
@@ -1299,7 +1299,7 @@ def _build_generation_response(
 
         # Handle direct image generation
         if mode == "chat" and route.needs_image_gen:
-            yield emit({"type": "status", "phase": "generating", "text": "Generating response…", "route": route.to_dict()})
+            yield emit({"type": "status", "phase": "creating_image", "route": route.to_dict()})
             res = image_gen.generate(prompt, chat_id=chat_id)
             if res.get("ok"):
                 reply = f"Generated image ({res['width']}x{res['height']}, seed `{res['seed']}`, {res['duration_ms']} ms):\n\n![Generated Image]({res['url']})"
@@ -1315,29 +1315,19 @@ def _build_generation_response(
             global _LAST_VISION_ACTIVITY_TS
             _LAST_VISION_ACTIVITY_TS = time.time()
             yield emit({"type": "status", "phase": "analyzing_image", "text": "Reading image…", "route": route.to_dict()})
-            if not engine.telemetry.mmproj_path:
-                mmproj = hf_manager.find_mmproj_gguf()
-                model_path = hf_manager.find_primary_instruct_gguf()
-                if not mmproj or not model_path:
-                    yield emit({"type": "error", "message": "Approved vision model and projector required."})
-                    return
-                if mmproj and model_path and mmproj.exists() and model_path.exists():
-                    try:
-                        engine.start(
-                            model_path,
-                            mmproj_path=mmproj,
-                            n_gpu_layers=engine.telemetry.gpu_layers_loaded or 99,
-                            ctx_size=engine.telemetry.context_length or 8192,
-                            flash_attn=True,
-                        )
-                    except Exception as exc:
-                        yield emit({"type": "error", "message": f"Failed to load vision projector: {exc}"})
-                        return
+            projector = hf_manager.find_mmproj_gguf()
+            model = hf_manager.find_primary_instruct_gguf()
+            if not model or not projector:
+                yield emit({"type": "error", "message": "Local vision support is unavailable."})
+                return
+            engine.ensure_resident(model, optimizer, req_id, projector)
+            if engine.cancelled(req_id):
+                raise InterruptedError
             vis_prompt = (prompt or "").strip() or (
                 "The user uploaded this image without typing a question. "
                 "Briefly acknowledge what is visible in one short sentence and ask what they would like help with."
             )
-            vis = analyze_image_with_engine(engine, [Path(p) for p in image_paths], vis_prompt)
+            vis = analyze_image_with_engine(engine, [Path(p) for p in image_paths], vis_prompt, request_id=req_id)
             _LAST_VISION_ACTIVITY_TS = time.time()
             if vis.get("ok"):
                 yield emit({"type": "delta", "text": vis["analysis"]})
@@ -1350,6 +1340,7 @@ def _build_generation_response(
         # Optional deterministic math verification
         math_context = ""
         if route.needs_math and mode != "continue":
+            yield emit({"type": "status", "phase": "calculating"})
             mres = evaluate_math(prompt)
             if mres.get("ok"):
                 val = str(mres.get("result"))
@@ -1400,6 +1391,8 @@ def _build_generation_response(
                 for ev in dev_agent.run_agent_turn(prompt, allow_write=False):
                     if ev["type"] == "delta":
                         parts.append(ev["text"])
+                    if ev["type"] == "done":
+                        break
                     yield emit(ev)
                     if ev["type"] in ("error", "cancelled"):
                         return
@@ -1408,74 +1401,36 @@ def _build_generation_response(
                 yield emit({"type": "done", **saved_info})
                 return
 
-        if not engine.is_running():
-            if engine.telemetry.status == "starting":
-                yield emit({"type": "status", "phase": "loading", "text": "Warming up model…"})
-                deadline = time.monotonic() + 25.0
-                while time.monotonic() < deadline and engine.telemetry.status == "starting":
-                    if engine.is_running():
-                        break
-                    time.sleep(0.5)
-
-        if not engine.is_running():
-            if engine.telemetry.status == "starting":
-                yield emit({
-                    "type": "error",
-                    "code": "model_warming_up",
-                    "message": "Model is still warming up. Please try again in a moment.",
-                })
-            else:
-                yield emit({
-                    "type": "error",
-                    "code": "model_not_found",
-                    "message": "Local inference engine is not running. Start a model in Settings -> Developer.",
-                })
-            return
-
-        # Dynamic model-role switching (Instruct <-> Reasoning) when both GGUFs are available
-        if mode == "chat" and os.getenv("THINKFRAME_AUTO_MODEL_SWITCH", "1") != "0":
-            desired_path: Path | None = None
-            if route.model_role == "ministral-reasoning":
-                desired_path = hf_manager.find_reasoning_gguf()
-            elif route.model_role == "ministral-instruct":
-                desired_path = hf_manager.find_primary_instruct_gguf()
-            if route.model_role.startswith("ministral-") and not desired_path:
-                yield emit({"type": "error", "code": "model_unavailable", "message": "Requested model is unavailable. Check local model settings."})
+        # One resident model. A successful fallback allocation is reusable even
+        # when a fresh optimizer recommendation would choose another KV size.
+        auto = os.getenv("THINKFRAME_AUTO_MODEL_SWITCH", "1") != "0"
+        current = engine.telemetry.active_model
+        reasoning = route.model_role == "ministral-reasoning"
+        desired = hf_manager.find_reasoning_gguf() if reasoning else hf_manager.find_primary_instruct_gguf()
+        running = engine.is_running()
+        if not auto and running:
+            reasoning = current == CONFIG.default_reasoning_file
+        elif not running or (desired and desired.name != current):
+            if not desired:
+                yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
                 return
-            if desired_path and desired_path.exists() and desired_path.name != engine.telemetry.active_model:
-                yield emit({"type": "status", "phase": "loading", "text": f"Switching to {desired_path.stem}…"})
-                previous = engine.telemetry.to_dict()
-                rec = optimizer.recommend_defaults(model_size_mb=int(desired_path.stat().st_size / (1024 * 1024)))
-                try:
-                    engine.start(
-                        desired_path,
-                        mmproj_path=None,
-                        n_gpu_layers=int(rec.get("n_gpu_layers", 99)),
-                        ctx_size=int(rec.get("ctx_size", 8192)),
-                        threads=int(rec.get("threads", 8)),
-                        flash_attn=bool(rec.get("flash_attn", True)),
-                        kv_type=str(rec.get("kv_type", "q8_0")),
-                    )
-                except Exception:
-                    if previous.get("model_path") and not engine.is_running():
-                        try:
-                            engine.start(Path(previous["model_path"]), ctx_size=previous["context_length"],
-                                         mmproj_path=Path(previous["mmproj_path"]) if previous.get("mmproj_path") else None,
-                                         n_gpu_layers=previous["gpu_layers_loaded"], kv_type=previous["kv_type"])
-                        except Exception:
-                            logging.warning("Model rollback unavailable")
-                    yield emit({"type": "error", "code": "model_unavailable", "message": "Model switch failed. Select an available model in settings."})
-                    return
+            yield emit({"type": "status", "phase": "loading"})
+            try:
+                engine.ensure_resident(desired, optimizer, req_id)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                logging.error("Model readiness failed for %s (%s)", desired.name, type(exc).__name__)
+                yield emit({"type": "error", "code": "model_unavailable", "message": "Could not get ready. Check model settings and retry."})
+                return
+        elif not desired:
+            yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
+            return
+        if engine.cancelled(req_id):
+            raise InterruptedError
 
-        # Prepare separated context sources within token budget
         ctx_t0 = time.perf_counter()
-        emit_doc_status = "document_analysis" in route.intents or "File:" in prompt
-        yield emit({
-            "type": "status",
-            "phase": "processing_document" if emit_doc_status else "thinking",
-            "text": "Processing document…" if emit_doc_status else "Thinking…",
-            "route": route.to_dict(),
-        })
+        yield emit({"type": "status", "phase": "preparing"})
 
         project_context = ""
         if effective_project_id:
@@ -1503,14 +1458,16 @@ def _build_generation_response(
 
         web_context = ""
         if getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
+            yield emit({"type": "status", "phase": "searching"})
             sres = web_engine.search_web(prompt, max_results=4)
+            yield emit({"type": "status", "phase": "preparing"})
             if sres.get("ok") and sres.get("results"):
                 snippets = "\n".join(
                     f"- [{r['title']}]({r['url']}): {r['snippet']}" for r in sres["results"]
                 )
                 web_context = f"[Web search results (cite URLs used)]:\n{snippets}"
 
-        is_simple_social = route.category in ("greeting", "acknowledgment", "farewell", "appreciation", "casual")
+        is_simple_social = route.context_strategy == "greeting" or route.category in ("greeting", "acknowledgment", "farewell", "appreciation", "casual")
         mem_context = ""
         if not is_simple_social and getattr(req, "use_memory", True) and not getattr(req, "temporary", False):
             try:
@@ -1536,7 +1493,9 @@ def _build_generation_response(
                 if "follow_up" in route.intents:
                     prior = next((m["content"] for m in reversed(raw_history[:-1]) if m["role"] == "user"), "")
                     query = prior[:400] + " " + prompt
+                yield emit({"type": "status", "phase": "processing_document"})
                 doc_hits = knowledge.search_documents(query, limit=3, project_id=effective_project_id)
+                yield emit({"type": "status", "phase": "preparing"})
                 if doc_hits:
                     doc_context = "[Relevant uploaded document excerpts]:\n" + "\n".join(
                         f"- [{d['filename']}, chunk {d['chunk_id']}] {d['content'][:600]}" for d in doc_hits
@@ -1594,7 +1553,7 @@ def _build_generation_response(
         if task_plan.is_multipart:
             response_budget = max(response_budget, task_plan.recommended_budget)
             decomp_note = build_decomposition_guidance(task_plan)
-            if decomp_note:
+            if decomp_note and not any(route.constraints.get(key) for key in ("deliverable", "only_code", "only_json", "concise")):
                 sys_msg += f"\n\n{decomp_note}"
         packed_messages, ctx_budget = pack_context_messages(
             sys_msg,
@@ -1618,7 +1577,8 @@ def _build_generation_response(
         engine.telemetry.last_intent = route.primary_intent
         engine.telemetry.last_reasoning_effort = route.reasoning_effort
 
-        req_id = uuid.uuid4().hex[:12]
+        if engine.cancelled(req_id):
+            raise InterruptedError
         # Validate role alternation before sending to LLM (prevents Jinja template errors)
         llm_messages = build_valid_context(
             packed_messages[0]["content"], packed_messages[1:]
@@ -1634,27 +1594,13 @@ def _build_generation_response(
             [project_context, mem_context, doc_context] + [str(m.get("content", "")) for m in raw_history]
         )
 
-        # Begin generation state tracking
-        if not generation_state.begin(req_id, chat_id):
-            yield emit({"type": "error", "code": "busy", "message": "Another response is still generating."})
-            return
-
         try:
-            yield emit({
-                "type": "meta",
-                "request_id": req_id,
-                "intent": route.primary_intent,
-                "intents": route.intents,
-                "reasoning_effort": route.reasoning_effort,
-                "think": False,
-            })
-
             # Streaming helper that emits live deltas while filtering <think> tags
             parts: list[str] = []
             think_filter = StreamingThinkFilter()
             emitted_generating = False
             last_checkpoint_ts = time.monotonic()
-            last_checkpoint_len = 0
+            last_checkpoint_len = streamed_chars = 0
             if mode == "chat" and not getattr(req, "temporary", False):
                 try:
                     created = _persist_assistant(
@@ -1670,15 +1616,8 @@ def _build_generation_response(
                     durable_msg_id = created.get("message_id")
                 except Exception:
                     durable_msg_id = None
-            # GPU VRAM awareness before generation
-            hw_check = detect_hardware()
-            if hw_check.gpu_vram_total_mb > 0:
-                vram_free_pct = (hw_check.gpu_vram_free_mb / hw_check.gpu_vram_total_mb) * 100
-                if hw_check.gpu_vram_free_mb < 1024:
-                    yield emit({
-                        "type": "warning",
-                        "message": f"GPU VRAM low ({hw_check.gpu_vram_free_mb:.0f}MB free of {hw_check.gpu_vram_total_mb}MB). Generation may be slow or fail."
-                    })
+            if reasoning:
+                yield emit({"type": "status", "phase": "reasoning", "reasoning_active": True})
             for ev in engine.stream_chat(
                 llm_messages,
                 max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
@@ -1697,11 +1636,12 @@ def _build_generation_response(
                             generation_state.set_generating(req_id)
                             yield emit({"type": "status", "phase": "generating", "text": "Generating response…"})
                         parts.append(clean_delta)
+                        streamed_chars += len(clean_delta)
                         if not buffer_strict_json:
                             yield emit({"type": "delta", "text": clean_delta})
                         if durable_msg_id is not None:
                             now_m = time.monotonic()
-                            cur_len = sum(len(p) for p in parts)
+                            cur_len = streamed_chars
                             if (now_m - last_checkpoint_ts) >= 1.5 or (cur_len - last_checkpoint_len) >= 400:
                                 try:
                                     _checkpoint_assistant_message(
@@ -1740,6 +1680,9 @@ def _build_generation_response(
                     and cont_steps < 2
                     and needs_bounded_continuation(full, str(last_stats.get("finish_reason", "")))
                 ):
+                    continuation_room = remaining - count_tokens(full, engine.base_url) - 64
+                    if continuation_room < 128:
+                        break
                     cont_steps += 1
                     # llm_messages is already role-validated; continuation preserves alternation
                     cont_messages = llm_messages + [
@@ -1754,7 +1697,7 @@ def _build_generation_response(
                     cont_emitted_len = 0
                     for ev in engine.stream_chat(
                         cont_messages,
-                        max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                        max_tokens=min(response_budget, continuation_room),
                         temperature=route.temperature,
                         top_p=route.top_p,
                         top_k=route.top_k,
@@ -1798,9 +1741,11 @@ def _build_generation_response(
                         allowed_context_text=allowed_context_text,
                         intents=route.intents,
                     )
+                    repair_room = 0
                     if not q_res["ok"] and q_res["retryable"]:
+                        repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
+                    if repair_room >= min(response_budget, max(256, len(full) // 3)):
                         retry_count = 1
-                        yield emit({"type": "reset"})
                         # llm_messages is already role-validated; repair preserves alternation
                         repair_messages = llm_messages + [
                             {"role": "assistant", "content": full or "(empty)"},
@@ -1811,10 +1756,9 @@ def _build_generation_response(
                         ]
                         retry_filter = StreamingThinkFilter()
                         retry_parts: list[str] = []
-                        parts = retry_parts
                         for ev in engine.stream_chat(
                             repair_messages,
-                            max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                            max_tokens=min(response_budget, repair_room),
                             temperature=max(0.1, route.temperature - 0.1),
                             top_p=route.top_p,
                             top_k=route.top_k,
@@ -1826,8 +1770,6 @@ def _build_generation_response(
                                 clean_r = retry_filter.feed(ev["text"])
                                 if clean_r:
                                     retry_parts.append(clean_r)
-                                    if not buffer_strict_json:
-                                        yield emit({"type": "delta", "text": clean_r})
                             elif ev["type"] == "stats":
                                 last_stats = ev["stats"]
                             elif ev["type"] == "cancelled":
@@ -1838,13 +1780,14 @@ def _build_generation_response(
                         tail_r = retry_filter.flush()
                         if tail_r and not user_cancelled and not stream_error:
                             retry_parts.append(tail_r)
-                            if not buffer_strict_json:
-                                yield emit({"type": "delta", "text": tail_r})
-                        if retry_parts:
-                            full = "".join(retry_parts)
+                        candidate = "".join(retry_parts).strip()
+                        if candidate and not user_cancelled and not stream_error:
+                            quality = validate_response_quality(prompt, candidate, constraints=route.constraints, intents=route.intents, allowed_context_text=allowed_context_text)
+                            if quality["ok"] or len(quality["issues"]) < len(q_res["issues"]):
+                                full = candidate
 
                 if not stream_error and not user_cancelled:
-                    pre_post = full
+                    pre_post = "".join(parts) if retry_count else full
                     full = postprocess_response(prompt, full, constraints=route.constraints)
                     if mode == "continue" and continue_base:
                         full, _ = merge_continuation_text(continue_base, full)
@@ -1904,7 +1847,6 @@ def _build_generation_response(
                     enriched_stats["request_id"] = req_id
                     saved_info = _save_final(full, engine.telemetry.active_model, enriched_stats)
                     completed_cleanly = True
-                    generation_state.complete(req_id)
                     yield emit({"type": "done", "request_id": req_id, "stats": enriched_stats, **saved_info})
                 elif user_cancelled:
                     if mode == "chat" and not getattr(req, "temporary", False):
@@ -1923,7 +1865,6 @@ def _build_generation_response(
                         elif partial_so_far:
                             _persist_assistant(chat_id, partial_so_far, engine.telemetry.active_model, {**last_stats, "cancelled": True}, branch_id=branch_id, parent_id=parent_id, generation_id=req_id, generation_status="cancelled")
                     completed_cleanly = True
-                    generation_state.cancel(req_id)
                     yield emit({"type": "cancelled", "request_id": req_id})
         except Exception as exc:
             logging.error("Generation failure for request %s: %s", req_id, type(exc).__name__)
@@ -1949,17 +1890,71 @@ def _build_generation_response(
                             title_queue.enqueue(chat_id, prompt, partial_on_exit)
                     except Exception:
                         pass
-                engine.cancel_active(req_id)
-                dev_agent.cancel_all_active()
-                if user_cancelled:
-                    generation_state.cancel(req_id)
-                else:
-                    generation_state.fail(req_id)
         if failure_event:
             yield emit(failure_event)
 
+    def coordinated_stream():
+        # Keep the producer alive across an HTTP disconnect. Refresh reads the
+        # durable checkpoint and never submits another inference request.
+        import queue
+        events = queue.SimpleQueue()
+        if not generation_state.begin(req_id, chat_id):
+            yield json.dumps({"type": "error", "code": "busy", "message": "Another response is active."}) + "\n"
+            return
+
+        def produce():
+            terminal = {"type": "error", "code": "stream_interrupted", "message": "Response interrupted."}
+            locked = False
+            try:
+                events.put({"type": "meta", "request_id": req_id, "intent": route.primary_intent,
+                            "intents": route.intents, "reasoning_effort": route.reasoning_effort})
+                locked = engine.workload.acquire(blocking=False)
+                if not locked:
+                    events.put({"type": "status", "phase": "queued"})
+                    deadline = time.monotonic() + 65
+                    while not locked:
+                        if engine.cancelled(req_id):
+                            raise InterruptedError
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError
+                        locked = engine.workload.acquire(timeout=0.15)
+                if engine.cancelled(req_id):
+                    raise InterruptedError
+                stream = event_stream()
+                try:
+                    for event in stream:
+                        if event["type"] in ("error", "done", "cancelled"):
+                            terminal = event
+                            break
+                        events.put(event)
+                finally:
+                    stream.close()
+            except InterruptedError:
+                terminal = {"type": "cancelled"}
+            except TimeoutError:
+                terminal = {"type": "error", "code": "timeout", "message": "Preparation timed out. Please retry."}
+            except Exception as exc:
+                logging.error("Response preparation failed for %s (%s)", req_id, type(exc).__name__)
+                terminal = {"type": "error", "code": "preparation_failed", "message": "Could not prepare this response. Please retry."}
+            finally:
+                if locked:
+                    engine.workload.release()
+                if terminal["type"] != "done" and engine.cancelled(req_id):
+                    terminal = {"type": "cancelled"}
+                terminal["request_id"] = req_id
+                {"done": generation_state.complete, "cancelled": generation_state.cancel,
+                 "error": generation_state.fail}[terminal["type"]](req_id)
+                events.put(terminal)
+
+        threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+        while True:
+            event = events.get()
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+            if event["type"] in ("error", "done", "cancelled"):
+                return
+
     return StreamingResponse(
-        event_stream(),
+        coordinated_stream(),
         media_type="application/x-ndjson",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -2230,12 +2225,12 @@ def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
     req_id = req.request_id if req else None
     conv_id = req.conversation_id if req else None
     st = generation_state.status()
-    if conv_id and st.get("chat_id") != conv_id:
+    if (req_id and req_id != st["request_id"]) or (conv_id and st["chat_id"] != conv_id):
         return {"cancelled": False, "state": generation_state.status(conv_id)}
     if not req_id and conv_id and st.get("chat_id") == conv_id:
         req_id = st.get("request_id")
-    cancelled = engine.cancel_active(req_id)
-    dev_agent.cancel_all_active()
+    req_id = req_id or st.get("request_id")
+    cancelled = bool(req_id and engine.cancel_active(req_id))
     return {"cancelled": cancelled, "request_id": req_id, "conversation_id": conv_id, "state": generation_state.status(conversation_id=conv_id)}
 
 
@@ -2330,7 +2325,11 @@ def engine_start(req: EngineStartReq) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="No GGUF model found.")
     if mpath not in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()):
         raise HTTPException(403, "Select a registered Hugging Face model.")
-    mmproj = Path(req.mmproj_path) if req.mmproj_path else (None if req.model_name or mpath != hf_manager.find_primary_instruct_gguf() else hf_manager.find_mmproj_gguf())
+    mmproj = Path(req.mmproj_path) if req.mmproj_path else None
+    if engine.telemetry.active_model == mpath.name and engine.is_running() and not req.mmproj_path and not (
+        req.model_fields_set & {"ctx_size", "n_gpu_layers", "flash_attn"}
+    ):
+        return {"reused": True, "telemetry": engine.telemetry.to_dict()}
     return engine.start(
         mpath,
         mmproj_path=mmproj,
@@ -2368,6 +2367,7 @@ class ArtifactEditReq(BaseModel):
     content: str = Field(..., max_length=200000)
     title: str | None = Field(None, max_length=200)
     original_content: str | None = Field(None, max_length=200000)
+    block_index: int | None = Field(None, ge=0)
 
 
 class ArtifactExportReq(BaseModel):
@@ -2399,16 +2399,13 @@ def save_message_artifact_edit(chat_id: str, message_id: int, req: ArtifactEditR
             "saved_at": utc_now(),
         })
         meta["artifact_versions"] = hist[-20:]
-        if req.original_content and req.original_content in (msg.content or ""):
-            msg.content = msg.content.replace(req.original_content, req.content, 1)
-        elif msg.role == "assistant":
-            # Replace first ```writing|thinkframe-writing|prompt block content safely
-            pattern = re.compile(
-                r"(^[ \t]*(`{3,}|~{3,})[ \t]*(?:writing|thinkframe-writing|prompt)[ \t]*\n)([\s\S]*?)(\n[ \t]*\2[ \t]*$)",
-                re.MULTILINE | re.IGNORECASE,
-            )
-            if pattern.search(msg.content or ""):
-                msg.content = pattern.sub(lambda m: m.group(1) + req.content.strip() + m.group(4), msg.content, count=1)
+        if msg.role != "assistant":
+            raise HTTPException(status_code=400, detail="Only assistant drafts are editable.")
+        try:
+            msg.content = revise_writing(msg.content or "", req.original_content or "", req.content, req.block_index)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        meta["structured_response"] = parse_response_blocks(msg.content, response_id=str(message_id)).model_dump()
         msg.metadata_json = json.dumps(meta)
         # Keep active entry in versions_json synchronized (used by _serialize_message)
         versions = _parse_versions(msg)
@@ -2419,9 +2416,10 @@ def save_message_artifact_edit(chat_id: str, message_id: int, req: ArtifactEditR
             if not isinstance(cur_meta, dict):
                 cur_meta = {}
             cur_meta["artifact_versions"] = meta["artifact_versions"]
+            cur_meta["structured_response"] = meta["structured_response"]
             versions[sel]["metadata"] = cur_meta
             msg.versions_json = json.dumps(versions)
-        return {"ok": True, "message_id": message_id, "version_count": len(meta["artifact_versions"])}
+        return {"ok": True, "message_id": message_id, "content": msg.content, "version_count": len(meta["artifact_versions"])}
 
 
 @app.post("/api/artifacts/export")
@@ -2539,7 +2537,7 @@ async def upload_image(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"ok": True, "id": uid, "path": str(dest), "filename": file.filename}
 
 
-_GPU_WORKLOAD_LOCK = threading.Lock()
+_GPU_WORKLOAD_LOCK = engine.workload
 _LAST_VISION_ACTIVITY_TS: float = 0.0
 _VISION_IDLE_TIMEOUT_SEC = 300
 

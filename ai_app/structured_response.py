@@ -57,6 +57,7 @@ def parse_response_blocks(
     *,
     response_id: str | None = None,
     status: Literal["streaming", "completed", "interrupted", "cancelled", "failed"] = "completed",
+    writing_ranges: list[tuple[int, int]] | None = None,
 ) -> StructuredResponse:
     """Convert raw model output into validated, versioned ResponseBlocks with safe fallback."""
     rid = response_id or uuid.uuid4().hex[:12]
@@ -99,6 +100,7 @@ def parse_response_blocks(
         body_lines: list[str] = []
         i += 1
         if is_writing:
+            first_line = i
             depth = 1
             while i < len(lines):
                 cur = lines[i]
@@ -117,6 +119,8 @@ def parse_response_blocks(
                     i += 1
             raw_body = "\n".join(body_lines).strip()
             if raw_body:
+                if writing_ranges is not None and depth == 0:
+                    writing_ranges.append((first_line, i - 1))
                 first_non_empty = next((l.strip() for l in body_lines if l.strip()), "")
                 title = "Development Prompt" if lang == "prompt" else "Writing Artifact"
                 if re.match(r"^#{1,3}\s+", first_non_empty):
@@ -176,3 +180,23 @@ def parse_response_blocks(
 
     flush_md()
     return StructuredResponse(response_id=rid, schema_version=SCHEMA_VERSION, status=status, blocks=blocks)
+
+def revise_writing(source: str, original: str, updated: str, index: int | None = None) -> str:
+    """Use the renderer’s fence rules, including nested code, and reject stale edits."""
+    spans: list[tuple[int, int]] = []
+    source = source.replace("\r\n", "\n")
+    parse_response_blocks(source, writing_ranges=spans)
+    lines = source.split("\n")
+    matches = [(a, b) for n, (a, b) in enumerate(spans)
+               if (index is None or n == index) and "\n".join(lines[a:b]).strip() == original.strip()]
+    if len(matches) != 1 or not original.strip() or not updated.strip():
+        raise ValueError("The draft is empty, ambiguous or has changed.")
+    a, b = matches[0]
+    replacement = updated.replace("\r\n", "\n").split("\n")
+    lines[a:b] = replacement
+    result = "\n".join(lines)
+    after: list[tuple[int, int]] = []
+    parse_response_blocks(result, writing_ranges=after)
+    if len(after) != len(spans) or (a, a + len(replacement)) not in after:
+        raise ValueError("The edit would break the writing block. Check Markdown fences.")
+    return result
