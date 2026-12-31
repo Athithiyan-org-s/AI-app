@@ -1715,6 +1715,7 @@ function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId
 }
 
 function openFeedbackMenu(anchor, messageId, onSaved) {
+  const chatId = state.selected;
   closeRespMenus();
   const menu = document.createElement("div");
   menu.className = "feedback-menu";
@@ -1731,12 +1732,30 @@ function openFeedbackMenu(anchor, messageId, onSaved) {
     b.textContent = cat;
     b.onclick = async () => {
       closeRespMenus();
-      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: "down", category: cat })).catch(() => {});
+      try {
+        await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:cat}));
+      } catch (e) { status(e.message, true); return; }
       onSaved?.();
       status("Feedback recorded.");
     };
     menu.append(b);
   });
+  menu.append(makeActionBtn("Add correction", "Review a correction", async () => {
+    closeRespMenus();
+    const comment = window.prompt("Write the corrected answer or a reusable instruction (up to 1,000 characters).")?.trim();
+    if (!comment) return;
+    if (comment.length > 1000) { status("Shorten the correction to 1,000 characters.", true); return; }
+    try {
+      await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:"Reviewed correction", comment}));
+      status("Correction saved with this response.");
+      if (!$("pref-memory")?.checked || state.temporaryChat) return;
+      const chat = await api("/api/chats/" + encodeURIComponent(chatId));
+      const scope = chat.project_id ? "this project" : "personal chats";
+      if (!confirm(`Also reuse this instruction in ${scope}?\n\n${comment}`)) return;
+      await api("/api/memories", json("POST", {category:"instruction", project_id:chat.project_id || null, content:comment}));
+      status("Instruction saved. Manage it in Saved memories.");
+    } catch (e) { status(e.message, true); }
+  }, "feedback-cat-btn"));
   document.body.append(menu);
   const rect = anchor.getBoundingClientRect();
   menu.style.left = Math.min(Math.max(8, rect.left), window.innerWidth - 268) + "px";
@@ -1820,31 +1839,23 @@ function attachAssistantToolbar(entry, content, { canContinue = false, stats = n
   // 2. Thumbs up & 3. Thumbs down
   const currentFeedback = stats?.feedback?.rating || null;
   let activeRating = currentFeedback;
-  const upBtn = makeIconActionBtn(ICONS.thumbUp, "Good response", async () => {
-    if (!state.selected || messageId == null) return;
-    const next = activeRating === "up" ? null : "up";
-    activeRating = next;
-    upBtn.classList.toggle("is-active", next === "up");
-    downBtn.classList.remove("is-active");
-    await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: next })).catch(() => {});
-  });
-  if (activeRating === "up") upBtn.classList.add("is-active");
-
-  const downBtn = makeIconActionBtn(ICONS.thumbDown, "Bad response", async () => {
-    if (!state.selected || messageId == null) return;
-    if (activeRating === "down") {
-      activeRating = null;
-      downBtn.classList.remove("is-active");
-      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: null })).catch(() => {});
-      return;
-    }
-    activeRating = "down";
-    downBtn.classList.add("is-active");
-    upBtn.classList.remove("is-active");
-    await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", { rating: "down" })).catch(() => {});
-    openFeedbackMenu(downBtn, messageId);
-  });
-  if (activeRating === "down") downBtn.classList.add("is-active");
+  const rate = async rating => {
+    if (!state.selected || messageId == null || upBtn.disabled) return;
+    const next = activeRating === rating ? null : rating;
+    upBtn.disabled = downBtn.disabled = true;
+    try {
+      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", {rating:next}));
+      activeRating = next;
+      upBtn.classList.toggle("is-active", next === "up");
+      downBtn.classList.toggle("is-active", next === "down");
+      if (next === "down" && downBtn.isConnected) openFeedbackMenu(downBtn, messageId);
+    } catch (e) { status(e.message, true); }
+    finally { upBtn.disabled = downBtn.disabled = false; }
+  };
+  const upBtn = makeIconActionBtn(ICONS.thumbUp, "Good response", () => rate("up"));
+  const downBtn = makeIconActionBtn(ICONS.thumbDown, "Bad response", () => rate("down"));
+  upBtn.classList.toggle("is-active", activeRating === "up");
+  downBtn.classList.toggle("is-active", activeRating === "down");
 
   // 4. Read aloud (browser SpeechSynthesis with local Windows SAPI WAV fallback)
   const speakBtn = makeIconActionBtn(ICONS.speaker, "Read aloud", async () => {
@@ -4657,36 +4668,59 @@ for (const id of ["pref-personalize", "pref-memory", "pref-web-search"]) {
 updateProfile();
 syncWelcomeState();
 
+const memoryScope = () => $("memory-scope")?.value || null;
+const memoryQuery = id => id ? "?project_id=" + encodeURIComponent(id) : "";
+let memoryLoad = 0;
 async function loadMemoriesUI() {
-  const listEl = $("memory-list");
-  if (!listEl) return;
+  const list = $("memory-list"), scope = $("memory-scope");
+  if (!list || !scope) return;
+  const seq = ++memoryLoad;
+  const project = memoryScope();
+  list.textContent = "Loading…";
   try {
-    const items = await fetch("/api/memories").then(r => r.json());
-    if (!items.length) {
-      listEl.textContent = "No saved memories yet.";
-      return;
-    }
-    listEl.replaceChildren();
-    items.forEach(m => {
+    const [items, projects] = await Promise.all([api("/api/memories" + memoryQuery(project)), api("/api/projects")]);
+    if (seq !== memoryLoad) return;
+    scope.replaceChildren(new Option("Personal", ""), ...projects.map(p => new Option(p.name, p.id)));
+    scope.value = project || "";
+    if (project !== memoryScope()) return loadMemoriesUI();
+    list.replaceChildren();
+    if (!items.length) list.textContent = "No memories saved here.";
+    for (const item of items) {
       const row = document.createElement("div");
       row.className = "memory-item";
       const txt = document.createElement("span");
-      txt.textContent = m.content;
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "action-btn";
-      del.textContent = "Delete";
-      del.onclick = async () => {
-        await fetch("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
-        loadMemoriesUI();
-      };
-      row.append(txt, del);
-      listEl.append(row);
-    });
+      txt.textContent = (item.category === "instruction" ? "Instruction · " : "") + item.content;
+      const url = "/api/memories/" + encodeURIComponent(item.id);
+      const edit = makeActionBtn("Edit", "Edit memory", async () => {
+        const content = window.prompt("Edit saved memory", item.content)?.trim();
+        if (!content || content === item.content) return;
+        try {
+          await api(url, json("PATCH", {project_id:project, original:item.content, content}));
+          await loadMemoriesUI();
+        } catch (e) { status(e.message, true); }
+      });
+      const del = makeActionBtn("Delete", "Delete memory", async () => {
+        try {
+          await api(url + memoryQuery(project), {method:"DELETE"});
+          await loadMemoriesUI();
+        } catch (e) { status(e.message, true); }
+      });
+      row.append(txt, edit, del);
+      list.append(row);
+    }
   } catch {
-    listEl.textContent = "Unable to load memories.";
+    if (seq === memoryLoad) list.textContent = "Unable to load memories.";
   }
 }
+$("memory-scope")?.addEventListener("change", loadMemoriesUI);
+$("memory-add")?.addEventListener("click", async () => {
+  const content = window.prompt("What should ThinkFrame remember in this scope?")?.trim();
+  if (!content) return;
+  try {
+    await api("/api/memories", json("POST", {content, project_id:memoryScope()}));
+    await loadMemoriesUI();
+  } catch (e) { status(e.message, true); }
+});
 
 async function loadSettingsDiagnostics() {
   const box = $("settings-diagnostics");
@@ -4918,8 +4952,11 @@ $("models-unload-btn")?.addEventListener("click", async () => {
 });
 
 $("clear-memories-btn")?.addEventListener("click", async () => {
-  await fetch("/api/memories", { method: "DELETE" });
-  loadMemoriesUI();
+  if (!confirm("Clear all memories in the selected scope?")) return;
+  try {
+    await api("/api/memories" + memoryQuery(memoryScope()), {method:"DELETE"});
+    await loadMemoriesUI();
+  } catch (e) { status(e.message, true); }
 });
 
 $("settings-refresh-diag")?.addEventListener("click", loadSettingsDiagnostics);

@@ -139,13 +139,13 @@ class EmbeddingService:
                     continue
                 vecs = self.embed_texts([r[1] for r in rows])
                 with self.db.engine.begin() as conn:
-                    for (row_id, _), vec in zip(rows, vecs):
+                    for (row_id, source), vec in zip(rows, vecs):
                         conn.execute(
                             text(
                                 f"UPDATE {table} SET embedding = CAST(:v AS vector), embedding_model = :m "
-                                f"WHERE {pk} = :id"
+                                f"WHERE {pk} = :id AND {col} = :source"
                             ),
-                            {"v": _format_pgvector(vec), "m": self._model_name, "id": row_id},
+                            {"v": _format_pgvector(vec), "m": self._model_name, "id": row_id, "source": source},
                         )
                 self.stats[stat_key] += len(rows)
                 total_done += len(rows)

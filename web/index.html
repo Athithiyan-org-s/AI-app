@@ -13,7 +13,7 @@
   <script src="/vendor/prism.min.js" defer></script>
   <script src="/markdown.js?v=7" defer></script>
   <script src="/widgets.js?v=5" defer></script>
-  <script src="/app.js?v=56" defer></script>
+  <script src="/app.js?v=57" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
@@ -715,6 +715,8 @@
           <div class="memory-box">
             <div class="memory-head">
               <strong>Saved memories</strong>
+              <select id="memory-scope" aria-label="Memory scope"><option value="">Personal</option></select>
+              <button type="button" id="memory-add" class="action-btn">Add</button>
               <button type="button" id="clear-memories-btn" class="action-btn">Clear all</button>
             </div>
             <div id="memory-list" class="memory-list">Loading…</div>

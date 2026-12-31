@@ -362,6 +362,12 @@ class MemoryReq(BaseModel):
     project_id: str | None = None
 
 
+class MemoryEditReq(BaseModel):
+    original: str = Field(..., min_length=1, max_length=4000)
+    content: str = Field(..., min_length=1, max_length=4000)
+    project_id: str | None = None
+
+
 class ProjectReq(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     description: str = ""
@@ -2788,7 +2794,18 @@ def add_memory(req: MemoryReq) -> dict[str, Any]:
 
 @app.get("/api/memories")
 def search_memories(q: str = "", project_id: str | None = None) -> list[dict[str, Any]]:
-    return knowledge.search_memories(q, project_id)
+    return knowledge.search_memories(q, project_id, limit=500)
+
+
+@app.patch("/api/memories/{memory_id}")
+def edit_memory(memory_id: str, req: MemoryEditReq):
+    try:
+        result = knowledge.update_memory(memory_id, req.project_id, req.original, req.content)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not result:
+        raise HTTPException(404, "Memory not found")
+    return result
 
 
 @app.delete("/api/memories/{memory_id}")
@@ -3028,6 +3045,10 @@ def delete_project(project_id: str) -> dict[str, Any]:
         p = sess.get(Project, project_id)
         if not p:
             raise HTTPException(status_code=404, detail="Project not found")
+        # SET NULL would make private project context available in global searches.
+        if any(sess.query(model).filter(model.project_id == project_id).first()
+               for model in (MemoryItem, DocumentRecord, Chat)):
+            raise HTTPException(409, "Move or remove the project's chats, documents and memories before deleting it.")
         sess.delete(p)
     return {"deleted": True, "id": project_id}
 

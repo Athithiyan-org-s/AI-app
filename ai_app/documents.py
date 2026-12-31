@@ -315,10 +315,36 @@ class KnowledgeManager:
             self.embedder.trigger_backfill()
         return {"id": mem_id, "category": category, "content": content, "project_id": project_id}
 
+    def update_memory(self, memory_id: str, project_id: str | None, original: str, content: str):
+        content = content.strip()
+        if not self.safe_memory(content):
+            raise ValueError("Do not store credentials or sensitive identifiers.")
+        with self.db.session() as sess:
+            rows = sess.query(MemoryItem).filter(MemoryItem.project_id == project_id, MemoryItem.approved.is_(True))
+            item = rows.filter(MemoryItem.id == memory_id).with_for_update().first()
+            if not item:
+                return None
+            if item.content != original:
+                raise ValueError("This memory changed. Reopen settings before editing.")
+            normalized = " ".join(content.casefold().split())
+            if any(" ".join(row.content.casefold().split()) == normalized for row in rows.filter(MemoryItem.id != memory_id)):
+                raise ValueError("That memory already exists. Remove the duplicate if it is no longer needed.")
+            item.content = content
+            item.updated_at = utc_now()
+            item.embedding_json = "[]"
+            if self.db.is_postgres:
+                sess.execute(text("UPDATE memories SET embedding = NULL WHERE id = :mid"), {"mid": memory_id})
+            else:
+                sess.execute(text("UPDATE fts_memories SET content = :c WHERE memory_id = :mid"),
+                             {"mid": memory_id, "c": content})
+        if self.embedder is not None:
+            self.embedder.trigger_backfill()
+        return {"id": memory_id, "content": content, "project_id": project_id}
+
     @staticmethod
     def safe_memory(content: str) -> bool:
-        return bool(content.strip()) and not re.search(
-            r"(?i)\b(password|passcode|secret|api[ _-]?key|access token|credit card|ssn|private key)\b|(?:\d[ -]?){13,19}", content)
+        return bool(content.strip()) and len(content) <= 4000 and not re.search(
+            r"(?i)\b(password|passcode|secret(?=\s*(?:[:=]|is\b))|api[ _-]?key|access token|credit card|ssn|private key|bearer|client[_ -]?secret|recovery phrase|seed phrase|authorization|one.time password)\b|(?:\d[ -]?){13,19}|(?:sk-|hf_|gh[pousr]_|github_pat_|AKIA)[a-z0-9_-]{12,}|://[^/\s:@]+:[^/\s@]+@|eyJ[\w-]{8,}\.[\w-]+\.[\w-]+", content)
 
     def memory_command(self, prompt: str, project_id: str | None) -> str | None:
         match = re.fullmatch(r"(?:please\s+)?(remember|forget)(?:\s+that)?[: ]+([^\n?]{3,500})", prompt.strip(), re.I)
@@ -424,19 +450,46 @@ class KnowledgeManager:
                 q = q.filter(MemoryItem.project_id.is_(None))
             candidates = q.order_by(MemoryItem.updated_at.desc()).limit(100).all()
 
+        similarity = {}
+        if self.db.is_postgres and self.embedder is not None:
+            try:
+                vector = self.embedder.embed_one(query)
+                if vector:
+                    with self.db.engine.connect() as conn:
+                        hits = conn.execute(text(
+                            "SELECT id, 1 - (embedding <=> CAST(:v AS vector)) AS sim FROM memories "
+                            "WHERE approved AND embedding IS NOT NULL AND project_id IS NOT DISTINCT FROM CAST(:pid AS varchar) "
+                            "AND 1 - (embedding <=> CAST(:v AS vector)) >= 0.55 "
+                            "ORDER BY embedding <=> CAST(:v AS vector) LIMIT 8"
+                        ), {"pid": project_id, "v": "[" + ",".join(map(str, vector)) + "]"})
+                        similarity = {r[0]: float(r[1]) for r in hits}
+            except Exception:
+                similarity = {}
+        missing = set(similarity).difference(item.id for item in candidates)
+        if missing:
+            with self.db.session() as sess:
+                candidates.extend(sess.query(MemoryItem).filter(
+                    MemoryItem.approved.is_(True), MemoryItem.project_id == project_id,
+                    MemoryItem.id.in_(missing)).all())
+
         scored: list[tuple[float, dict[str, Any]]] = []
         seen: set[str] = set()
         for item in candidates:
             content = (item.content or "").strip()
             norm = re.sub(r"\s+", " ", content.lower())
-            if not norm or norm in seen:
+            if not norm or norm in seen or not self.safe_memory(content):
                 continue
             mem_tokens = _extract_meaningful_tokens(content)
             if not mem_tokens:
                 continue
             mem_set = set(mem_tokens)
             overlap = q_set & mem_set
-            if not overlap:
+            # Explicitly reviewed instructions apply only in their chosen scope.
+            instruction = item.category == "instruction" and item.project_id == project_id
+            if item.category == "instruction" and not instruction:
+                continue
+            semantic = similarity.get(item.id, 0.0)
+            if not overlap and not instruction and not semantic:
                 continue
 
             # Compute overlap ratio against memory content so generic 1-word hits don't pollute unrelated prompts
@@ -445,13 +498,13 @@ class KnowledgeManager:
 
             # Architecture/stack/technical memories require strong relevance (>=2 overlapping domain terms or >=45% coverage)
             # unless explicitly scoped to the active project.
-            if not is_project_match:
+            if not is_project_match and not instruction and not semantic:
                 if len(overlap) < 2 and mem_coverage < 0.45:
                     continue
                 if (item.category or "").lower() in ("architecture", "stack", "tech") and len(overlap) < 2 and mem_coverage < 0.5:
                     continue
 
-            score = len(overlap) * 2.0 + mem_coverage + (1.5 if is_project_match else 0.0)
+            score = semantic * 3 + (1.0 if instruction else 0.0) + len(overlap) * 2.0 + mem_coverage + (1.5 if is_project_match else 0.0)
             seen.add(norm)
             scored.append((
                 score,
