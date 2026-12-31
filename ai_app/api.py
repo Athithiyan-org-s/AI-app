@@ -1919,6 +1919,7 @@ def _build_generation_response(
                     events.put({"type": "status", "phase": "queued"})
                     deadline = time.monotonic() + 65
                     while not locked:
+                        engine.yield_background_title()
                         if engine.cancelled(req_id):
                             raise InterruptedError
                         if time.monotonic() >= deadline:
@@ -2168,7 +2169,7 @@ class GenerationState:
 
     def begin(self, request_id: str, chat_id: str) -> bool:
         with self._lock:
-            if self.state not in ("idle", "completed", "cancelled", "failed"):
+            if self.request_id or self.state not in ("idle", "completed", "cancelled", "failed"):
                 return False
             self.state = "preparing"
             self.request_id = request_id
@@ -2177,33 +2178,31 @@ class GenerationState:
 
     def set_generating(self, request_id: str | None = None):
         with self._lock:
-            if request_id and self.request_id and request_id != self.request_id:
+            if self.state == "preparing" and self.request_id and request_id in (None, self.request_id):
+                self.state = "generating"
+
+    def request_cancel(self, request_id: str):
+        # Keep ownership until the worker has checkpointed the partial reply.
+        with self._lock:
+            if self.request_id == request_id and self.state in ("preparing", "generating"):
+                self.state = "cancelled"
+
+    def _finish(self, request_id: str | None, state: str):
+        with self._lock:
+            if not self.request_id or request_id not in (None, self.request_id):
                 return
-            self.state = "generating"
+            self.state = state
+            self.request_id = None
+            self.chat_id = None
 
     def complete(self, request_id: str | None = None):
-        with self._lock:
-            if request_id and self.request_id and request_id != self.request_id:
-                return
-            self.state = "completed"
-            self.request_id = None
-            self.chat_id = None
+        self._finish(request_id, "completed")
 
     def cancel(self, request_id: str | None = None):
-        with self._lock:
-            if request_id and self.request_id and request_id != self.request_id:
-                return
-            self.state = "cancelled"
-            self.request_id = None
-            self.chat_id = None
+        self._finish(request_id, "cancelled")
 
     def fail(self, request_id: str | None = None):
-        with self._lock:
-            if request_id and self.request_id and request_id != self.request_id:
-                return
-            self.state = "failed"
-            self.request_id = None
-            self.chat_id = None
+        self._finish(request_id, "failed")
 
     def status(self, conversation_id: str | None = None) -> dict:
         with self._lock:
@@ -2237,6 +2236,8 @@ def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
         req_id = st.get("request_id")
     req_id = req_id or st.get("request_id")
     cancelled = bool(req_id and engine.cancel_active(req_id))
+    if cancelled:
+        generation_state.request_cancel(req_id)
     return {"cancelled": cancelled, "request_id": req_id, "conversation_id": conv_id, "state": generation_state.status(conversation_id=conv_id)}
 
 

@@ -565,16 +565,25 @@ class LlamaCppEngine:
             else:
                 self.telemetry.status = "stopped"
 
+    def yield_background_title(self) -> None:
+        with self._active_lock:
+            active = self._active_request_id
+        if active and active.startswith("title-"):
+            self.cancel_active(active)
+
     def complete_sync(
         self,
         messages: list[dict[str, Any]],
         *,
         max_tokens: int = 1024,
         temperature: float = 0.2,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         parts: list[str] = []
         stats: dict[str, Any] = {}
-        for ev in self.stream_chat(messages, max_tokens=max_tokens, temperature=temperature):
+        for ev in self.stream_chat(messages, max_tokens=max_tokens, temperature=temperature, request_id=request_id):
+            if ev["type"] in ("cancelled", "error"):
+                return {"text": "", "stats": stats}
             if ev["type"] == "delta":
                 parts.append(ev["text"])
             elif ev["type"] == "stats":

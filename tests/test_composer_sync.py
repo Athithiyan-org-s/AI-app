@@ -48,3 +48,20 @@ def test_prestream_cancellation_and_cancel_endpoint():
     assert res["cancelled"] is True
     assert res["request_id"] == "req-conv-1"
     assert generation_state.status()["state"] == "cancelled"
+    generation_state.cancel("req-conv-1")
+
+
+def test_cancel_retains_slot_until_checkpoint_and_late_events_are_ignored():
+    gs = GenerationState()
+    assert gs.begin("first", "A")
+    gs.request_cancel("first")
+    gs.set_generating("first")
+    assert gs.status()["state"] == "cancelled"
+    assert not gs.begin("second", "B")
+    gs.cancel("first")
+    gs.fail("first")
+    gs.set_generating("first")
+    assert gs.status()["state"] == "cancelled"
+    assert gs.begin("second", "B")
+    gs.complete("first")
+    assert gs.status()["request_id"] == "second"

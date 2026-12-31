@@ -6,3 +6,9 @@ Preserve user data, conversations, configuration, authentication, models, existi
 
 
 Prioritize intelligence and response quality. Preserve verified startup and streaming fixes, llama.cpp and CUDA. Use only existing owner-approved Hugging Face models. Never activate ThinkFrame Medium, Lite, Core, Advanced, Pro or Ultra. No Ollama, paid inference fallback, automatic downloads or checkpoint promotion. Training and fine-tuning require explicit new authorization. Preserve inactive research assets. This policy supersedes earlier custom-model plans.
+
+## Response generation and presentation
+
+Keep the verified composer, navigation and streaming behavior. Reuse the loaded approved model whenever feasible. Keep technical inference states in diagnostics. Show one subtle waiting indicator, show reasoning only during genuine reasoning, and never expose private traces. Stream without synthetic delays. Clean up the composer, sidebar and waiting state on every terminal path.
+
+Adapt response depth, structure and format to the current task and explicit instructions. Preserve relevant earlier constraints through revisions and discard unrelated context. Use editable writing blocks for standalone drafts. Keep controls and metadata separate from content in persistence, clipboard, export, speech and subsequent turns. Custom model training is excluded.

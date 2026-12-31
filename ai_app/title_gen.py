@@ -178,21 +178,22 @@ class TitleGenerationQueue:
                         continue
 
                 title: str | None = None
-                if self.engine.is_running() and self.engine.telemetry.status != "busy":
-                    ctx = f"User: {user_prompt}\nAssistant: {assistant_reply}".strip()
-                    res = self.engine.complete_sync(
-                        [
-                            {"role": "system", "content": TITLE_SYSTEM_PROMPT},
-                            {"role": "user", "content": ctx},
-                        ],
-                        max_tokens=24,
-                        temperature=0.2,
-                    )
-                    title = sanitize_and_validate_title(res.get("text", ""), user_prompt)
-
-                if not title and attempt < 1 and self.engine.is_running():
-                    self._q.put((chat_id, user_prompt, assistant_reply, attempt + 1))
-                    continue
+                if self.engine.workload.acquire(blocking=False):
+                    try:
+                        if self.engine.is_running() and self.engine.telemetry.status != "busy":
+                            ctx = f"User: {user_prompt}\nAssistant: {assistant_reply}".strip()
+                            res = self.engine.complete_sync(
+                                [
+                                    {"role": "system", "content": TITLE_SYSTEM_PROMPT},
+                                    {"role": "user", "content": ctx},
+                                ],
+                                max_tokens=24,
+                                temperature=0.2,
+                                request_id=f"title-{time.monotonic_ns()}",
+                            )
+                            title = sanitize_and_validate_title(res.get("text", ""), user_prompt)
+                    finally:
+                        self.engine.workload.release()
 
                 final_title = title or fallback_topic_title(user_prompt)
                 if final_title and final_title != "New chat":

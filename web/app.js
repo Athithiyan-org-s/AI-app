@@ -2534,6 +2534,7 @@ async function syncBackendGenerationState() {
     const st = await api(`/api/generation-state${convParam}`);
     if (state.controller || selected !== state.selected) return;
     const stt = st && typeof st === "object" ? st : {};
+    if (stt.state === "cancelled" && stt.request_id) return; // checkpoint still pending
     if (selected && stt.chat_id === selected && stt.request_id &&
         ["preparing", "generating"].includes(stt.state) && !state.recoveringCheckpoint) {
       state.recoveringCheckpoint = true;
