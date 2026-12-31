@@ -2368,6 +2368,9 @@ class GenerationState:
                 self._revision += 1
             elif kind == "status":
                 phase = event.get("phase")
+                if phase == "reasoning" and event.get("reasoning_active") is True:
+                    self._phase = phase
+                    return
                 self._phase = phase if phase in (
                     "searching", "processing_document", "analyzing_image", "calculating",
                     "creating_image", "creating_file") else "preparing"
@@ -2466,7 +2469,7 @@ def follow_generation(chat_id: str, request_id: str):
                 yield '{"type":"reset"}\n'
             if current != phase:
                 phase = current
-                yield json.dumps({"type": "status", "phase": phase}) + "\n"
+                yield json.dumps({"type": "status", "phase": phase, "reasoning_active": phase == "reasoning"}) + "\n"
             if delta:
                 yield json.dumps({"type": "delta", "text": delta}) + "\n"
             await asyncio.sleep(0.08)

@@ -270,7 +270,7 @@
     body.tabIndex = 0;
     body.setAttribute("role", "region");
     body.setAttribute("aria-label", (language || "Plain text") + " code");
-    const source = lines.join("\n");
+    let source = lines.join("\n");
     const btn = el("button", "Copy code");
     btn.type = "button";
     btn.className = "code-copy";
@@ -301,6 +301,36 @@
     highlight(code, source, language);
     pre.append(code);
     body.append(pre);
+    // Keep the toolbar, selection and horizontal viewport alive as a fence grows.
+    let lineCount = lines.length;
+    box.appendSource = next => {
+      if (!next.startsWith(source)) return false;
+      const tail = next.slice(source.length);
+      if (!tail) return true;
+      source = next;
+      highlight(code, tail, language);
+      box.finishHighlight = () => {
+        const left = body.scrollLeft;
+        code.replaceChildren();
+        highlight(code, source, language);
+        body.scrollLeft = left;
+        delete box.finishHighlight;
+      };
+      const count = lineCount + tail.split("\n").length - 1;
+      if (count >= 3 && count !== lineCount) {
+        let gutter = body.querySelector(".code-gutter");
+        if (!gutter) {
+          gutter = el("div");
+          gutter.className = "code-gutter";
+          gutter.setAttribute("aria-hidden", "true");
+          body.prepend(gutter);
+          lineCount = 0;
+        }
+        for (let n = lineCount + 1; n <= count; n++) gutter.append((n > 1 ? "\n" : "") + n);
+      }
+      lineCount = count;
+      return true;
+    };
     box.append(header, body);
     container.append(box);
   }
@@ -814,14 +844,28 @@
     const cache = Array.isArray(container._tfBlockCache) ? container._tfBlockCache : [];
     let prefixMatch = 0;
     const stableCount = Math.max(0, blocks.length - 1);
-    while (prefixMatch < stableCount && prefixMatch < cache.length && cache[prefixMatch].raw === blocks[prefixMatch] && cache[prefixMatch].stable) {
-      prefixMatch++;
+    // Promote unchanged trailing blocks without rebuilding their interactive children.
+    while (prefixMatch < stableCount && cache[prefixMatch]?.raw === blocks[prefixMatch]) {
+      cache[prefixMatch++].stable = true;
     }
     // Append simple paragraph tails in place, preserving selection and stable siblings.
     if (prefixMatch === blocks.length - 1 && cache.length === blocks.length) {
       const old = cache[prefixMatch].raw, next = blocks[prefixMatch];
       const wrap = container.lastElementChild;
       const p = wrap?.firstChild;
+      if (next === old) return;
+      if (old.includes("\n") && next.startsWith(old) && p?.appendSource && wrap.childNodes.length === 1) {
+        const opening = next.match(/^[ \t]*(\x60{3,}|~{3,})[ \t]*[a-zA-Z0-9_+-]{0,32}[ \t]*\n/);
+        if (opening) {
+          const raw = next.slice(opening[0].length);
+          const marker = opening[1][0];
+          const end = new RegExp("^\\s*" + marker + "{" + opening[1].length + ",}\\s*$", "m");
+          if (!end.test(raw) && p.appendSource(raw.replace(/\n[ \t]*(?:\x60{1,2}|~{1,2})$/, ""))) {
+            cache[prefixMatch].raw = next;
+            return;
+          }
+        }
+      }
       if (next.startsWith(old) && wrap?.childNodes.length === 1 && p?.tagName === "P" &&
           p.childNodes.length === 1 && p.firstChild.nodeType === Node.TEXT_NODE &&
           p.textContent === old && !/[\n\r*_`~<>#$|\[\]\\:&]/.test(next)) {

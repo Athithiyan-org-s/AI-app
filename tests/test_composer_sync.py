@@ -112,3 +112,15 @@ def test_auto_greeting_routes_to_instruct():
         route = classify_request("hello", has_history=history)
         assert route.model_role == "ministral-instruct"
         assert route.context_strategy == "greeting"
+
+
+def test_replay_keeps_continuation_target_and_safe_activity():
+    gs = GenerationState()
+    assert gs.begin("run", "chat", target=17, base="Original")
+    gs.publish("run", {"type": "status", "phase": "reasoning"})
+    assert gs.snapshot("chat", "run", 0, 0)[-1] == "preparing"
+    gs.publish("run", {"type": "status", "phase": "reasoning", "reasoning_active": True, "text": "private"})
+    assert gs.snapshot("chat", "run", 0, 0) == (0, 1, "Original", "reasoning")
+    gs.publish("run", {"type": "delta", "text": " continued"})
+    assert gs.snapshot("chat", "run", 0, 1)[2] == " continued"
+    assert gs.snapshot("chat", "unrelated", 0, 0) is None

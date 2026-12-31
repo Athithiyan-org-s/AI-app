@@ -6553,7 +6553,13 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 .tf-writing-editor { width:100%; resize:vertical; min-height:12rem; }
 .tf-writing-actions button[hidden], .tf-writing-editor[hidden], .tf-writing-body[hidden] { display:none; }
 
-.message.assistant .response-wait::before { background-color: currentColor; }
+.message.assistant .response-wait::before { background-color: #929292; }
+#stop.stop { background: #101010; color: #fff; }
+#stop.stop svg { width: 18px; height: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  #stop, .tf-scroll-to-bottom { transition: none; }
+  .transcript { scroll-behavior: auto; }
+}
 
 .artifact-export { max-width: 6em; background: var(--bg); color: var(--text); font: inherit; }
 .code-head .artifact-export {

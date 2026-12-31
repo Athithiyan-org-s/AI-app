@@ -7,6 +7,7 @@ class Node {
   replaceChildren(...nodes) { this.children = nodes; this.value = ""; }
   set textContent(value) { this.value = String(value); this.children = []; }
   get textContent() { return this.value + this.children.map(c => c.textContent).join(""); }
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(name, fn) { this[name] = fn; }
 }
 global.document = {createElement: tag => new Node(tag), createTextNode: text => new Node("#text", text)};

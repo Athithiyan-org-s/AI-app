@@ -275,3 +275,75 @@ def test_code_and_scroll_ownership(width, height):
             el.querySelector(".assistant .message-text").getBoundingClientRect().bottom <=
                 document.querySelector("#composer").getBoundingClientRect().top""")
         browser.close()
+
+
+def test_incremental_code_table_and_continuation_replay():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1024, "height": 768}, reduced_motion="reduce")
+        page.goto("http://127.0.0.1:8000/")
+        page.locator("#welcome-suggestions").wait_for()
+        page.evaluate(r"""async () => {
+            const a = addMessage("assistant", "", {messageId: 17, thinking: true});
+            const dot = a.thinking.element;
+            a.thinking.update({phase:"loading", text:"Loading model..."});
+            if (dot.textContent || getComputedStyle(dot,"::before").animationName !== "none")
+                throw Error("Unexpected loading presentation");
+            a.thinking.update({phase:"streaming"});
+            const fence = String.fromCharCode(96).repeat(3);
+            const start = "# Demo\n\n" + fence + "python\ndef twice(x):";
+            const append = "\n    return 2 * x\nprint(twice(3))";
+            const draw = source => renderMarkdownIncremental(a.text, source, s => window.copied = s);
+            draw(start);
+            const code = a.text.querySelector("code");
+            draw(start + append);
+            if (a.text.querySelector("code") !== code || dot.isConnected) throw Error("Rebuilt code");
+            a.text.querySelector(".code-copy").click();
+            draw(start + append + "\n" + fence + "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |");
+            if (!a.text.querySelector("td")) throw Error("Missing table");
+            addMessage("assistant", "Later reply", {messageId: 18});
+            const original = window.workspaceFetch;
+            const selected = state.selected;
+            try {
+                state.selected = "example";
+                window.workspaceFetch = async () => new Response(
+                    '{"type":"delta","text":"Original continued"}\n{"type":"reconcile"}\n');
+                await followReply("example", "run", 17);
+            } finally {
+                window.workspaceFetch = original;
+                state.selected = selected;
+            }
+        }""")
+        assert page.evaluate("window.copied") == "def twice(x):\n    return 2 * x\nprint(twice(3))"
+        assert page.locator('[data-message-id="17"] .message-text').inner_text() == "Original continued"
+        assert page.locator('[data-message-id="18"] .message-text').inner_text() == "Later reply"
+        browser.close()
+
+
+@pytest.mark.parametrize("terminal,partial,expected", [
+    ("cancelled", "", "cancelled"),
+    ("cancelled", "Partial", "cancelled"),
+    ("error", "Partial", "inference_failed"),
+    ("done", "Partial", "length"),
+])
+def test_terminal_stream_ownership(terminal, partial, expected):
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page()
+        page.goto("http://127.0.0.1:8000/")
+        page.locator("#welcome-suggestions").wait_for()
+        result = page.evaluate(r"""async ([terminal, partial]) => {
+            const events = [{type:"delta", text:partial}, {type:terminal, code:"inference_failed",
+                stats:{finish_reason:"length"}}, {type:"delta", text:"late"}];
+            const wire = events.map((event,sequence) => JSON.stringify({...event,sequence,
+                chat_id:"chat", request_id:"request", target_message_id:17})).join("\n");
+            const response = new Response(wire);
+            let text = "", reason = "";
+            try {
+                await readStream(response, d => text += d, null, s => reason = s.finish_reason,
+                    null, null, null, null, {chatId:"chat",requestId:"request",targetId:17});
+            } catch (error) { reason = error.code; }
+            return [text, reason, response.body.locked];
+        }""", [terminal, partial])
+        assert result == [partial, expected, False]
+        browser.close()

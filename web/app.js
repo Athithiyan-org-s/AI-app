@@ -1294,6 +1294,7 @@ function createThinkingPanel() {
   }, 4500);
   activeThinkingTimers.add(timer);
   const finish = next => {
+    if (["completed", "cancelled", "failed", "streaming"].includes(phase)) return;
     activeThinkingTimers.delete(timer);
     clearTimeout(timer);
     phase = next;
@@ -1928,16 +1929,21 @@ async function runInlineEditGeneration(messageId, editedContent) {
     if (rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = 0;
+      if (!answer.article.isConnected || !editGenerating) return;
+      answer.thinking?.complete();
       answer.text.classList.add("is-streaming");
       if (window.renderMarkdownIncremental) window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
       else answer.text.textContent = pending;
       handleAutoScroll();
     });
   };
-  let editRequestId, stoppingEdit = false;
+  let editRequestId, editDeadline, stoppingEdit = false, editGenerating = false;
   state.cancelCurrentGeneration = () => {
     stoppingEdit = true;
-    if (!editRequestId) return;
+    if (!editRequestId) {
+      if (!editDeadline) editDeadline = setTimeout(() => controller.abort(), 3500);
+      return;
+    }
     fetch("/api/chat/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversation_id: chatId, request_id: editRequestId }), keepalive: true }).catch(() => {});
     controller.abort();
   };
@@ -1957,26 +1963,27 @@ async function runInlineEditGeneration(messageId, editedContent) {
       const data = await resp.json().catch(() => ({}));
       throw new Error(rejectEffort(editSelection, data.detail?.code) || "Failed to edit message.");
     }
-    let editGenerating = false;
     const completed = await readStream(
       resp,
       d => {
-        if (!editGenerating && d.trim()) {
-          editGenerating = true;
-          answer.thinking?.update({ phase: "generating", label: "Generating response…", compact: true });
-        }
+        if (stoppingEdit) return;
+        if (d.trim()) editGenerating = true;
         pending += d;
         scheduleRender();
       },
       (_, phase, event) => {
-        if (!editGenerating && phase !== "generating") answer.thinking?.update({phase, reasoning_active:event?.reasoning_active});
+        if (!stoppingEdit && !editGenerating && phase !== "generating" && phase !== "streaming") answer.thinking?.update({phase, reasoning_active:event?.reasoning_active});
       },
       () => {},
       () => { pending = ""; delete answer.text._tfBlockCache; },
       () => {},
       () => {},
       event => {
-        if (event.request_id) editRequestId = event.request_id;
+        if (event.request_id) {
+          editRequestId = event.request_id;
+          answer.article.dataset.generationId = editRequestId;
+          setChatGenState(chatId, {requestId:editRequestId});
+        }
         if (stoppingEdit) state.cancelCurrentGeneration?.();
       }
     );
@@ -1986,15 +1993,17 @@ async function runInlineEditGeneration(messageId, editedContent) {
     answer.thinking?.fail(controller.signal.aborted ? "Response cancelled." : "Edit failed.", controller.signal.aborted ? "cancelled" : "error");
     if (!controller.signal.aborted) status(e.message || "Edit failed.", true);
   } finally {
+    clearTimeout(editDeadline);
     answer.thinking?.destroy();
     if (rafId) cancelAnimationFrame(rafId);
+    if (pending && answer.article.isConnected) window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
     answer?.text?.classList.remove("is-streaming");
     state.cancelCurrentGeneration = null;
     state.generatingChatId = null;
     if (state.controller === controller) state.controller = null;
     setBusy(false, chatId);
     const saved = await api(`/api/chats/${chatId}`).catch(() => null);
-    if (saved && state.selected === chatId) showChat(saved, userScrolledUp);
+    if (saved && state.selected === chatId && !state.controller) showChat(saved, userScrolledUp);
     refresh().catch(() => {});
     status("");
   }
@@ -2051,6 +2060,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
           entry.addArtifactCard(artifact);
         }
       }
+      if (message.generation_id) entry.article.dataset.generationId = message.generation_id;
       const effectiveStats = {
         ...(savedStats || {}),
         truncated: Boolean(savedStats?.truncated || message.generation_status === "truncated" || message.finish_reason === "length"),
@@ -2466,7 +2476,7 @@ function detachRecovery() {
 async function followReply(chatId, requestId, targetId) {
   const controller = new AbortController();
   recovery = controller;
-  const current = () => recovery === controller && state.selected === chatId;
+  const current = () => recovery === controller && state.selected === chatId && !controller.signal.aborted;
   let waiting, frame = 0;
   try {
     const url = "/api/chats/" + encodeURIComponent(chatId) + "/generation/" + encodeURIComponent(requestId);
@@ -2475,12 +2485,13 @@ async function followReply(chatId, requestId, targetId) {
     const last = messages.querySelector("article.message:last-of-type");
     let article = targetId != null
       ? messages.querySelector('.message.assistant[data-message-id="' + CSS.escape(String(targetId)) + '"]')
-      : last?.classList.contains("assistant") ? last : null;
+      : last?.classList.contains("assistant") && last.dataset.generationId === requestId ? last : null;
     if (targetId != null && !article) return;
     if (!article) {
       if (messages.lastElementChild?.classList.contains("msg-actions")) messages.lastElementChild.remove();
       article = addMessage("assistant", "", {render:false}).article;
     }
+    article.dataset.generationId = requestId;
     const text = article.querySelector(".message-text");
     article.querySelector(".msg-actions")?.replaceChildren();
     article.querySelector(".response-wait")?.remove();
@@ -2491,16 +2502,23 @@ async function followReply(chatId, requestId, targetId) {
     let content = "";
     const paint = () => {
       frame = 0;
-      if (!current() || !article.isConnected || !content.trim()) return;
+      if (!current() || !article.isConnected || article.dataset.generationId !== requestId || !content.trim()) return;
       waiting?.destroy();
       text.classList.add("is-streaming");
       window.renderMarkdownIncremental(text, content, txt => copyText(txt));
       handleAutoScroll();
     };
     await readStream(response, delta => {
+      if (!current()) return;
       content += delta;
       if (!frame) frame = requestAnimationFrame(paint);
-    }, (_, phase) => waiting?.update({phase}), null, () => { content = ""; });
+    }, (_, phase, event) => {
+      if (phase !== "generating" && phase !== "streaming") waiting?.update(event);
+    }, null, () => { content = ""; });
+    if (frame) {
+      cancelAnimationFrame(frame);
+      paint();
+    }
   } catch {
     // The state poll reattaches to the same producer or reads its final checkpoint.
   } finally {
@@ -2521,7 +2539,8 @@ async function syncBackendGenerationState() {
     if (owned !== state.controller || selected !== state.selected || state.temporaryChat) return;
     const active = st.request_id && st.chat_id && st.chat_id !== "temporary";
     if (owned) {
-      if (active && st.chat_id === selected && !recovery) void followReply(selected, st.request_id, st.target_message_id);
+      if (active && st.chat_id === selected && !recovery && st.request_id === getChatGenState(selected)?.requestId &&
+          getChatGenState(selected)?.state !== "cancelling") void followReply(selected, st.request_id, st.target_message_id);
       return;
     }
     let changed = false;
@@ -2537,12 +2556,12 @@ async function syncBackendGenerationState() {
     }
     if (active) {
       const existing = getChatGenState(st.chat_id);
-      const phase = st.state === "cancelled" ? "cancelling" : st.state;
+      const phase = st.state === "cancelled" || (existing?.requestId === st.request_id && existing.state === "cancelling") ? "cancelling" : st.state;
       if (existing?.requestId !== st.request_id || existing.state !== phase) {
         setChatGenState(st.chat_id, {state:phase, requestId:st.request_id, remote:true});
         changed = true;
       }
-      if (st.chat_id === selected && !recovery && phase !== "cancelling") void followReply(selected, st.request_id);
+      if (st.chat_id === selected && !recovery && phase !== "cancelling" && existing?.state !== "cancelling") void followReply(selected, st.request_id, st.target_message_id);
     }
     const entry = getSelectedGenState();
     state.busy = Boolean(active);
@@ -3192,19 +3211,25 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
     }
   };
 
-  while (!done) {
-    const { value, done: ended } = await reader.read();
-    if (ended) break;
-    buffer += decoder.decode(value, { stream: true });
-    let index;
-    while ((index = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, index);
-      buffer = buffer.slice(index + 1);
-      handle(line);
+  try {
+    while (!done) {
+      const { value, done: ended } = await reader.read();
+      if (ended) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        handle(line);
+      }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) handle(buffer);
+  } finally {
+    // Release this subscriber only. Cancellation of inference uses the scoped API.
+    reader.cancel?.()?.catch(() => {});
+    reader.releaseLock?.();
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) handle(buffer);
   return done;
 }
 
@@ -3390,7 +3415,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         const prevThinking = targetNode.querySelector(".response-wait, .thinking-panel");
         retryPrevSnapshot = {
           article: targetNode,
-          html: textEl ? textEl.innerHTML : "",
+          nodes: textEl ? [...textEl.childNodes] : [],
           actionsNodes: actionsEl ? [...actionsEl.childNodes] : [],
         };
         targetNode.querySelector(".msg-inline-error")?.remove();
@@ -3460,7 +3485,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
-        if (!answer?.article.isConnected) return;
+        if (!answer?.article.isConnected || !receivingDeltas) return;
+        answer.thinking?.update({phase:"streaming"});
         answer.text.classList.add("is-streaming");
         if (window.renderMarkdownIncremental) {
           window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
@@ -3519,6 +3545,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       return await readStream(
         response,
         delta => {
+          if (stopRequestedByUser || signal.aborted) return;
           if (delta && delta.trim()) {
             lastVisibleDeltaAt = Date.now();
           }
@@ -3526,13 +3553,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             receivingDeltas = true;
             state.generationPhase = "generating";
             state.generationState = "generating";
-            answer.thinking?.update({
-              phase: "generating",
-              label: "Generating response…",
-              skippable: false,
-              skipping: false,
-              compact: true
-            });
+            setChatGenState(generationChatId, {state:"generating", phase:"streaming"});
             syncIndicators();
             status("");
 
@@ -3541,8 +3562,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           scheduleRender();
         },
         (_, phase, ev) => {
-          if (receivingDeltas || generationTerminal || phase === "generating") return;
+          if (receivingDeltas || generationTerminal || phase === "generating" || phase === "streaming") return;
           state.generationPhase = phase || "preparing";
+          setChatGenState(generationChatId, {phase:state.generationPhase});
           answer.thinking?.update({phase: state.generationPhase, reasoning_active: ev?.reasoning_active});
           syncIndicators();
         },
@@ -3550,9 +3572,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           stats = value || {};
         },
         () => {
+          if (stopRequestedByUser) return;
           continueBaseText = "";
           pending = "";
-          delete answer.text._tfBlockCache;
         },
         toolEv => {
           if (!answer) return;
@@ -3581,6 +3603,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             activeRequestId = jobEv.request_id;
             state.activeRequestId = jobEv.request_id;
             setChatGenState(generationChatId, { requestId: activeRequestId, cancelFn: state.cancelCurrentGeneration });
+            if (answer?.article) answer.article.dataset.generationId = activeRequestId;
             if (stopRequestedByUser) {
               clearTimeout(cancelTimeout);
               state.cancelCurrentGeneration?.();
@@ -3610,13 +3633,16 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         if (replay.ok) {
           let received = "";
           await readStream(replay, delta => {
+            if (stopRequestedByUser || signal.aborted) return;
             received += delta;
             if (received.trim()) {
-              answer.thinking?.update({phase:"streaming"});
+              receivingDeltas = true;
               pending = received;
               scheduleRender();
             }
-          }, (_, phase) => answer.thinking?.update({phase}), null, () => { received = ""; });
+          }, (_, phase, event) => {
+            if (!receivingDeltas && !stopRequestedByUser && phase !== "generating" && phase !== "streaming") answer.thinking?.update(event);
+          }, null, () => { received = ""; });
         }
         const saved = await api(path, {signal});
         const final = saved.messages?.find(m => m.generation_id === activeRequestId && m.role === "assistant");
@@ -3643,8 +3669,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (window.renderMarkdown && answer) {
       const selection = window.getSelection();
       const reading = selection && !selection.isCollapsed && answer.text.contains(selection.anchorNode);
-      const render = reading && window.renderMarkdownIncremental ? window.renderMarkdownIncremental : window.renderMarkdown;
+      const render = (reading || answer.text._tfBlockCache) && window.renderMarkdownIncremental
+        ? window.renderMarkdownIncremental : window.renderMarkdown;
       render(answer.text, pending, txt => copyText(txt));
+      if (!reading) answer.text.querySelectorAll(".code-card").forEach(card => card.finishHighlight?.());
       window.ThinkFrameWidgets?.enhanceContainer(answer.text);
     }
     if (!streamCompleted) {
@@ -3677,6 +3705,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       rafId = 0;
     }
     answer?.text?.classList.remove("is-streaming");
+    if (pending && answer?.article.isConnected) {
+      window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
+    }
     if (liveArtifactCard && !streamedArtifacts.length) {
       liveArtifactCard.update({
         state: "failed",
@@ -3709,7 +3740,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (reqKind === "retry" && retryPrevSnapshot && !pending) {
       // Restore previous successful response if regeneration failed before producing output
       if (retryPrevSnapshot.article && answer?.text) {
-        answer.text.innerHTML = retryPrevSnapshot.html;
+        answer.text.replaceChildren(...retryPrevSnapshot.nodes);
         if (answer.actions && retryPrevSnapshot.actionsNodes.length) {
           answer.actions.replaceChildren(...retryPrevSnapshot.actionsNodes);
         }
@@ -3824,7 +3855,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         }
       }
     } else if (!sent && retry && retryPrevSnapshot && generationChatId === state.selected) {
-      if (answer?.text) answer.text.innerHTML = retryPrevSnapshot.html;
+      if (answer?.text) answer.text.replaceChildren(...retryPrevSnapshot.nodes);
       answer?.actions?.replaceChildren(...retryPrevSnapshot.actionsNodes);
       const saved = await api("/api/chats/" + encodeURIComponent(generationChatId)).catch(() => null);
       if (saved && state.selected === generationChatId) showChat(saved, true);
@@ -3999,6 +4030,7 @@ $("stop").addEventListener("click", () => {
     updateControls();
   }
   status("Stopping generation…", "warning");
+  if (recovery) detachRecovery();
   if (activeGen?.cancelFn) {
     activeGen.cancelFn();
   } else if (!activeGen?.remote && state.generatingChatId === targetChatId && state.cancelCurrentGeneration) {
@@ -4030,7 +4062,7 @@ $("stop").addEventListener("click", () => {
         }
         if (targetChatId && state.selected === targetChatId) {
           const saved = await api(`/api/chats/${encodeURIComponent(targetChatId)}`).catch(() => null);
-          if (saved) showChat(saved, true, false);
+          if (saved && state.selected === targetChatId && !state.controller) showChat(saved, true, false);
         }
         status("");
       }
