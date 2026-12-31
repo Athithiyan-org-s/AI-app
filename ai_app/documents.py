@@ -292,6 +292,11 @@ class KnowledgeManager:
     def add_memory(self, content: str, category: str = "general", project_id: str | None = None) -> dict[str, Any]:
         mem_id = uuid.uuid4().hex
         with self.db.session() as sess:
+            content = content.strip()
+            rows = sess.query(MemoryItem).filter(MemoryItem.project_id == project_id, MemoryItem.approved.is_(True))
+            for item in rows:
+                if " ".join(item.content.casefold().split()) == " ".join(content.casefold().split()):
+                    return {"id": item.id, "category": item.category, "content": item.content, "project_id": project_id}
             sess.add(MemoryItem(
                 id=mem_id,
                 project_id=project_id,
@@ -308,11 +313,37 @@ class KnowledgeManager:
             self.embedder.trigger_backfill()
         return {"id": mem_id, "category": category, "content": content, "project_id": project_id}
 
-    def delete_memory(self, memory_id: str) -> bool:
+    @staticmethod
+    def safe_memory(content: str) -> bool:
+        return bool(content.strip()) and not re.search(
+            r"(?i)\b(password|passcode|secret|api[ _-]?key|access token|credit card|ssn|private key)\b|(?:\d[ -]?){13,19}", content)
+
+    def memory_command(self, prompt: str, project_id: str | None) -> str | None:
+        match = re.fullmatch(r"(?:please\s+)?(remember|forget)(?:\s+that)?[: ]+([^\n?]{3,500})", prompt.strip(), re.I)
+        if not match:
+            return None
+        action, value = match.groups()
+        value = value.strip().rstrip(".")
+        if action.lower() == "remember":
+            if not self.safe_memory(value):
+                return "Nothing saved. Keep credentials and sensitive identifiers out of memory."
+            category = "preference" if re.match(r"i (prefer|like|want)\b", value, re.I) else "general"
+            self.add_memory(value, category, project_id)
+            return "Saved to memory. You can remove it in memory settings."
+        with self.db.session() as sess:
+            rows = sess.query(MemoryItem).filter(MemoryItem.project_id == project_id)
+            ids = [m.id for m in rows if m.content.strip().rstrip(".").casefold() == value.casefold()]
+        if len(ids) == 1 and self.delete_memory(ids[0], project_id):
+            return "Removed the matching memory."
+        return "No unique exact match found. Choose the memory to remove in settings."
+
+    def delete_memory(self, memory_id: str, project_id: str | None = None) -> bool:
         with self.db.session() as sess:
             row = sess.get(MemoryItem, memory_id)
-            if not row:
+            if not row or row.project_id != project_id:
                 return False
+            if not self.db.is_postgres:
+                sess.execute(text("DELETE FROM fts_memories WHERE memory_id = :mid"), {"mid": memory_id})
             sess.delete(row)
             return True
 
@@ -342,7 +373,7 @@ class KnowledgeManager:
                         "AND COALESCE(c.classification, 'user') = 'user' "
                         "AND COALESCE(c.archived, false) = false "
                         "AND m.chat_id != :ex_cid "
-                        "AND (:pid IS NULL OR c.project_id = :pid OR c.project_id IS NULL) "
+                        "AND c.project_id IS NOT DISTINCT FROM CAST(:pid AS varchar) "
                         "AND 1 - (m.embedding <=> CAST(:v AS vector)) >= 0.42 "
                         "ORDER BY m.embedding <=> CAST(:v AS vector) LIMIT :lim"
                     ),
@@ -366,8 +397,7 @@ class KnowledgeManager:
         if not (query or "").strip():
             with self.db.session() as sess:
                 q = sess.query(MemoryItem)
-                if project_id:
-                    q = q.filter(MemoryItem.project_id == project_id)
+                q = q.filter(MemoryItem.project_id == project_id)
                 rows = q.order_by(MemoryItem.updated_at.desc()).limit(limit).all()
                 return [{"id": r.id, "category": r.category, "content": r.content, "project_id": r.project_id} for r in rows]
         return self.retrieve_relevant_memories(query, project_id=project_id, limit=limit)

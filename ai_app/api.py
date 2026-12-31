@@ -155,7 +155,8 @@ def validate_role_alternation(messages: list[dict]) -> list[dict]:
 
         if role == "user":
             if last_role == "user":
-                continue  # skip consecutive user messages
+                valid[-1]["content"] += "\n\n" + content
+                continue
             valid.append({"role": "user", "content": content})
             last_role = "user"
             continue
@@ -269,6 +270,7 @@ class ChatMessageReq(BaseModel):
     attached_resources: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
     idempotency_key: str | None = None
+    temporary_history: list[dict[str, str]] = Field(default_factory=list, max_length=16)
 
 
 class RetryReq(BaseModel):
@@ -385,7 +387,7 @@ class GitHubTokenReq(BaseModel):
 class ToolExecReq(BaseModel):
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
-    allow_write: bool = True
+    allow_write: bool = False
     allow_git_write: bool = False
 
 
@@ -990,8 +992,20 @@ def delete_chat(chat_id: str) -> dict[str, Any]:
 
 @app.post("/api/chat")
 def chat_stream(req: ChatMessageReq):
+    if req.temporary:
+        if req.image_paths or req.uploaded_files or req.uploaded_file or req.autonomous or req.attached_resources:
+            raise HTTPException(400, "Temporary chats support text only.")
+        if not req.message.strip() or sum(len(m.get("content", "")) for m in req.temporary_history) > 64000:
+            raise HTTPException(400, "Invalid temporary context.")
+        turns = [{"role": m["role"], "content": m["content"]} for m in req.temporary_history
+                 if m.get("role") in ("user", "assistant") and m.get("content")]
+        turns.append({"role": "user", "content": req.message})
+        req.use_memory = req.use_web_search = False
+        return _build_generation_response(chat_id="temporary", prompt=req.message, raw_history=turns, req=req)
     saved_attachments: list[dict[str, Any]] = []
     resolved_image_paths = list(req.image_paths or [])
+    if any(not Path(p).resolve().is_relative_to(CONFIG.uploads_dir.resolve()) for p in resolved_image_paths):
+        raise HTTPException(400, "Use uploaded images only.")
     raw_uploads: list[dict[str, Any]] = []
     if isinstance(getattr(req, "uploaded_file", None), dict):
         raw_uploads.append(req.uploaded_file)
@@ -1190,7 +1204,7 @@ def _build_generation_response(
 ):
     req_t0 = time.perf_counter()
     image_paths = getattr(req, "image_paths", []) or []
-    effective_project_id = getattr(req, "project_id", None) or project_id
+    effective_project_id = None if getattr(req, "temporary", False) else project_id
     route = classify_request(
         prompt,
         has_images=bool(image_paths),
@@ -1209,6 +1223,12 @@ def _build_generation_response(
     if getattr(req, "skip_thinking", False):
         route.reasoning_effort = "fast"
         route.max_tokens = min(route.max_tokens, 768)
+
+    if route.model_role != "vision" and not route.is_pure_arithmetic:
+        if getattr(req, "skip_thinking", False) or effort_override == "low":
+            route.model_role = "ministral-instruct"
+        elif effort_override in ("high", "extra_high"):
+            route.model_role = "ministral-reasoning"
 
     def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
         enriched_stats = dict(stats_obj or {})
@@ -1266,6 +1286,17 @@ def _build_generation_response(
         def emit(obj: dict[str, Any]) -> str:
             return json.dumps(obj, ensure_ascii=False) + "\n"
 
+        if getattr(req, "temporary", False) and (route.needs_image_gen or route.needs_dev_agent):
+            yield emit({"type": "error", "message": "Temporary chats support text conversation only."})
+            return
+        if mode == "chat" and getattr(req, "use_memory", True) and not req.temporary:
+            result = knowledge.memory_command(prompt, effective_project_id)
+            if result:
+                saved = _save_final(result, "memory", {"finish_reason": "stop"})
+                yield emit({"type": "delta", "text": result})
+                yield emit({"type": "done", **saved})
+                return
+
         # Handle direct image generation
         if mode == "chat" and route.needs_image_gen:
             yield emit({"type": "status", "phase": "generating", "text": "Generating response…", "route": route.to_dict()})
@@ -1286,7 +1317,10 @@ def _build_generation_response(
             yield emit({"type": "status", "phase": "analyzing_image", "text": "Reading image…", "route": route.to_dict()})
             if not engine.telemetry.mmproj_path:
                 mmproj = hf_manager.find_mmproj_gguf()
-                model_path = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
+                model_path = hf_manager.find_primary_instruct_gguf()
+                if not mmproj or not model_path:
+                    yield emit({"type": "error", "message": "Approved vision model and projector required."})
+                    return
                 if mmproj and model_path and mmproj.exists() and model_path.exists():
                     try:
                         engine.start(
@@ -1359,14 +1393,16 @@ def _build_generation_response(
             return
 
         # Autonomous software dev mode (only when explicitly requested or targeting local repo)
-        if mode == "chat" and (getattr(req, "autonomous", False) or route.needs_dev_agent):
+        if mode == "chat" and getattr(req, "autonomous", False) and not req.temporary:
             if engine.is_running():
                 yield emit({"type": "status", "phase": "thinking", "text": "Thinking…", "route": route.to_dict()})
                 parts: list[str] = []
-                for ev in dev_agent.run_agent_turn(prompt):
+                for ev in dev_agent.run_agent_turn(prompt, allow_write=False):
                     if ev["type"] == "delta":
                         parts.append(ev["text"])
                     yield emit(ev)
+                    if ev["type"] in ("error", "cancelled"):
+                        return
                 full = "".join(parts)
                 saved_info = _save_final(full, engine.telemetry.active_model, {}) if full else {}
                 yield emit({"type": "done", **saved_info})
@@ -1403,8 +1439,12 @@ def _build_generation_response(
                 desired_path = hf_manager.find_reasoning_gguf()
             elif route.model_role == "ministral-instruct":
                 desired_path = hf_manager.find_primary_instruct_gguf()
+            if route.model_role.startswith("ministral-") and not desired_path:
+                yield emit({"type": "error", "code": "model_unavailable", "message": "Requested model is unavailable. Check local model settings."})
+                return
             if desired_path and desired_path.exists() and desired_path.name != engine.telemetry.active_model:
                 yield emit({"type": "status", "phase": "loading", "text": f"Switching to {desired_path.stem}…"})
+                previous = engine.telemetry.to_dict()
                 rec = optimizer.recommend_defaults(model_size_mb=int(desired_path.stat().st_size / (1024 * 1024)))
                 try:
                     engine.start(
@@ -1417,7 +1457,15 @@ def _build_generation_response(
                         kv_type=str(rec.get("kv_type", "q8_0")),
                     )
                 except Exception:
-                    pass
+                    if previous.get("model_path") and not engine.is_running():
+                        try:
+                            engine.start(Path(previous["model_path"]), ctx_size=previous["context_length"],
+                                         mmproj_path=Path(previous["mmproj_path"]) if previous.get("mmproj_path") else None,
+                                         n_gpu_layers=previous["gpu_layers_loaded"], kv_type=previous["kv_type"])
+                        except Exception:
+                            logging.warning("Model rollback unavailable")
+                    yield emit({"type": "error", "code": "model_unavailable", "message": "Model switch failed. Select an available model in settings."})
+                    return
 
         # Prepare separated context sources within token budget
         ctx_t0 = time.perf_counter()
@@ -1482,12 +1530,16 @@ def _build_generation_response(
                 mem_context = ""
 
         doc_context = ""
-        if not is_simple_social and (effective_project_id or "document_analysis" in route.intents):
+        if not getattr(req, "temporary", False) and not is_simple_social and (effective_project_id or "document_analysis" in route.intents):
             try:
-                doc_hits = knowledge.search_documents(prompt, limit=3, project_id=effective_project_id)
+                query = prompt
+                if "follow_up" in route.intents:
+                    prior = next((m["content"] for m in reversed(raw_history[:-1]) if m["role"] == "user"), "")
+                    query = prior[:400] + " " + prompt
+                doc_hits = knowledge.search_documents(query, limit=3, project_id=effective_project_id)
                 if doc_hits:
                     doc_context = "[Relevant uploaded document excerpts]:\n" + "\n".join(
-                        f"- ({d['filename']}): {d['content'][:600]}" for d in doc_hits
+                        f"- [{d['filename']}, chunk {d['chunk_id']}] {d['content'][:600]}" for d in doc_hits
                     )
             except Exception:
                 doc_context = ""
@@ -1496,7 +1548,7 @@ def _build_generation_response(
         attached_res = getattr(req, "attached_resources", []) or []
         if attached_res:
             connector_context = connector_registry.build_attached_context(attached_res)
-        auto_provs = [] if is_simple_social else connector_registry.select_connectors_for_prompt(prompt, attached_res)
+        auto_provs = [] if is_simple_social or getattr(req, "temporary", False) else connector_registry.select_connectors_for_prompt(prompt, attached_res)
         if auto_provs:
             conn_notes = [
                 f"{p}: {'connected' if connector_registry.get(p) and connector_registry.get(p).is_connected() else 'not connected'}"
@@ -1504,7 +1556,7 @@ def _build_generation_response(
             ]
             connector_context += ("\n" if connector_context else "") + "[Auto-selected connectors]: " + ", ".join(conn_notes)
 
-        matched_skills = [] if is_simple_social else plugins_mgr.select_skills_for_prompt(prompt)
+        matched_skills = [] if is_simple_social or getattr(req, "temporary", False) else plugins_mgr.select_skills_for_prompt(prompt)
         skill_context = ""
         if matched_skills:
             skill_parts = [
@@ -1526,6 +1578,8 @@ def _build_generation_response(
             memory_context=mem_context,
             reasoning_effort=route.reasoning_effort,
         )
+        if doc_context or web_context:
+            sys_msg += "\nAttribute claims to the supplied filename and chunk or exact source URL. Say when evidence is insufficient."
         if getattr(req, "custom_instructions", None):
             sys_msg += f"\n\nUSER PREFERENCES (lower priority than explicit instructions in the current request):\n- Custom instructions: {req.custom_instructions[:1200]}"
         if getattr(req, "response_length", None) in ("concise", "detailed") and not route.constraints.get("concise") and not route.constraints.get("detailed"):
@@ -1554,6 +1608,11 @@ def _build_generation_response(
             llama_url=engine.base_url,
             max_supported_ctx=max_ctx,
         )
+        remaining = ctx_budget.context_limit - ctx_budget.used_input_tokens - 64
+        if remaining < 64:
+            yield emit({"type": "error", "code": "context_limit", "message": "The latest request exceeds the available context. Shorten it or split the attachment."})
+            return
+        response_budget = min(response_budget, remaining)
         context_prep_ms = round((time.perf_counter() - ctx_t0) * 1000, 1)
         engine.telemetry.last_context_prep_ms = context_prep_ms
         engine.telemetry.last_intent = route.primary_intent
@@ -1808,19 +1867,20 @@ def _build_generation_response(
                         allowed_context_text=allowed_context_text,
                         intents=route.intents,
                     )
-                    record_intelligence_run(
-                        db,
-                        chat_id=chat_id,
-                        category=route.category,
-                        primary_intent=route.primary_intent,
-                        model_role="reasoning" if route.model_role == "ministral-reasoning" else "instruct",
-                        subtasks_count=max(1, len(task_plan.subtasks)),
-                        tools_used=[t for t in ("math" if math_context else "", "logic" if logic_context else "", "web" if web_context else "") if t],
-                        validation_ok=bool(final_q.get("ok", True)),
-                        issues=final_q.get("issues", []),
-                        correction_attempts=retry_count,
-                        duration_ms=int(total_ms),
-                    )
+                    if not getattr(req, "temporary", False):
+                        record_intelligence_run(
+                            db,
+                            chat_id=chat_id,
+                            category=route.category,
+                            primary_intent=route.primary_intent,
+                            model_role="reasoning" if route.model_role == "ministral-reasoning" else "instruct",
+                            subtasks_count=max(1, len(task_plan.subtasks)),
+                            tools_used=[t for t in ("math" if math_context else "", "logic" if logic_context else "", "web" if web_context else "") if t],
+                            validation_ok=bool(final_q.get("ok", True)),
+                            issues=final_q.get("issues", []),
+                            correction_attempts=retry_count,
+                            duration_ms=int(total_ms),
+                        )
                     enriched_stats = {
                         **last_stats,
                         "context_prep_ms": context_prep_ms,
@@ -2234,12 +2294,11 @@ def live_diagnostics() -> dict[str, Any]:
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
     inv = hf_manager.list_inventory()
-    gguf_names = [m["name"] for m in inv if m["name"].endswith(".gguf") and "mmproj" not in m["name"].lower()]
-    if not gguf_names and engine.telemetry.active_model:
-        gguf_names = [engine.telemetry.active_model]
+    gguf_names = [p.name for p in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()) if p]
     return {
         "models": gguf_names,
         "chat_models": gguf_names,
+        "temporary_text": True,
         "loaded_models": [engine.telemetry.active_model] if engine.is_running() else [],
         "tunnel_status": "online" if (engine.is_running() or gguf_names) else "offline",
         "inventory": inv,
@@ -2252,8 +2311,7 @@ def list_models() -> dict[str, Any]:
 
 @app.post("/api/hf/download")
 def hf_download(req: HFDownloadReq) -> dict[str, Any]:
-    p = hf_manager.download_file(req.repo_id, req.filename, req.category, req.revision)
-    return {"ok": True, "path": str(p)}
+    raise HTTPException(403, "Model downloads require separate owner authorization.")
 
 
 @app.post("/api/engine/start")
@@ -2270,7 +2328,9 @@ def engine_start(req: EngineStartReq) -> dict[str, Any]:
         mpath = hf_manager.find_primary_instruct_gguf()
     if not mpath:
         raise HTTPException(status_code=404, detail="No GGUF model found.")
-    mmproj = Path(req.mmproj_path) if req.mmproj_path else (None if req.model_name else hf_manager.find_mmproj_gguf())
+    if mpath not in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()):
+        raise HTTPException(403, "Select a registered Hugging Face model.")
+    mmproj = Path(req.mmproj_path) if req.mmproj_path else (None if req.model_name or mpath != hf_manager.find_primary_instruct_gguf() else hf_manager.find_mmproj_gguf())
     return engine.start(
         mpath,
         mmproj_path=mmproj,
@@ -2613,6 +2673,8 @@ def search_documents(q: str) -> list[dict[str, Any]]:
 
 @app.post("/api/memories")
 def add_memory(req: MemoryReq) -> dict[str, Any]:
+    if not knowledge.safe_memory(req.content):
+        raise HTTPException(400, "Do not store credentials or sensitive identifiers.")
     return knowledge.add_memory(req.content, req.category, req.project_id)
 
 
@@ -2622,19 +2684,17 @@ def search_memories(q: str = "", project_id: str | None = None) -> list[dict[str
 
 
 @app.delete("/api/memories/{memory_id}")
-def delete_memory(memory_id: str) -> dict[str, Any]:
-    with db.session() as sess:
-        m = sess.get(MemoryItem, memory_id)
-        if not m:
-            raise HTTPException(status_code=404, detail="Memory not found")
-        sess.delete(m)
+def delete_memory(memory_id: str, project_id: str | None = None) -> dict[str, Any]:
+    if not knowledge.delete_memory(memory_id, project_id):
+        raise HTTPException(404, "Memory not found")
     return {"deleted": True, "id": memory_id}
 
 
 @app.delete("/api/memories")
-def clear_memories() -> dict[str, Any]:
+def clear_memories(project_id: str | None = None) -> dict[str, Any]:
     with db.session() as sess:
-        count = sess.query(MemoryItem).delete()
+        ids = [m.id for m in sess.query(MemoryItem).filter(MemoryItem.project_id == project_id)]
+    count = sum(knowledge.delete_memory(mid, project_id) for mid in ids)
     return {"cleared": count}
 
 

@@ -108,9 +108,8 @@ function displayChatTitle(title) {
 }
 
 function formatModelName(raw) {
-  if (!raw) return "TFM-8B";
-  if (/^tfm-8b(?::latest)?$/i.test(raw)) return "TFM-8B";
-  return raw.replace(/:latest$/i, "");
+  if (!raw || /\.gguf$|^tfm-/i.test(raw)) return /reasoning/i.test(raw || "") ? "TFA 1.1 ? Reasoning" : "TFA 1.1";
+  return raw;
 }
 
 function mergeContinuationText(base, addition) {
@@ -2392,6 +2391,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
 }
 
 function saveCurrentDraft() {
+  if (state.temporaryChat) return;
   const key = state.selected || "__new__";
   if (input.value) state.drafts.set(key, input.value);
   else state.drafts.delete(key);
@@ -2425,6 +2425,7 @@ async function selectChat(id, opts = {}) {
   try {
     const chat = await api("/api/chats/" + id);
     if (loadId !== state.loadId) return;
+    resetTemporaryChat();
     state.selected = id;
     state.fork = null;
     clearAttachment();
@@ -2453,6 +2454,7 @@ function newChat(force = false, opts = {}) {
   const { skipPush = false, replaceUrl = false } = opts;
   closePluginsPage({ skipPush: true });
   saveCurrentDraft();
+  resetTemporaryChat();
   clearAllThinkingTimers();
   state.loadId++;
   state.selected = null;
@@ -3062,6 +3064,7 @@ async function loadModels() {
     const data = await api("/api/models");
     if (state.busy) return;
 
+    state.temporarySupported = data.temporary_text === true;
     state.models = data.models || [];
     state.chatModels = data.chat_models || state.models;
     state.embeddingModels = data.embedding_models || [];
@@ -3311,6 +3314,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   if (isCurrentChatGenerating() || !state.online || !state.chatModels.length || state.modelLoading || (retry && !state.selected)) return;
 
   // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
+  const temporary = Boolean(state.temporaryChat);
+  if (temporary && (uploadedFile || state.attachedResources.length)) {
+    status("Temporary chats support text only.", true);
+    return;
+  }
   const generationEffort = THINKING_EFFORTS[state.thinkingEffort].value;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
@@ -3410,7 +3418,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   };
 
   try {
-    if (!state.selected) {
+    if (!state.selected && !temporary) {
       state.selected = (await api("/api/chats", json("POST", state.fork ? { fork: state.fork } : {}))).id;
       state.fork = null;
       generationChatId = state.selected;
@@ -3534,7 +3542,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     const runStreamAttempt = async (reqType, useSkipThinking) => {
       const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : undefined;
       const payload = {
-        chat_id: state.selected,
+        chat_id: temporary ? "temporary" : generationChatId,
+        temporary_history: temporary ? state.temporaryTurns.slice(-8) : [],
         model: $("model").value,
         temporary: Boolean(state.temporaryChat),
         custom_instructions: $("pref-instructions")?.value?.trim() || null,
@@ -3858,7 +3867,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     answer?.thinking?.destroy();
     let historyWarning = "";
 
-    if (state.selected && state.selected === generationChatId && !state.deletedChatIds.has(state.selected) && sent) {
+    if (temporary && state.temporaryChat && pending && answer?.article.isConnected) {
+      if (streamCompleted) state.temporaryTurns = [...state.temporaryTurns, {role:"user", content:message}, {role:"assistant", content:pending}].slice(-8);
+      attachAssistantToolbar(answer, pending, { stats });
+    } else if (!temporary && state.selected && state.selected === generationChatId && !state.deletedChatIds.has(state.selected) && sent) {
       try {
         // Capture scroll position before refreshing chat
         const shouldPreserveScroll = userScrolledUp;
@@ -5580,8 +5592,19 @@ $("plus-deep-research")?.addEventListener("click", () => {
   });
 })();
 
+function resetTemporaryChat() {
+  state.temporaryTurns = [];
+  state.temporaryChat = false;
+  $("temp-chat-btn")?.setAttribute("aria-pressed", "false");
+  if ($("temp-chat-badge")) $("temp-chat-badge").hidden = true;
+}
+
 $("temp-chat-btn")?.addEventListener("click", () => {
-  state.temporaryChat = !state.temporaryChat;
+  if (state.busy) return;
+  if (!state.temporarySupported) { status("Temporary chat requires the updated local server.", true); return; }
+  const enable = !state.temporaryChat;
+  newChat(true);
+  state.temporaryChat = enable;
   $("temp-chat-btn").setAttribute("aria-pressed", String(state.temporaryChat));
   const badge = $("temp-chat-badge");
   if (badge) badge.hidden = !state.temporaryChat;

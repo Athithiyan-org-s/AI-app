@@ -174,11 +174,16 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         constraints["word_count"] = int(m_words.group(1))
 
     m_lang = re.search(r"\bin\s+(tamil|english|spanish|french|german|hindi|tanglish)\b", low)
-    if m_lang:
+    if re.search(r"\b(?:tanglish|thanglish)\b", low):
+        constraints["target_language"] = "Tanglish"
+    elif m_lang:
         constraints["target_language"] = m_lang.group(1).capitalize()
     elif re.search(r"[\u0B80-\u0BFF]", text):
         constraints["target_language"] = "Tamil"
 
+    audience = re.search(r"\b(?:for|to) (?:a |an )?(beginners?|children|kids|students?|experts?|executives?|developers?)\b", low)
+    if audience:
+        constraints["audience"] = audience.group(1)
     if _CONCISE_RE.search(low):
         constraints["concise"] = True
     elif _DETAILED_RE.search(low):
@@ -282,7 +287,9 @@ def classify_request(
     needs_planning = bool(_PLANNING_RE.search(text))
     needs_doc = has_documents or bool(_DOC_ANALYSIS_RE.search(text))
     needs_troubleshoot = bool(_TROUBLESHOOT_RE.search(text))
-    is_followup = bool(_FOLLOWUP_RE.match(text)) or (has_history and len(text.split()) <= 10)
+    topic_change = bool(re.match(r"^(?:new topic|unrelated question|switch topics|start over)\b", low))
+    is_followup = has_history and not topic_change and bool(_FOLLOWUP_RE.match(text) or re.search(
+        r"^(?:next|continue|update|revise|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
 
     if needs_prompt_gen:
         intents.append("prompt_generation")
@@ -346,7 +353,11 @@ def classify_request(
             r.max_tokens = multi_floor
             if r.reasoning_effort == "fast":
                 r.reasoning_effort = "standard"
-        r.context_strategy = ctx_strat
+        if (needs_debug and len(text) > 600 or len(subtasks) >= 3 and needs_math) and not r.is_pure_arithmetic:
+            r.model_role = "ministral-reasoning"
+            r.reasoning_effort = "deep"
+            r.max_tokens = max(1536, r.max_tokens)
+        r.context_strategy = "topic_change" if topic_change else ctx_strat
         r.context_relevance = ctx_rel
         return r
 

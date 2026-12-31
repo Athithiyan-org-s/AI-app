@@ -122,16 +122,21 @@ class AutonomousDevAgent:
             t = sess.get(AgentTask, task_id)
             if not t:
                 return None
-            if t.status in ("paused", "failed", "running"):
+            if t.status in ("paused", "failed"):
                 t.status = "pending"
                 t.updated_at = utc_now()
         return self.get_task(task_id)
 
-    def start_task_background(self, task_id: str, max_steps: int = 8, allow_write: bool = True) -> dict[str, Any]:
+    def start_task_background(self, task_id: str, max_steps: int = 8, allow_write: bool = False) -> dict[str, Any]:
         """Run an AgentTask asynchronously in a background daemon thread with checkpoints."""
         t_info = self.get_task(task_id)
         if not t_info:
             raise ValueError(f"Task not found: {task_id}")
+
+        with self.db.session() as sess:
+            claimed = sess.query(AgentTask).filter(AgentTask.id == task_id, AgentTask.status == "pending").update({"status": "running"})
+            if not claimed:
+                return {"started": False, "task_id": task_id}
 
         def _worker() -> None:
             try:
@@ -195,7 +200,7 @@ class AutonomousDevAgent:
         *,
         task_id: str | None = None,
         max_steps: int = 6,
-        allow_write: bool = True,
+        allow_write: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Execute a structured ReAct/tool-calling autonomous development turn."""
         if not task_id:
@@ -222,6 +227,8 @@ class AutonomousDevAgent:
         dev_tool_names = {"list_files", "read_file", "search_code", "find_symbol", "create_file", "apply_patch", "run_tests", "inspect_git_status", "inspect_git_diff", "analyze_ci_failure"}
         if any(p in goal.lower() for p in ("github", "google drive", "drive", "figma", "vercel", "gitlab", "notion", "connector", "workflow")):
             dev_tool_names.update({"connector_execute", "connector_workflow"})
+        if not allow_write:
+            dev_tool_names -= {"create_file", "apply_patch", "run_tests", "connector_execute", "connector_workflow"}
         schemas = [s for s in self.tools.list_schemas() if s["name"] in dev_tool_names]
         _required_map = {
             "list_files": [],
@@ -256,6 +263,8 @@ class AutonomousDevAgent:
             "Always use the provided tools (`create_file`, `apply_patch`, `read_file`, `run_tests`) to inspect, write, and test real files.\n"
             "Do not just output code in text — call `create_file` for each file and `run_tests` to verify. Do not overwrite existing test files unless asked."
         )
+        if not allow_write:
+            system_prompt = "Inspect using read-only tools. Explain proposed changes. Do not claim files changed or commands ran."
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": goal},
