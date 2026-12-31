@@ -1,0 +1,5 @@
+# ThinkFrame AI local development
+
+Work only in the actual Windows checkout at `D:\project\New folder` on main using Windows PowerShell 5.1 and `E:\ThinkFrame-AI\venv\Scripts\python.exe`. Before editing run Get-Location, [System.Environment]::OSVersion, $PSVersionTable.PSVersion, git rev-parse --show-toplevel, git branch --show-current, git log -1 --oneline, git status --short and git remote -v. Stop and report any workspace mismatch. Never substitute a cloud environment, clone or worktree.
+
+Preserve user data, conversations, configuration, authentication, models, existing functionality and unrelated edits. Inspect existing implementations before adding executable source. Avoid duplication, paid services and unnecessary architecture changes. Keep the dedicated ai_app.startup_check launcher. Verify relevant changes locally against 127.0.0.1:8000 where applicable. Keep token use focused and continue through intermediate reports. Make incremental reversible commits, never force-push or use destructive Git operations.
