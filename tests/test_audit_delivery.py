@@ -53,3 +53,30 @@ def test_revision_keeps_user_language_and_plain_vocabulary():
     fresh = classify_request("New topic: weather", has_history=True)
     adapt_delivery(fresh, "New topic: weather", history)
     assert "target_language" not in fresh.constraints
+
+
+@pytest.mark.parametrize("prompt", [
+    "Help me write and understand a Python function",
+    "Teach me how to write a JavaScript function",
+])
+def test_example_before_requirements(prompt):
+    route = classify_request(prompt)
+    adapt_delivery(route, prompt, [])
+    assert route.constraints["example_first"]
+    assert "parameters and return value" in build_system_prompt(constraints=route.constraints)
+    for reply in ("What should the function do?", "Please specify inputs and expected outputs."):
+        quality = validate_response_quality(prompt, reply, constraints=route.constraints, intents=route.intents)
+        assert quality["retryable"] and "missing_worked_example" in quality["issues"]
+    sample = ("def double(x):\n    return x * 2\nprint(double(3))" if "Python" in prompt
+              else "function double(x) { return x * 2; }\nconsole.log(double(3));")
+    reply = f"```{prompt.split()[-2].lower()}\n{sample}\n```\nThe parameter x is doubled. The call returns 6."
+    assert "missing_worked_example" not in validate_response_quality(
+        prompt, reply, constraints=route.constraints)["issues"]
+
+
+@pytest.mark.parametrize("suffix", ["without code", "hints only", "ask me questions first"])
+def test_teaching_respects_explicit_limits(suffix):
+    prompt = "Help me understand a Python function, " + suffix
+    route = classify_request(prompt)
+    adapt_delivery(route, prompt, [])
+    assert not route.constraints.get("example_first")

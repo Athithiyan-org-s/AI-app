@@ -1731,6 +1731,8 @@ def _build_generation_response(
             check_opening = (language in ("Tamil", "Tanglish") and not guard and not continue_base
                              and not defer_display and not route.constraints.get("only_code")
                              and route.category != "coding_assistance")
+            check_example = (route.constraints.get("example_first") and not guard
+                             and not continue_base and not defer_display and not check_opening)
             opening = ""
             prefix = ContinuationPrefix(continue_base)
             think_filter = StreamingThinkFilter()
@@ -1768,6 +1770,15 @@ def _build_generation_response(
                     clean_delta = prefix.feed(think_filter.feed(ev["text"]))
                     if guard:
                         clean_delta = guard.feed(clean_delta)
+                    if check_example and clean_delta:
+                        # Release code immediately. Only defer a likely questionnaire for
+                        # the existing single repair pass before any text becomes visible.
+                        opening += clean_delta
+                        if "```" not in opening and "~~~" not in opening:
+                            if len(opening) < 160:
+                                continue
+                            defer_display = "?" in opening
+                        clean_delta, opening, check_example = opening, "", False
                     if check_opening and clean_delta:
                         opening += clean_delta
                         if not language_signal(language, opening):
@@ -1813,7 +1824,7 @@ def _build_generation_response(
             tail_rem = prefix.feed(think_filter.flush(), final=True)
             if opening:
                 tail_rem = opening + tail_rem
-                defer_display = not language_signal(language, tail_rem)
+                defer_display = bool(check_example) or not language_signal(language, tail_rem)
             if guard:
                 tail_rem = guard.feed(tail_rem, final=True)
             if tail_rem:

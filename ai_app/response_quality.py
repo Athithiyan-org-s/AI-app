@@ -79,6 +79,15 @@ def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
     if re.search(r"\b(?:web ?(?:site|page|app)|html5?|landing page|browser.based|front.end)\b", text) and not re.search(
             r"\b(?:react|angular|vue|svelte|next|typescript|framework|django|flask|wordpress|tailwind|bootstrap|backend|full.stack)\b", text):
         c["simple_web"] = True
+    if (
+        "code_generation" in route.intents
+        and not {"code_review", "code_debugging", "application_development"}.intersection(route.intents)
+        and not (c.get("deliverable") or c.get("plain_output") or revision or is_incomplete_prompt(prompt))
+        and re.search(r"\b(?:help me|understand|learn|teach|show me|example|beginner|how (?:do|can|to)|walk me through|demonstrate)\b", text)
+        and re.search(r"\b(?:functions?|methods?|scripts?|programs?|classes|class|loops?|code|examples?|write|implement)\b", text)
+        and not re.search(r"\x60{3}|~{3}|\b(?:no|without|avoid|don't|do not|skip)\b.{0,40}\b(?:code|examples?|implement\w*)\b|\b(?:conceptual|theory|questions?|explanation|hints?) only\b|ask\b.*\bfirst\b", text)
+    ):
+        c["example_first"] = True
     if professional_draft(prompt, c) or (revision and any(
         professional_draft(m["content"], {}) for m in history[-8:] if m["role"] == "user"
     )):
@@ -129,6 +138,8 @@ def build_system_prompt(
             task_notes.append("Write ready-to-use prose in the intended genre, tone and language. Do not invent names, dates, commitments or contact details.")
     elif any(i in intent_list for i in ("code_generation", "code_debugging", "code_review", "application_development")) or category == "coding_assistance":
         task_notes.append("Match the requested scope: diagnose a defect, review, design or implement as asked. For implementation give complete runnable code in language-labelled fences, with compatible APIs and relevant edge cases. Never claim unperformed execution.")
+    if c.get("example_first"):
+        task_notes.append("Start with a small runnable example in a language-labelled code fence. Choose simple safe defaults instead of asking for specifications. Include a sample call and expected result. Explain the parameters and return value in plain language, then briefly offer customization. Respect explicit format and language constraints.")
     if c.get("simple_web"):
         task_notes.append("For a simple browser implementation default to semantic HTML5, responsive CSS and vanilla JavaScript where needed. Include meaningful interactions, keyboard access and input handling.")
     task_notes.append("Scale detail to complexity and requested length. Omit generic placeholders, repeated summaries and unsolicited infrastructure, tests or deployment steps. Respect explicit template requests.")
@@ -557,6 +568,10 @@ def validate_response_quality(
             issues.append(f"missing_subtasks:{','.join(missing_st)}")
             hints.append(f"You omitted item(s) {', '.join(missing_st)}. Address every requested item completely.")
 
+    if c.get("example_first") and not re.search(r"(?m)^[ \t]*(?:\x60{3,}|~{3,})[^\n]*\n\s*\S", cleaned):
+        issues.append("missing_worked_example")
+        hints.append("Replace preliminary questions with a small runnable fenced example, sample usage and an explanation of inputs and results.")
+
     # Unjustified refusal/clarification on well-specified coding/architecture/prompt-generation tasks
     if (
         len(cleaned) < 420
@@ -580,6 +595,7 @@ def validate_response_quality(
         "invalid_json_example",
         "python_syntax_error",
         "overcautious_clarification",
+        "missing_worked_example",
     }
     has_dynamic = any(
         i.startswith(("unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
