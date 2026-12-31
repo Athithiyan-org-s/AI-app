@@ -1468,13 +1468,21 @@ function buildVersionNav(versions, selectedVersion, messageId, ariaLabel = "Mess
   nextBtn.setAttribute("aria-label", "Next version");
   nextBtn.disabled = selectedVersion >= versionList.length - 1;
 
+  const ownerChat = state.selected;
   const switchVersion = async nextIdx => {
-    if (state.busy || nextIdx < 0 || nextIdx >= versionList.length) return;
+    if (state.busy || !nav.isConnected || state.selected !== ownerChat ||
+        nextIdx < 0 || nextIdx >= versionList.length) return;
+    prevBtn.disabled = nextBtn.disabled = true;
     try {
-      const updated = await api(`/api/chats/${state.selected}/messages/${messageId}/version`, json("POST", { version_index: nextIdx }));
-      showChat(updated, true);
+      const updated = await api(`/api/chats/${ownerChat}/messages/${messageId}/version`, json("POST", {
+        version_index: nextIdx, source_version_id: versionList[selectedVersion]?.version_id
+      }));
+      if (nav.isConnected && state.selected === ownerChat && !state.controller) showChat(updated, true);
     } catch (e) {
-      status(e.message || "Couldn't switch version.", true);
+      if (nav.isConnected && state.selected === ownerChat) status(e.message || "Couldn't switch version.", true);
+    } finally {
+      prevBtn.disabled = selectedVersion <= 0;
+      nextBtn.disabled = selectedVersion >= versionList.length - 1;
     }
   };
   prevBtn.onclick = () => switchVersion(selectedVersion - 1);
@@ -1825,7 +1833,7 @@ function attachAssistantToolbar(entry, content, { source = null, canContinue = f
   entry.actions.append(copyBtn, upBtn, downBtn, speakBtn);
   if (messageId != null) {
     entry.actions.append(makeIconActionBtn(ICONS.retry, "Regenerate", () =>
-      runGeneration(null, { mode: "retry", targetMessageId: messageId })));
+      runGeneration(null, { mode: "retry", targetMessageId: messageId, source })));
   }
   entry.actions.append(shareBtn, moreBtn);
 }
@@ -1884,7 +1892,7 @@ function beginInlineUserEdit(entry, message) {
     const nextText = ta.value.trim();
     if (!nextText || state.busy) return;
     restore();
-    await runInlineEditGeneration(message.id, nextText);
+    await runInlineEditGeneration(message.id, nextText, message.versions?.[message.selected_version || 0]?.version_id);
   };
   sendBtn.onclick = submitEdit;
 
@@ -1902,7 +1910,7 @@ function beginInlineUserEdit(entry, message) {
   ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
-async function runInlineEditGeneration(messageId, editedContent) {
+async function runInlineEditGeneration(messageId, editedContent, sourceVersionId) {
   const editSelection = state.modelPreference;
   const editEffort = snapshotEffort();
   if (!editEffort) return;
@@ -1950,7 +1958,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
 
   try {
     const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
-      content: editedContent,
+      content: editedContent, source_version_id: sourceVersionId,
       ...effortPayload(editEffort, editSelection),
       temporary: Boolean(state.temporaryChat),
       custom_instructions: $("pref-instructions")?.value?.trim() || null,
@@ -2067,6 +2075,13 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         interrupted: Boolean(savedStats?.interrupted || message.generation_status === "interrupted"),
         cancelled: Boolean(savedStats?.cancelled || message.generation_status === "cancelled")
       };
+      if (!message.content?.trim() && message.generation_status === "failed") {
+        entry.actions.replaceChildren(makeActionBtn("Retry response", "Retry this response", () =>
+          runGeneration(null, {mode:"retry", targetMessageId:message.id, source:message}), "action-btn retry"));
+        const versions = buildVersionNav(message.versions, message.selected_version || 0, message.id, "Response versions");
+        if (versions) entry.actions.prepend(versions);
+        return;
+      }
       const incompleteInfo = describeIncompleteStats(effectiveStats);
       const incomplete = Boolean(incompleteInfo?.isIncomplete || (isLast && interrupted));
       attachAssistantToolbar(entry, message.content, {
@@ -2085,7 +2100,9 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
   if (list.length && list[list.length - 1].role !== "assistant") {
     const retryWrap = document.createElement("div");
     retryWrap.className = "msg-actions";
-    retryWrap.append(makeActionBtn("Retry response", "Retry response generation", () => runGeneration(null, true), "action-btn retry retry-emphasis"));
+    const pendingUser = list.at(-1);
+    retryWrap.append(makeActionBtn("Retry response", "Retry response generation", () =>
+      runGeneration(null, {mode:"retry", pendingUser}), "action-btn retry retry-emphasis"));
     messages.append(retryWrap);
   }
 
@@ -3444,7 +3461,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       }
       const targetNode = targetMessageId != null
         ? messages.querySelector(`.message.assistant[data-message-id="${CSS.escape(String(targetMessageId))}"]`)
-        : [...messages.querySelectorAll(".message.assistant")].pop();
+        : null;
+      if (!targetNode && messages.lastElementChild?.classList.contains("msg-actions")) messages.lastElementChild.remove();
       if (targetMessageId != null && (!targetNode || state.selected !== generationChatId || signal.aborted)) {
         throw new Error("This response changed. Refresh the conversation.");
       }
@@ -3557,12 +3575,16 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
         else if (uploadedFile) payload.uploaded_file = uploadedFile;
       } else if (targetMessageId != null) {
-        if (reqType === "continue") {
+        if (retryObj?.source) {
           payload.branch_id = retryObj.source.branch_id || "main";
           payload.version_index = retryObj.source.selected_version || 0;
           payload.source_generation_id = retryObj.source.generation_id || "";
         }
         payload.message_id = targetMessageId;
+      } else if (retryObj?.pendingUser) {
+        const user = retryObj.pendingUser;
+        payload.pending_user_id = user.id;
+        payload.pending_version_id = user.versions?.[user.selected_version || 0]?.version_id;
       }
       attempted = true;
 
@@ -3788,7 +3810,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         errBox.className = "msg-inline-error";
         const errTxt = document.createElement("span");
         errTxt.textContent = friendlyErrorMsg;
-        const retryAgainBtn = makeActionBtn("Retry", "Retry regeneration", () => runGeneration(null, { mode: "retry", targetMessageId }), "action-btn retry retry-emphasis");
+        const retryAgainBtn = makeActionBtn("Retry", "Retry regeneration", () => runGeneration(null, { mode: "retry", targetMessageId, source:retryObj?.source }), "action-btn retry retry-emphasis");
         errBox.append(errTxt, retryAgainBtn);
         retryPrevSnapshot.article.insertBefore(errBox, answer.actions);
       }

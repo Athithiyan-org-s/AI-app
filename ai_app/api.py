@@ -283,6 +283,8 @@ class ChatMessageReq(BaseModel):
 
 
 class RetryReq(BaseModel):
+    pending_user_id: int | None = None
+    pending_version_id: str | None = None
     branch_id: str | None = None
     version_index: int | None = None
     source_generation_id: str | None = None
@@ -304,6 +306,7 @@ class RetryReq(BaseModel):
 
 class VersionSelectReq(BaseModel):
     version_index: int
+    source_version_id: str | None = None
 
 
 class DeveloperModeReq(BaseModel):
@@ -315,6 +318,7 @@ class BranchReq(BaseModel):
 
 
 class EditMessageReq(BaseModel):
+    source_version_id: str | None = None
     model: str | None = None
     thinking_effort: Literal["auto", "instant", "low", "medium", "high", "extra_high"] | None = None
     content: str = Field(..., min_length=1, max_length=32000)
@@ -848,8 +852,15 @@ def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq)
         m = sess.get(Message, message_id)
         if not m or m.chat_id != chat_id or m.role not in ("assistant", "user"):
             raise HTTPException(status_code=404, detail="Message not found")
+        active, _ = _resolve_active_branch_messages(list(c.messages))
+        if not any(item.id == m.id for item in active):
+            raise HTTPException(409, "This message is outside the selected branch.")
         versions = _parse_versions(m)
-        idx = max(0, min(int(req.version_index), len(versions) - 1))
+        if req.source_version_id is not None and versions[m.selected_version or 0].get("version_id") != req.source_version_id:
+            raise HTTPException(409, "The selected revision changed. Refresh before switching.")
+        idx = req.version_index
+        if not 0 <= idx < len(versions):
+            raise HTTPException(422, "Unknown message revision.")
         chosen = versions[idx]
         m.selected_version = idx
         m.content = chosen.get("content", m.content)
@@ -867,6 +878,8 @@ def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq)
 @app.post("/api/chats/{chat_id}/messages/{message_id}/edit")
 def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
     _check_saved_effort(req)
+    if generation_state.status(chat_id).get("request_id"):
+        raise HTTPException(409, "Wait for generation to finish before editing.")
     edited_text = req.content.strip()
     if not edited_text:
         raise HTTPException(status_code=400, detail="Edited message cannot be empty")
@@ -884,6 +897,8 @@ def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
 
         m = active_msgs[target_idx]
         versions = _parse_versions(m)
+        if req.source_version_id is not None and versions[m.selected_version or 0].get("version_id") != req.source_version_id:
+            raise HTTPException(409, "This draft is no longer selected. Refresh before editing.")
         new_branch = f"br_{uuid.uuid4().hex[:8]}"
         versions.append({
             "version_id": uuid.uuid4().hex[:10],
@@ -897,6 +912,8 @@ def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
         m.versions_json = json.dumps(versions, ensure_ascii=False)
         m.selected_version = sel
         m.content = edited_text
+        m.metadata_json = json.dumps(versions[sel]["metadata"], ensure_ascii=False)
+        m.updated_at = now
         c.updated_at = now
         context_msgs = active_msgs[:target_idx]
         raw_history = isolated_history(context_msgs[-99:]) + [
@@ -1197,16 +1214,29 @@ def retry_stream(req: RetryReq):
                 if m.id == req.message_id and m.role == "assistant":
                     target_idx = i
                     break
-        else:
-            for i in range(len(active_msgs) - 1, -1, -1):
-                if active_msgs[i].role == "assistant":
-                    target_idx = i
-                    break
+        elif active_msgs[-1].role == "assistant":
+            target_idx = len(active_msgs) - 1
+        if req.pending_user_id is not None:
+            pending = active_msgs[-1]
+            if (target_idx is not None or pending.role != "user" or pending.id != req.pending_user_id
+                    or _parse_versions(pending)[pending.selected_version or 0].get("version_id") != req.pending_version_id):
+                raise HTTPException(409, "This pending prompt changed. Refresh before retrying.")
 
         if req.message_id is not None and target_idx is None:
             raise HTTPException(409, "Response changed. Refresh this conversation.")
         target_msg_id = active_msgs[target_idx].id if target_idx is not None else None
-        branch_id = (getattr(active_msgs[target_idx], "branch_id", None) or "main") if target_idx is not None else (getattr(active_msgs[-1], "branch_id", None) or "main")
+        if target_idx is not None:
+            target = active_msgs[target_idx]
+            selected = _parse_versions(target)[target.selected_version or 0]
+            branch_id = selected.get("branch_id") or target.branch_id or "main"
+            if any(value is not None and value != expected for value, expected in (
+                (req.branch_id, branch_id), (req.version_index, target.selected_version or 0),
+                (req.source_generation_id, target.generation_id or ""))):
+                raise HTTPException(409, "The selected response changed. Refresh before regenerating.")
+            req.message_id, req.branch_id = target.id, branch_id
+            req.version_index, req.source_generation_id = target.selected_version or 0, target.generation_id or ""
+        else:
+            branch_id = _resolve_active_branch_messages(active_msgs)[1]
 
         if target_idx is not None:
             context_msgs = active_msgs[:target_idx]
@@ -1222,6 +1252,8 @@ def retry_stream(req: RetryReq):
                 break
         if not user_prompt:
             raise HTTPException(status_code=400, detail="No user prompt found for regeneration")
+        if target_idx is not None and target.parent_id not in (None, user_msg_id):
+            raise HTTPException(409, "Response does not belong to the selected user turn.")
 
         raw_history = isolated_history(context_msgs[-100:]) + [{"role":"user", "content":user_prompt}]
         chat_project_id = chat.project_id
@@ -1266,6 +1298,8 @@ def continue_stream(req: RetryReq):
             if m.role == "user":
                 user_prompt = m.content
                 break
+        if not context_msgs or context_msgs[-1].role != "user" or target_msg.parent_id not in (None, context_msgs[-1].id):
+            raise HTTPException(409, "The original user turn is no longer selected.")
         raw_history = isolated_history(context_msgs[-98:]) + [
             {"role":"user", "content":user_prompt},
             {"role": "assistant", "content": partial},
@@ -1355,7 +1389,7 @@ def _build_generation_response(
         fin_reason = str(enriched_stats.get("finish_reason") or "")
         gen_stat = "truncated" if fin_reason == "length" else "completed"
         if mode == "retry" and target_message_id is not None:
-            res_info = _append_message_version(chat_id, target_message_id, content, model_name, enriched_stats)
+            res_info = _append_message_version(chat_id, target_message_id, content, model_name, enriched_stats, req)
         elif mode == "continue" and target_message_id is not None:
             res_info = _update_message_version(chat_id, target_message_id, content, model_name, enriched_stats, req, continue_base)
         elif durable_msg_id is not None:
@@ -2306,7 +2340,9 @@ def _checkpoint_assistant_message(
 
 def _finalize_version(m: Message, meta: dict[str, Any]) -> None:
     m.finish_reason = str(meta.get("finish_reason") or "")
-    if meta.get("cancelled") or m.finish_reason == "cancelled":
+    if m.finish_reason == "failed" or not (m.content or "").strip():
+        m.generation_status = "cancelled" if m.finish_reason == "cancelled" else "failed"
+    elif meta.get("cancelled") or m.finish_reason == "cancelled":
         m.generation_status = "cancelled"
     elif meta.get("interrupted") or m.finish_reason == "interrupted":
         m.generation_status = "interrupted"
@@ -2322,6 +2358,7 @@ def _append_message_version(
     content: str,
     model: str,
     meta: dict[str, Any],
+    owner: RetryReq,
 ) -> dict[str, Any]:
     now = utc_now()
     with db.session() as sess:
@@ -2329,10 +2366,11 @@ def _append_message_version(
         m = sess.get(Message, message_id)
         if not chat or not m or m.chat_id != chat_id or m.role != "assistant":
             raise HTTPException(409, "Regeneration target is no longer available.")
-        active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
-        has_later = any(x.id > m.id for x in active_msgs)
+        active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
+        _continuation_target(active_msgs, owner)
         versions = _parse_versions(m)
-        new_branch = f"br_{uuid.uuid4().hex[:8]}" if has_later else (versions[m.selected_version].get("branch_id") if versions else (m.branch_id or "main"))
+        # Even a tail revision needs a distinct branch for future descendants.
+        new_branch = f"br_{uuid.uuid4().hex[:12]}"
         versions.append({
             "version_id": uuid.uuid4().hex[:10],
             "content": content,

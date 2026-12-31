@@ -430,3 +430,33 @@ def test_auto_route_with_explicit_effort_is_request_scoped(monkeypatch, level):
     automatic = api.RetryReq(chat_id="a", model="auto")
     api._check_saved_effort(automatic)
     assert automatic.model == "auto" and not automatic.thinking_effort
+
+
+def test_edited_prompt_revisions_own_replies_and_reject_stale_actions(client):
+    cid = client.post("/api/chats", json={"title":"Revision ownership"}).json()["id"]
+    path = "/api/chats/" + cid
+    def current():
+        return client.get(path).json()["messages"]
+    with patch.object(api.engine, "is_running", return_value=True), patch.object(
+        api.engine, "stream_chat", side_effect=_fake_stream("First answer")
+    ):
+        client.post("/api/chat", json={"chat_id":cid, "message":"First topic", "use_web_search":False})
+    original, answer = current()
+    endpoint = f"{path}/messages/{original['id']}"
+    for n in (2, 3):
+        with patch.object(api.engine, "is_running", return_value=True), patch.object(
+            api.engine, "stream_chat", side_effect=_fake_stream(f"Answer {n}")
+        ):
+            client.post(endpoint + "/edit", json={"content":f"Topic {n}", "use_web_search":False})
+        prompt, reply = current()
+        assert prompt["selected_version"] == n - 1
+        assert reply["parent_id"] == original["id"] and reply["content"] == f"Answer {n}"
+    assert client.post(endpoint + "/version", json={"version_index":3}).status_code == 422
+    assert client.post(endpoint + "/version", json={"version_index":0}).status_code == 200
+    assert current()[1]["id"] == answer["id"]
+    stale = prompt["versions"][2]["version_id"]
+    assert client.post(endpoint + "/edit", json={"content":"Stale", "source_version_id":stale}).status_code == 409
+    assert client.post("/api/retry", json={"chat_id":cid, "message_id":reply["id"]}).status_code == 409
+    assert client.post("/api/retry", json={"chat_id":cid, "message_id":answer["id"],
+                                           "source_generation_id":"stale"}).status_code == 409
+    assert current()[0]["content"] == "First topic"
