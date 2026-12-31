@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import os
 import subprocess
 import threading
@@ -61,7 +62,12 @@ class LlamaCppEngine:
         self.config = config
         self.base_url = f"http://127.0.0.1:{self.config.llama_port}"
         self._proc: subprocess.Popen | None = None
+        self.workload = threading.RLock()
         self._lock = threading.RLock()
+        self._client = httpx.Client(timeout=httpx.Timeout(self.config.inference_timeout, connect=5),
+                                    trust_env=False, limits=httpx.Limits(max_keepalive_connections=4))
+        self._healthy_until = 0.0
+        self._failed_loads = {}
         self._active_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._cancelled_request_ids: set[str] = set()
@@ -75,10 +81,47 @@ class LlamaCppEngine:
         if self._proc is None or self._proc.poll() is not None or self.telemetry.status == "starting":
             return False
         try:
-            r = httpx.get(f"{self.base_url}/health", timeout=1.5)
-            return r.status_code == 200
+            if time.monotonic() < self._healthy_until:
+                return True
+            if self._client.get(f"{self.base_url}/health", timeout=1.5).status_code == 200:
+                self._healthy_until = time.monotonic() + 0.75
+                return True
+            return False
         except Exception:
             return False
+
+    def cancelled(self, request_id: str) -> bool:
+        with self._active_lock:
+            return request_id in self._cancelled_request_ids
+
+    def ensure_resident(self, path: Path, optimizer, request_id: str = "", projector=None):
+        """Serialize acquisition with warm-up. Reuse the actual allocation, including OOM fallback."""
+        with self.workload:
+            if request_id and self.cancelled(request_id):
+                raise InterruptedError
+            if (self.telemetry.model_path == str(path) and
+                    (not projector or self.telemetry.mmproj_path == str(projector)) and self.is_running()):
+                return
+            key = (path, projector)
+            if self._failed_loads.get(key, 0) > time.monotonic():
+                raise RuntimeError("Model cooling down after failed initialization")
+            previous = self.telemetry.to_dict() if self.is_running() else None
+            defaults = optimizer.recommend_defaults(model_size_mb=path.stat().st_size // (1024 * 1024))
+            try:
+                self.start(path, mmproj_path=projector, request_id=request_id,
+                           **{k: defaults[k] for k in ("ctx_size", "n_gpu_layers", "threads",
+                               "batch_size", "flash_attn", "kv_type") if k in defaults})
+                self._failed_loads.pop(key, None)
+            except InterruptedError:
+                raise
+            except Exception:
+                self._failed_loads[key] = time.monotonic() + 30
+                if previous and previous["model_path"] and not self.is_running():
+                    self.start(Path(previous["model_path"]), request_id=request_id,
+                               mmproj_path=Path(previous["mmproj_path"]) if previous["mmproj_path"] else None,
+                               ctx_size=previous["context_length"], n_gpu_layers=previous["gpu_layers_loaded"],
+                               flash_attn=previous["flash_attention"], kv_type=previous["kv_type"])
+                raise
 
     def start(
         self,
@@ -91,8 +134,12 @@ class LlamaCppEngine:
         batch_size: int = 512,
         flash_attn: bool = True,
         kv_type: str = "q8_0",
+        request_id: str = "",
+        deadline: float | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self.workload, self._lock:
+            if request_id and self.cancelled(request_id):
+                raise InterruptedError
             from .hf_manager import HuggingFaceManager
             registry = HuggingFaceManager(self.config)
             instruct = registry.find_primary_instruct_gguf()
@@ -133,6 +180,8 @@ class LlamaCppEngine:
             ):
                 return {"reused": True, "telemetry": self.telemetry.to_dict()}
 
+            if request_id and self.cancelled(request_id):
+                raise InterruptedError
             self.stop()
 
             t0 = time.perf_counter()
@@ -177,8 +226,12 @@ class LlamaCppEngine:
                 creationflags=creation_flags,
             )
 
-            deadline = time.time() + 60.0
-            while time.time() < deadline:
+            log_file.close()
+            deadline = deadline or time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if request_id and self.cancelled(request_id):
+                    self.stop()
+                    raise InterruptedError
                 if self._proc.poll() is not None:
                     self.telemetry.status = "error"
                     err_tail = (log_dir / "llama_server.log").read_text(encoding="utf-8", errors="ignore")[-1200:]
@@ -188,7 +241,7 @@ class LlamaCppEngine:
                         return self.start(
                             model_path,
                             mmproj_path=mmproj_path,
-                            n_gpu_layers=20,
+                            n_gpu_layers=20, request_id=request_id, deadline=deadline, kv_type=kv_type,
                             ctx_size=min(ctx_size, 2048),
                             threads=threads,
                             batch_size=256,
@@ -196,7 +249,7 @@ class LlamaCppEngine:
                         )
                     raise RuntimeError(self.telemetry.last_error)
                 try:
-                    r = httpx.get(f"{self.base_url}/health", timeout=1.0)
+                    r = self._client.get(f"{self.base_url}/health", timeout=1.0)
                     if r.status_code == 200:
                         from .context_manager import clear_token_cache
                         clear_token_cache()
@@ -214,7 +267,8 @@ class LlamaCppEngine:
             raise TimeoutError(self.telemetry.last_error)
 
     def stop(self) -> None:
-        with self._lock:
+        with self.workload, self._lock:
+            self._healthy_until = 0.0
             if self._proc is not None:
                 try:
                     self._proc.terminate()
@@ -236,6 +290,8 @@ class LlamaCppEngine:
                 self._cancelled_request_ids.add(request_id)
             if request_id and self._active_request_id and request_id != self._active_request_id:
                 return True
+            if request_id and not self._active_request_id:
+                return True
             self._cancel_event.set()
             self.telemetry.cancellation_status = "requested"
             resp = self._active_response
@@ -246,7 +302,11 @@ class LlamaCppEngine:
                 pass
         return True
 
-    def stream_chat(
+    def stream_chat(self, messages, **options):
+        with self.workload:
+            yield from self._stream_chat(messages, **options)
+
+    def _stream_chat(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -353,7 +413,7 @@ class LlamaCppEngine:
         wd_thread.start()
 
         try:
-            with httpx.Client(timeout=httpx.Timeout(self.config.inference_timeout, connect=10.0)) as client:
+            with nullcontext(self._client) as client:
                 with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload) as resp:
                     with self._active_lock:
                         self._active_response = resp
