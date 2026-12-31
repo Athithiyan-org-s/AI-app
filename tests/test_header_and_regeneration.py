@@ -258,3 +258,34 @@ def test_r21_to_r30_branching_persistence_continue_and_cleanup(client):
     slot = client.get("/api/slot-status").json()
     assert slot["busy"] is False
     assert slot["state"] in ("idle", "stopped", "ready")
+
+
+@pytest.mark.parametrize("terminal,expected", [
+    ("done", "completed"), ("error", "interrupted"), ("cancelled", "cancelled"),
+])
+def test_stream_terminal_and_durable_message(client, monkeypatch, terminal, expected):
+    monkeypatch.setenv("THINKFRAME_AUTO_MODEL_SWITCH", "0")
+    monkeypatch.setattr(api.title_queue, "db", api.db)
+    cid = client.post("/api/chats", json={}).json()["id"]
+    reply = "Hello! I am ready to help with your question."
+    stream = _fake_stream(reply, fail_mid=terminal == "error", cancel_after_one=terminal == "cancelled")
+    with (
+        patch.object(api.engine, "is_running", return_value=True),
+        patch.object(api.engine, "stream_chat", side_effect=stream),
+        patch.object(api.title_queue, "enqueue", side_effect=RuntimeError("title unavailable")),
+    ):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "message": "Hi, how are you?", "use_web_search": False,
+        }))
+    assert [e["type"] for e in events if e["type"] in {"done", "error", "cancelled"}] == [terminal]
+    assert events[-1]["type"] == terminal
+    chat = client.get(f"/api/chats/{cid}").json()
+    assert chat["title"] not in {"New chat", "Image conversation"}
+    user, assistant = chat["messages"]
+    assert assistant["parent_id"] == user["id"]
+    assert assistant["generation_status"] == expected
+    assert assistant["content"]
+    assert assistant["content"] == "".join(e["text"] for e in events if e["type"] == "delta")
+    if terminal == "done":
+        assert assistant["id"] == events[-1]["message_id"]
+        assert assistant["generation_id"] == events[-1]["request_id"]

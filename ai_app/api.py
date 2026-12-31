@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -29,7 +30,7 @@ from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, Mem
 from .dev_agent import AutonomousDevAgent
 from .documents import KnowledgeManager
 from .embeddings import EmbeddingService
-from .title_gen import TitleGenerationQueue, fallback_topic_title, is_greeting_only
+from .title_gen import TitleGenerationQueue
 from .github_integration import GitHubClient, disconnect_github, save_github_token_secure
 from .hf_manager import HuggingFaceManager
 from .image_gen import ImageGenerator
@@ -1053,17 +1054,17 @@ def chat_stream(req: ChatMessageReq):
         sess.add(user_msg)
         sess.flush()
         user_msg_id = user_msg.id
-        if chat.title == "New chat" and not clean_message and image_paths:
+        if chat.title == "New chat" and not clean_message and resolved_image_paths:
             chat.title = "Image conversation"
-        elif chat.title == "New chat" and clean_message and not getattr(req, "temporary", False):
-            fb_title = "Greeting" if is_greeting_only(clean_message) else fallback_topic_title(clean_message)
-            if fb_title and fb_title != "New chat" and chat.id not in title_queue._manual_renamed:
-                chat.title = fb_title
-                title_queue._auto_titled.add(chat.id)
-            chat.title = "Image conversation"
+
         chat.updated_at = utc_now()
         raw_history = [{"role": m.role, "content": m.content} for m in (active_msgs + [user_msg])[-100:]]
         chat_project_id = chat.project_id
+    if clean_message and not req.temporary:
+        try:
+            title_queue.set_immediate_fallback(req.chat_id, clean_message)
+        except Exception:
+            logging.warning("Immediate title unavailable for chat %s", req.chat_id)
     if clean_message:
         db.index_message(user_msg_id, req.chat_id, clean_message)
     return _build_generation_response(
@@ -1567,6 +1568,7 @@ def _build_generation_response(
         user_cancelled = False
         completed_cleanly = False
         stream_error = False
+        failure_event = None
         retry_count = 0
         buffer_strict_json = bool(route.constraints.get("only_json") or _ONLY_JSON_RE.search(prompt or ""))
         allowed_context_text = "\n".join(
@@ -1574,7 +1576,9 @@ def _build_generation_response(
         )
 
         # Begin generation state tracking
-        generation_state.begin(req_id, chat_id)
+        if not generation_state.begin(req_id, chat_id):
+            yield emit({"type": "error", "code": "busy", "message": "Another response is still generating."})
+            return
 
         try:
             yield emit({
@@ -1597,7 +1601,7 @@ def _build_generation_response(
                     created = _persist_assistant(
                         chat_id,
                         "",
-                        desired_path.name,
+                        engine.telemetry.active_model,
                         {"request_id": req_id},
                         branch_id=branch_id,
                         parent_id=parent_id,
@@ -1631,7 +1635,7 @@ def _build_generation_response(
                     if clean_delta:
                         if not emitted_generating and not buffer_strict_json:
                             emitted_generating = True
-                            generation_state.set_generating()
+                            generation_state.set_generating(req_id)
                             yield emit({"type": "status", "phase": "generating", "text": "Generating response…"})
                         parts.append(clean_delta)
                         if not buffer_strict_json:
@@ -1657,27 +1661,9 @@ def _build_generation_response(
                     last_stats = ev["stats"]
                 elif ev["type"] == "cancelled":
                     user_cancelled = True
-                    yield emit(ev)
                 elif ev["type"] == "error":
                     stream_error = True
-                    partial_so_far = "".join(parts).strip()
-                    if durable_msg_id is not None:
-                        try:
-                            _checkpoint_assistant_message(
-                                durable_msg_id,
-                                chat_id,
-                                partial_so_far,
-                                engine.telemetry.active_model,
-                                {**last_stats, "interrupted": bool(partial_so_far)},
-                                generation_status="interrupted" if partial_so_far else "failed",
-                                finish_reason="error",
-                                index_fts=bool(partial_so_far),
-                            )
-                        except Exception:
-                            pass
-                    elif partial_so_far and mode == "chat" and not getattr(req, "temporary", False):
-                        _persist_assistant(chat_id, partial_so_far, engine.telemetry.active_model, last_stats, branch_id=branch_id, parent_id=parent_id, generation_id=req_id, generation_status="interrupted")
-                    yield emit(ev)
+                    failure_event = ev
 
             tail_rem = think_filter.flush()
             if tail_rem and not user_cancelled and not stream_error:
@@ -1724,6 +1710,7 @@ def _build_generation_response(
                                 merged_now, _ = merge_continuation_text(full, "".join(cont_raw_parts))
                                 new_slice = merged_now[len(full) + cont_emitted_len:]
                                 if new_slice:
+                                    parts.append(new_slice)
                                     cont_emitted_len += len(new_slice)
                                     if not buffer_strict_json:
                                         yield emit({"type": "delta", "text": new_slice})
@@ -1731,10 +1718,9 @@ def _build_generation_response(
                             last_stats = ev["stats"]
                         elif ev["type"] == "cancelled":
                             user_cancelled = True
-                            yield emit(ev)
                         elif ev["type"] == "error":
                             stream_error = True
-                            yield emit(ev)
+                            failure_event = ev
                     tail_c = cont_filter.flush()
                     if tail_c and not user_cancelled and not stream_error:
                         cont_raw_parts.append(tail_c)
@@ -1766,6 +1752,7 @@ def _build_generation_response(
                         ]
                         retry_filter = StreamingThinkFilter()
                         retry_parts: list[str] = []
+                        parts = retry_parts
                         for ev in engine.stream_chat(
                             repair_messages,
                             max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
@@ -1786,10 +1773,9 @@ def _build_generation_response(
                                 last_stats = ev["stats"]
                             elif ev["type"] == "cancelled":
                                 user_cancelled = True
-                                yield emit(ev)
                             elif ev["type"] == "error":
                                 stream_error = True
-                                yield emit(ev)
+                                failure_event = ev
                         tail_r = retry_filter.flush()
                         if tail_r and not user_cancelled and not stream_error:
                             retry_parts.append(tail_r)
@@ -1827,7 +1813,7 @@ def _build_generation_response(
                         chat_id=chat_id,
                         category=route.category,
                         primary_intent=route.primary_intent,
-                        model_role="reasoning" if route.use_reasoning_model else "instruct",
+                        model_role="reasoning" if route.model_role == "ministral-reasoning" else "instruct",
                         subtasks_count=max(1, len(task_plan.subtasks)),
                         tools_used=[t for t in ("math" if math_context else "", "logic" if logic_context else "", "web" if web_context else "") if t],
                         validation_ok=bool(final_q.get("ok", True)),
@@ -1852,7 +1838,11 @@ def _build_generation_response(
                         "ram_total_mb": round(hw_now.ram_total_bytes / (1024 * 1024)) if hw_now.ram_total_bytes else 0,
                     }
                     yield emit({"type": "stats", "stats": enriched_stats})
-                    saved_info = _save_final(full, engine.telemetry.active_model, enriched_stats) if full else {}
+                    if not full.strip():
+                        yield emit({"type": "error", "code": "empty_response", "message": "Model returned no response."})
+                        return
+                    enriched_stats["request_id"] = req_id
+                    saved_info = _save_final(full, engine.telemetry.active_model, enriched_stats)
                     completed_cleanly = True
                     generation_state.complete(req_id)
                     yield emit({"type": "done", "request_id": req_id, "stats": enriched_stats, **saved_info})
@@ -1878,8 +1868,7 @@ def _build_generation_response(
         except Exception as exc:
             logging.error("Generation failure for request %s: %s", req_id, type(exc).__name__)
             friendly, code = sanitize_llm_error(str(exc))
-            yield emit({"type": "error", "message": friendly, "code": code})
-            generation_state.fail(req_id)
+            failure_event = {"type": "error", "message": friendly, "code": code}
         finally:
             if not completed_cleanly:
                 if durable_msg_id is not None and not getattr(req, "temporary", False):
@@ -1902,7 +1891,12 @@ def _build_generation_response(
                         pass
                 engine.cancel_active(req_id)
                 dev_agent.cancel_all_active()
-                generation_state.cancel(req_id)
+                if user_cancelled:
+                    generation_state.cancel(req_id)
+                else:
+                    generation_state.fail(req_id)
+        if failure_event:
+            yield emit(failure_event)
 
     return StreamingResponse(
         event_stream(),
@@ -1912,6 +1906,14 @@ def _build_generation_response(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+def _index_saved_answer(message_id: int, chat_id: str, content: str) -> None:
+    # The answer transaction has already committed. Search indexing is secondary.
+    try:
+        db.index_message(message_id, chat_id, content)
+    except Exception:
+        logging.warning("Search indexing failed for answer %s", message_id)
 
 
 def _persist_assistant(
@@ -1956,7 +1958,7 @@ def _persist_assistant(
         sess.flush()
         msg_id = msg.id
     if content:
-        db.index_message(msg_id, chat_id, content)
+        _index_saved_answer(msg_id, chat_id, content)
     return {"message_id": msg_id, "version_index": 0, "version_count": 1}
 
 
@@ -2008,8 +2010,15 @@ def _checkpoint_assistant_message(
         sess.flush()
         ver_count = len(versions)
     if index_fts and content:
-        db.index_message(message_id, chat_id, content)
+        _index_saved_answer(message_id, chat_id, content)
     return {"message_id": message_id, "version_index": sel, "version_count": ver_count}
+
+
+def _finalize_version(m: Message, meta: dict[str, Any]) -> None:
+    m.finish_reason = str(meta.get("finish_reason") or "")
+    m.generation_status = "truncated" if m.finish_reason == "length" else "completed"
+    m.generation_id = meta.get("request_id") or m.generation_id
+    m.updated_at = utc_now()
 
 
 def _append_message_version(
@@ -2043,10 +2052,11 @@ def _append_message_version(
         m.content = content
         m.model = model
         m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        _finalize_version(m, meta)
         chat.updated_at = now
         msg_id = m.id
         vcount = len(versions)
-    db.index_message(msg_id, chat_id, content)
+    _index_saved_answer(msg_id, chat_id, content)
     return {"message_id": msg_id, "version_index": sel, "version_count": vcount}
 
 
@@ -2070,9 +2080,10 @@ def _update_message_version(
         m.content = content
         m.model = model
         m.metadata_json = json.dumps(meta, ensure_ascii=False)
+        _finalize_version(m, meta)
         vcount = len(versions)
         msg_id = m.id
-    db.index_message(msg_id, chat_id, content)
+    _index_saved_answer(msg_id, chat_id, content)
     return {"message_id": msg_id, "version_index": sel, "version_count": vcount}
 
 
@@ -2159,12 +2170,12 @@ def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
     req_id = req.request_id if req else None
     conv_id = req.conversation_id if req else None
     st = generation_state.status()
+    if conv_id and st.get("chat_id") != conv_id:
+        return {"cancelled": False, "state": generation_state.status(conv_id)}
     if not req_id and conv_id and st.get("chat_id") == conv_id:
         req_id = st.get("request_id")
     cancelled = engine.cancel_active(req_id)
     dev_agent.cancel_all_active()
-    if req_id or (conv_id and st.get("chat_id") == conv_id) or not conv_id:
-        generation_state.cancel(req_id)
     return {"cancelled": cancelled, "request_id": req_id, "conversation_id": conv_id, "state": generation_state.status(conversation_id=conv_id)}
 
 

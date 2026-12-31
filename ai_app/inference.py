@@ -273,6 +273,7 @@ class LlamaCppEngine:
         gen_tokens = 0
         prompt_tps = 0.0
         gen_tps = 0.0
+        saw_done = False
         finish_reason = ""
         cancelled = False
         stall_reason = ""
@@ -348,6 +349,7 @@ class LlamaCppEngine:
                                 continue
                             data_str = raw_line[5:].strip()
                             if data_str == "[DONE]":
+                                saw_done = True
                                 break
                             try:
                                 chunk = json.loads(data_str)
@@ -411,6 +413,14 @@ class LlamaCppEngine:
                         elif not stall_reason:
                             raise
 
+            if not (cancelled or stall_reason or finish_reason or saw_done):
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    finish_reason = "cancelled"
+                    yield {"type": "cancelled"}
+                else:
+                    yield {"type": "error", "code": "stream_interrupted", "message": "Model stream ended before completion."}
+                    return
             if stall_reason and not cancelled:
                 self.telemetry.current_stage = "stalled"
                 self.telemetry.last_error = stall_reason

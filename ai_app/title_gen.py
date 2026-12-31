@@ -141,11 +141,11 @@ class TitleGenerationQueue:
     def enqueue(self, chat_id: str, user_prompt: str, assistant_reply: str) -> None:
         if not chat_id or not (user_prompt or "").strip():
             return
+        if is_greeting_only(user_prompt):
+            self.set_immediate_fallback(chat_id, user_prompt)
+            return
         with self._lock:
             if chat_id in self._manual_renamed or chat_id in self._pending:
-                return
-            if is_greeting_only(user_prompt):
-                self._persist_title_if_auto(chat_id, "Greeting")
                 return
             self._pending.add(chat_id)
         self._q.put((chat_id, user_prompt[:600], (assistant_reply or "")[:600], 0))
