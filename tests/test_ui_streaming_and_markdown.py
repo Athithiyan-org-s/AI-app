@@ -39,6 +39,19 @@ def test_ui_markdown_loading_indicators_cancellation_and_diagnostics():
         assert page.locator("#mode").count() == 0
         assert page.locator("#thinking-effort-range").count() == 0
 
+        # Even a legacy status payload must not create controls or revive a finished wait.
+        assert page.evaluate("""() => {
+            const wait = createThinkingPanel();
+            document.body.append(wait.element);
+            wait.update({phase: 'loading', text: 'Loading model...', skippable: true});
+            const quiet = !wait.element.textContent && !wait.element.querySelector('button, details');
+            wait.update({phase: 'reasoning', reasoning_active: true});
+            const active = wait.element.textContent === 'Thinking';
+            wait.update({phase: 'generating'});
+            wait.update({phase: 'loading'});
+            return quiet && active && !wait.element.isConnected;
+        }""")
+
         # 1. Send a Markdown-rich prompt and check single loading indicator + removal on completion
         msg_box = page.locator("#message")
         msg_box.fill("Compare Python and JavaScript in a small Markdown table with 2 rows and a nested bullet list.")

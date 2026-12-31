@@ -997,182 +997,6 @@ button {
   background: var(--danger-bg);
 }
 
-/* ---------- Expandable Thinking Activity Panel ---------- */
-
-@keyframes thinking-shimmer {
-  0% { background-position: 120% 0; }
-  100% { background-position: -100% 0; }
-}
-
-@keyframes activity-enter {
-  from {
-    opacity: 0;
-    transform: translateY(-2px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.thinking-panel {
-  width: 100%;
-  padding-left: 0;
-  margin: 0 0 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.thinking-panel[data-compact="true"] .thinking-chevron,
-.thinking-panel[data-state="generating"] .thinking-chevron {
-  display: none;
-}
-
-.thinking-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 28px;
-  max-width: 100%;
-}
-
-.thinking-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 28px;
-  padding: 2px 6px 2px 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13.5px;
-  font-weight: 500;
-  line-height: 1.4;
-  text-align: left;
-  transition: color var(--t-fast);
-}
-
-.thinking-toggle:disabled {
-  cursor: default;
-}
-
-.thinking-toggle:not(:disabled):hover {
-  color: var(--text);
-}
-
-.thinking-label {
-  overflow-wrap: anywhere;
-  color: var(--muted);
-}
-
-.thinking-panel[data-state="preparing"] .thinking-label,
-.thinking-panel[data-state="thinking"] .thinking-label,
-.thinking-panel[data-state="loading"] .thinking-label {
-  background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 35%, var(--shimmer-hi) 50%, var(--muted) 65%, var(--muted) 100%);
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: thinking-shimmer 2.1s linear infinite;
-}
-
-.thinking-panel[data-state="loading"] .thinking-label {
-  color: var(--text);
-}
-
-.thinking-panel[data-state="failed"] .thinking-label {
-  color: var(--warning);
-}
-
-.thinking-panel[data-state="cancelled"] .thinking-label {
-  color: var(--muted);
-}
-
-.thinking-elapsed {
-  font-size: 12.5px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  flex: 0 0 auto;
-}
-
-.thinking-chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  transition: transform 180ms ease;
-}
-
-.thinking-panel.is-expanded .thinking-chevron {
-  transform: rotate(180deg);
-}
-
-.thinking-skip {
-  margin-left: auto;
-  flex: 0 0 auto;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 3px 10px;
-  min-height: 28px;
-  border-radius: 999px;
-  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast), opacity var(--t-fast);
-}
-
-.thinking-skip:hover:not(:disabled) {
-  background: var(--elevated);
-  border-color: var(--border);
-  color: var(--text);
-}
-
-.thinking-skip:disabled {
-  opacity: 0.6;
-  cursor: wait;
-}
-
-.thinking-body {
-  margin: 4px 0 4px 6px;
-  padding-left: 14px;
-  border-left: 1.5px solid var(--border);
-  transition: opacity 180ms ease;
-}
-
-.thinking-activities {
-  list-style: none;
-  margin: 0;
-  padding: 2px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.thinking-activity-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-  animation: activity-enter 180ms ease both;
-}
-
-.thinking-activity-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--border);
-  margin-top: 7px;
-  flex: 0 0 auto;
-}
-
-.thinking-panel[data-state="thinking"] .thinking-activity-item:last-child .thinking-activity-dot {
-  background: var(--text);
-}
-
 .message-text {
   min-width: 0;
   max-width: 100%;
@@ -1539,8 +1363,6 @@ button {
 }
 
 /* No fixed min-height: let content drive height */
-.thinking-panel + .msg-actions {
-}
 
 .message.user .msg-actions {
   justify-content: flex-end;
@@ -2663,7 +2485,6 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
     max-width: 88%;
   }
 
-  .thinking-panel,
   .message.assistant .message-text,
   .message.assistant .msg-actions,
   .artifact-list {
@@ -2721,11 +2542,6 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
     min-height: 44px;
   }
 
-  .thinking-toggle,
-  .thinking-skip {
-    min-height: 44px;
-  }
-
   .confirm-dialog-surface {
     padding: 20px;
   }
@@ -2757,11 +2573,6 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 }
 
 @media (max-width: 420px) {
-  .thinking-header {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
-
   .confirm-dialog-actions {
     flex-direction: column-reverse;
     align-items: stretch;
@@ -2769,12 +2580,6 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .thinking-panel[data-state="thinking"]:not([data-compact="true"]) .thinking-label {
-    background: none;
-    color: var(--muted);
-    animation: none;
-  }
-
   *,
   *::before,
   *::after {

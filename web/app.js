@@ -81,7 +81,6 @@ const input = $("message");
 let activeMenu = null;
 let openStatsAnchor = null;
 let lastModalTrigger = null;
-let thinkingPanelSeq = 0;
 const activeThinkingTimers = new Set();
 let toastTimer = 0;
 const deleteDialogState = {
@@ -1374,7 +1373,10 @@ function createThinkingPanel() {
   const timer = setTimeout(() => {
     activeThinkingTimers.delete(timer);
     delayed = true;
-    if (!element.textContent && !element.hidden) element.textContent = "Getting ready…";
+    if (!element.textContent && !element.hidden) {
+      element.textContent = "Getting ready…";
+      element.setAttribute("aria-label", element.textContent);
+    }
   }, 4500);
   activeThinkingTimers.add(timer);
   const finish = next => {
@@ -1410,7 +1412,7 @@ function syncWelcomeState() {
 }
 
 function addMessage(role, content, options = {}) {
-  const { render = true, thinking = false, thinkingStats = null, thinkingExpanded = false, onSkip = null, attachments = [] } = options;
+  const { render = true, thinking = false, attachments = [] } = options;
   $("welcome").hidden = true;
   syncWelcomeState();
 
@@ -2075,7 +2077,6 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
   detachRecovery();
   stopPlayback();
   const prevTop = preserveScroll ? transcript.scrollTop : 0;
-  const expandLastThinking = Boolean(options?.expandLastThinking);
   closeFloatingMenus();
   closeRespMenus();
   clearAllThinkingTimers();
@@ -2100,8 +2101,6 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
       render: true,
       messageId: message.id,
       attachments: message.role === "user" ? savedAtts : [],
-      thinkingStats: message.role === "assistant" ? savedStats : null,
-      thinkingExpanded: isLast && expandLastThinking
     });
     if (reuse) {
       entry.article.dataset.messageId = String(message.id);
@@ -3183,13 +3182,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let streamCompleted = false;
   let rafId = 0;
 
-  let activeJobId = null;
-  let currentMode = "standard";
   let currentThink = false;
-  let currentSkippable = false;
   let skippedThinking = false;
-  let skipRequested = false;
-  let skipController = null;
   let stopRequestedByUser = false;
   let cancelTimeout;
 
@@ -3199,23 +3193,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let liveArtifactCard = null;
   let lastToolData = null;
   const streamedArtifacts = [];
-
-  const handleSkipRequest = () => {
-    if (skipRequested || skippedAttemptUsedFlag || receivingDeltas || !currentSkippable || !state.busy) return;
-    skipRequested = true;
-    skipController = controller;
-    if (answer?.thinking) {
-      answer.thinking.update({
-        skipping: true,
-        skippable: false,
-        label: "Preparing concise response...",
-        activity: "Skipping extended thinking"
-      });
-    }
-    status("Switching to concise response…");
-    controller.abort();
-  };
-  let skippedAttemptUsedFlag = false;
 
   // Override stop handler hook cleanly so user Stop cancels both browser stream and backend inference.
   state.cancelCurrentGeneration = () => {
@@ -3289,7 +3266,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         targetNode.querySelector(".msg-inline-error")?.remove();
         targetNode.querySelector(".msg-incomplete-note")?.remove();
         if (prevThinking) prevThinking.remove();
-        const thinkingPanel = createThinkingPanel({ visible: true, phase: "thinking", label: "Thinking…", onSkip: handleSkipRequest });
+        const thinkingPanel = createThinkingPanel();
         thinkingPanel.element.dataset.active = "true";
         if (textEl) {
           targetNode.insertBefore(thinkingPanel.element, textEl);
@@ -3323,8 +3300,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (!answer) {
       answer = addMessage("assistant", pending, {
         render: Boolean(pending),
-        thinking: true,
-        onSkip: handleSkipRequest
+        thinking: true
       });
     }
     if (!state.selected && !temporary) {
@@ -3365,7 +3341,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       });
     };
 
-    const runStreamAttempt = async (reqType, useSkipThinking) => {
+    const runStreamAttempt = async (reqType) => {
       const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : undefined;
       const payload = {
         chat_id: temporary ? "temporary" : generationChatId,
@@ -3380,7 +3356,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         attached_resources: submittedResources,
       };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
-      if (!useSkipThinking && generationEffort !== "auto") payload.thinking_effort = generationEffort;
+      if (generationEffort !== "auto") payload.thinking_effort = generationEffort;
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
@@ -3388,7 +3364,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       } else if (reqType === "retry" && targetMessageId != null) {
         payload.message_id = targetMessageId;
       }
-      if (useSkipThinking) payload.skip_thinking = true;
       attempted = true;
 
       const endpoint = reqType === "continue" ? "/api/continue" : reqType === "retry" ? "/api/retry" : "/api/chat";
@@ -3479,16 +3454,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               state.cancelCurrentGeneration?.();
             }
           }
-          if (jobEv.job_id || jobEv.job) activeJobId = jobEv.job_id || jobEv.job;
-          if (jobEv.mode) currentMode = jobEv.mode;
           if (typeof jobEv.think === "boolean") currentThink = jobEv.think;
-          if (typeof jobEv.skippable === "boolean") currentSkippable = jobEv.skippable;
           if (jobEv.skipped_thinking) skippedThinking = true;
-          answer.thinking?.update({
-            thinkEnabled: currentThink,
-            skippable: currentSkippable && !receivingDeltas && !skippedAttemptUsedFlag,
-            compact: !currentThink && !skippedThinking
-          });
         }
       );
     };
@@ -3496,14 +3463,14 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     state.cancelReason = "";
     let attemptError = null;
     try {
-      streamCompleted = await runStreamAttempt(reqKind, false);
+      streamCompleted = await runStreamAttempt(reqKind);
     } catch (err) {
       attemptError = err;
     }
 
     // Rejoin only an interrupted transport. Explicit cancellation and model errors are terminal.
     if (!streamCompleted && !temporary && activeRequestId && !signal.aborted &&
-        !stopRequestedByUser && !skipRequested && (!attemptError || attemptError instanceof TypeError)) {
+        !stopRequestedByUser && (!attemptError || attemptError instanceof TypeError)) {
       try {
         const path = "/api/chats/" + encodeURIComponent(generationChatId);
         const replay = await (window.workspaceFetch || fetch)(
@@ -3532,36 +3499,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       }
     }
 
-    if (skipRequested && !stopRequestedByUser && !skippedAttemptUsedFlag && !state.deletedChatIds.has(generationChatId)) {
-      // Safe Skip flow: confirm upstream job cancellation & slot release, then start concise fast retry.
-      skippedAttemptUsedFlag = true;
-      skippedThinking = true;
-      pending = continueBaseText || "";
-      continueNewText = "";
-      receivingDeltas = false;
-      currentSkippable = false;
-      if (activeJobId || generationChatId) {
-        await api("/api/cancel", json("POST", {
-          job: activeJobId,
-          conversation_id: generationChatId
-        })).catch(() => {});
-      }
-      await ensureSlotReadyBeforeRetry(6500);
-      if (stopRequestedByUser || state.deletedChatIds.has(generationChatId)) {
-        throw new Error("Stopped generating.");
-      }
-      controller = new AbortController();
-      signal = controller.signal;
-      state.controller = controller;
-      answer.thinking?.update({
-        phase: "preparing",
-        label: "Preparing concise response...",
-        skippable: false,
-        skipping: false,
-        compact: false
-      });
-      streamCompleted = await runStreamAttempt(reqKind === "continue" ? "continue" : "retry", true);
-    } else if (attemptError) {
+    if (attemptError) {
       throw attemptError;
     }
 
@@ -3614,7 +3552,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         error: error.message || "Generation failed."
       });
     }
-    const abortedByUser = error.code === "cancelled" || stopRequestedByUser || (signal.aborted && !skipRequested);
+    const abortedByUser = error.code === "cancelled" || stopRequestedByUser || signal.aborted;
     state.generationState = abortedByUser ? "cancelled" : "failed";
     failureCode = abortedByUser ? "cancelled" : (error.code || "");
     if (error.stats && typeof error.stats === "object") {
@@ -3658,7 +3596,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     clearInterval(timer);
     clearTimeout(cancelTimeout);
     const deletedDuringRun = state.cancelReason === "deleted";
-    const keepExpandedAfterRender = answer?.thinking?.isExpanded?.() || false;
     const clientThinkingMs = answer?.thinking?.getMeasuredThinkingMs?.() || 0;
     state.cancelReason = "";
     state.cancelCurrentGeneration = null;
@@ -3679,8 +3616,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           if (stats && Object.keys(stats).length) {
             stats = { ...stats, model: stats.model || $("model").value };
           }
-          showChat(saved, shouldPreserveScroll, Boolean(failure), { expandLastThinking: keepExpandedAfterRender });
-          const partial = addMessage("assistant", pending, { render: true, thinkingStats: stats, thinkingExpanded: keepExpandedAfterRender });
+          showChat(saved, shouldPreserveScroll, Boolean(failure));
+          const partial = addMessage("assistant", pending, { render: true });
           attachAssistantToolbar(partial, pending, {
             canRetry: true,
             canContinue: Boolean(pending.trim()),
@@ -3720,7 +3657,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             }
           }
           showChat(saved, shouldPreserveScroll, Boolean(failure), {
-            expandLastThinking: keepExpandedAfterRender, liveAnswer: answer,
+            liveAnswer: answer,
             liveUser: streamCompleted && !retry ? userEntry : null, liveText: pending
           });
           if (failure && lastToolData && !streamedArtifacts.length) {
