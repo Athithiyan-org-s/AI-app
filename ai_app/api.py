@@ -854,6 +854,7 @@ def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq)
 
 @app.post("/api/chats/{chat_id}/messages/{message_id}/edit")
 def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
+    _check_saved_effort(req)
     edited_text = req.content.strip()
     if not edited_text:
         raise HTTPException(status_code=400, detail="Edited message cannot be empty")
@@ -1001,8 +1002,24 @@ def delete_chat(chat_id: str) -> dict[str, Any]:
     return {"deleted": True, "id": chat_id}
 
 
+def _approved_choices():
+    instruct = hf_manager.find_primary_instruct_gguf()
+    reasoning = hf_manager.find_reasoning_gguf()
+    choices = {"instant": instruct.name} if instruct else {}
+    if reasoning:
+        choices.update({key: reasoning.name for key in EFFORTS if key != "instant"})
+    return choices
+
+
+def _check_saved_effort(req):
+    choice = req.thinking_effort or "auto"
+    if choice != "auto" and choice not in _approved_choices():
+        raise HTTPException(409, "Saved model unavailable. Refresh models or select Auto.")
+
+
 @app.post("/api/chat")
 def chat_stream(req: ChatMessageReq):
+    _check_saved_effort(req)
     if generation_state.status()["request_id"]:
         raise HTTPException(409, "A response is already in progress.")
     if req.temporary:
@@ -1115,6 +1132,7 @@ def chat_stream(req: ChatMessageReq):
 
 @app.post("/api/retry")
 def retry_stream(req: RetryReq):
+    _check_saved_effort(req)
     with db.session() as sess:
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
@@ -1183,6 +1201,7 @@ def _continuation_target(active_msgs, req):
 
 @app.post("/api/continue")
 def continue_stream(req: RetryReq):
+    _check_saved_effort(req)
     with db.session() as sess:
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
@@ -1414,10 +1433,10 @@ def _build_generation_response(
         running = engine.is_running()
         if not auto and running and effort_override == "auto":
             reasoning = current == CONFIG.default_reasoning_file
-        elif not running or (desired and desired.name != current):
-            if not desired:
-                yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
-                return
+        elif not desired:
+            yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
+            return
+        elif not running or desired.name != current:
             yield emit({"type": "status", "phase": "loading"})
             try:
                 engine.ensure_resident(desired, optimizer, req_id)
@@ -2439,7 +2458,8 @@ def live_diagnostics() -> dict[str, Any]:
 def list_models() -> dict[str, Any]:
     inv = hf_manager.list_inventory()
     ready = engine.is_running()
-    gguf_names = [p.name for p in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()) if p]
+    choices = _approved_choices()
+    gguf_names = list(dict.fromkeys(choices.values()))
     return {
         "models": gguf_names,
         "chat_models": gguf_names,
@@ -2447,7 +2467,8 @@ def list_models() -> dict[str, Any]:
         "targeted_continuation": True,
         "presentation_export": importlib.util.find_spec("pptx") is not None,
         "generation_contract": 2,
-        "efforts": ["auto", *EFFORTS] if hf_manager.find_reasoning_gguf() else ["auto", "instant"],
+        "effort_models": choices,
+        "efforts": ["auto", *choices],
         "loaded_models": [engine.telemetry.active_model] if ready else [],
         "tunnel_status": "online" if (ready or gguf_names) else "offline",
         "inventory": inv,

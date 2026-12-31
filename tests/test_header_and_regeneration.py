@@ -322,3 +322,16 @@ def test_split_overlap_and_duplicate_generation():
     assert state.status()["state"] == "preparing"
     state.complete("r1")
     assert not state.begin("r2", "chat", 12, "Original", "key")
+
+
+def test_effort_inventory_tracks_removed_and_restored_weights(monkeypatch, tmp_path):
+    path = tmp_path / "approved.gguf"
+    monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: None)
+    monkeypatch.setattr(api.hf_manager, "find_reasoning_gguf", lambda: None)
+    saved = api.RetryReq(chat_id="a", thinking_effort="instant")
+    with pytest.raises(api.HTTPException) as exc:
+        api._check_saved_effort(saved)
+    assert exc.value.status_code == 409
+    monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: path)
+    api._check_saved_effort(saved)
+    assert api._approved_choices() == {"instant": path.name}

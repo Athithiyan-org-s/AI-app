@@ -2705,12 +2705,26 @@ function readModelPreference() {
   } catch { return {choice:"auto", previous:"medium"}; }
 }
 state.modelPreference = readModelPreference();
+function availableEfforts(data) {
+  if (data.generation_contract !== 2) return [];
+  const names = new Set(data.chat_models || data.models || []);
+  return efforts.filter(key => data.efforts?.includes(key) && (data.effort_models
+    ? names.has(data.effort_models[key])
+    : [...names].some(n => key === "instant" ? /-instruct-.*\.gguf$/i.test(n) : /-reasoning-.*\.gguf$/i.test(n))));
+}
+function clearModelWarning() {
+  if (/saved model|model unavailable|requested model|restart the local backend/i.test($("toast-text")?.textContent || "")) {
+    $("toast-close")?.click();
+    status("");
+  }
+}
 function selectEffort(choice) {
   if (choice !== "auto" && !state.efforts?.includes(choice)) {
     status(state.contract === 2 ? "The requested model is unavailable." : "Restart the local backend to enable model selection.", true);
     syncModelPill();
     return;
   }
+  clearModelWarning();
   const previous = efforts.indexOf(choice) > 0 ? choice : state.modelPreference.previous;
   state.modelPreference = {choice, previous};
   try { localStorage.setItem(preferenceKey, JSON.stringify(state.modelPreference)); }
@@ -2719,8 +2733,12 @@ function selectEffort(choice) {
 }
 function snapshotEffort() {
   const choice = state.modelPreference.choice;
-  if (choice === "auto" || (state.contract === 2 && state.efforts?.includes(choice))) return choice;
-  status("Select Auto or restart the updated backend to use the saved model.", true);
+  if (choice === "auto" || state.efforts?.includes(choice)) {
+    clearModelWarning();
+    return choice;
+  }
+  status($("ms-update").textContent, true);
+  showPicker("models");
   return null;
 }
 function syncModelPill() {
@@ -2737,7 +2755,13 @@ function syncModelPill() {
   slider.dataset.auto = String(mode === "auto");
   slider.setAttribute("aria-valuetext", choice === "auto" ? "Automatic. Adjust to choose effort." : label);
   slider.disabled = !state.efforts?.includes("medium");
-  $("ms-update").hidden = state.contract === 2 || state.contract === undefined;
+  const warning = $("ms-update");
+  warning.hidden = state.contract === undefined || (state.contract === 2 && (choice === "auto" || state.efforts.includes(choice)));
+  warning.textContent = state.contract === 2 ? "Saved model unavailable. Refresh models or select Auto." :
+    "Select Auto or restart the local backend to use the saved model.";
+  if (warning.hidden) clearModelWarning();
+  const selected = state.effortModels?.[choice];
+  if (selected && $("model").value !== selected) $("model").value = selected;
   for (const option of $("model-choices").children) {
     const key = option.dataset.mode;
     option.setAttribute("aria-checked", String(key === mode));
@@ -2842,16 +2866,14 @@ async function loadModels() {
   updateControls();
 
   try {
-    let saved = "";
-    try { saved = localStorage.getItem("ai-app-model") || ""; } catch {}
     const data = await api("/api/models");
     if (state.busy) return;
 
     state.presentationExport = data.presentation_export === true;
     state.contract = data.generation_contract || 1;
     state.targetedContinuation = data.targeted_continuation === true;
-    state.efforts = state.contract === 2 ? data.efforts || [] :
-      (data.chat_models || data.models || []).some(name => /reasoning/i.test(name)) ? efforts : ["instant"];
+    state.efforts = availableEfforts(data);
+    state.effortModels = data.effort_models || {};
     state.temporarySupported = data.temporary_text === true;
     state.models = data.models || [];
     state.chatModels = data.chat_models || state.models;
@@ -2886,10 +2908,9 @@ async function loadModels() {
       selector.append(option);
     }
 
-    const choice = state.chatModels.find(m => /^tfm-8b(?::latest)?$/i.test(m));
-    // Keep the existing selector as an internal compatibility control.
-    // Do not silently substitute a vision or embedding model for text chat.
-    selector.value = choice || "";
+    selector.value = state.effortModels[state.modelPreference.choice] ||
+      (state.chatModels.includes(state.activeModel) ? state.activeModel : state.chatModels[0]);
+    syncModelPill();
     state.lastSelectedModel = selector.value;
     state.online = true;
   } catch (error) {
@@ -3133,6 +3154,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   const submittedResources = state.attachedResources.slice();
   const submittedDraft = input.value;
   const generationEffort = snapshotEffort();
+  const generationModel = state.effortModels?.[generationEffort];
   if (!generationEffort) return;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
@@ -3333,7 +3355,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const payload = {
         chat_id: temporary ? "temporary" : generationChatId,
         temporary_history: temporary ? state.temporaryTurns.slice(-8) : [],
-        model: $("model").value,
+        model: generationModel,
         temporary: Boolean(state.temporaryChat),
         custom_instructions: $("pref-instructions")?.value?.trim() || null,
         response_length: $("pref-length")?.value || "auto",
@@ -4410,7 +4432,8 @@ document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("cl
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 $("model").addEventListener("change", () => {
   state.lastSelectedModel = $("model").value;
-  try { localStorage.setItem("ai-app-model", $("model").value); } catch {}
+  const key = efforts.find(k => state.effortModels?.[k] === $("model").value);
+  if (key) selectEffort(key === "instant" ? key : state.modelPreference.previous);
   syncIndicators();
   updateControls();
 });
