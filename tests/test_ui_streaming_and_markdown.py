@@ -44,16 +44,18 @@ def test_ui_markdown_loading_indicators_cancellation_and_diagnostics():
         msg_box.fill("Compare Python and JavaScript in a small Markdown table with 2 rows and a nested bullet list.")
         page.locator("#send").click()
 
-        # Wait briefly during generation to verify at most 1 active thinking/loading panel
+        # A fast reply may already have replaced the waiting indicator.
         page.wait_for_selector(".message.assistant", timeout=10000)
-        active_panels = page.locator('.thinking-panel[data-active="true"]').count()
+        assert page.locator(".message.assistant .thinking-panel").count() == 0
+        assert "Loading model" not in page.locator(".message.assistant").last.inner_text()
+        active_panels = page.locator(".message.assistant .response-wait").count()
         assert active_panels <= 1, f"Duplicate active loading panels detected: {active_panels}"
 
-        # Wait for generation to finish (#send becomes visible again)
-        page.wait_for_function("() => !document.getElementById('send')?.hidden", timeout=45000)
+        # The empty composer may return to Voice instead of Send.
+        page.wait_for_function("() => document.getElementById('stop').hidden", timeout=45000)
 
         # Loading indicator must be removed / hidden after completion and never saved as assistant text
-        assert page.locator('.thinking-panel[data-active="true"]').count() == 0
+        assert page.locator(".response-wait, .thinking-panel").count() == 0
         last_text = page.locator(".message.assistant .message-text").last.inner_text()
         assert len(last_text.strip()) > 20
         assert "Thinking…" not in last_text
@@ -67,8 +69,8 @@ def test_ui_markdown_loading_indicators_cancellation_and_diagnostics():
         page.wait_for_selector("#stop:not([hidden])", timeout=10000)
         page.wait_for_timeout(900)
         page.locator("#stop").click()
-        page.wait_for_function("() => !document.getElementById('send')?.hidden", timeout=10000)
-        assert page.locator('.thinking-panel[data-active="true"]').count() == 0
+        page.wait_for_function("() => document.getElementById('stop').hidden", timeout=10000)
+        assert page.locator(".response-wait, .thinking-panel").count() == 0
 
         # 3. Verify Developer diagnostics displays real metrics (without conversation text)
         page.locator("#account-menu-btn").click()

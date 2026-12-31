@@ -9,6 +9,6 @@ Prioritize intelligence and response quality. Preserve verified startup and stre
 
 ## Response generation and presentation
 
-Keep the verified composer, navigation and streaming behavior. Reuse the loaded approved model whenever feasible. Keep technical inference states in diagnostics. Show one subtle waiting indicator, show reasoning only during genuine reasoning, and never expose private traces. Stream without synthetic delays. Clean up the composer, sidebar and waiting state on every terminal path.
+Preserve ChatGPT-style observable response behavior and the verified composer, navigation and streaming functionality. Reattach only to the matching active conversation and request. Never resubmit inference on refresh. Reuse the loaded approved model whenever feasible. Keep technical inference states in diagnostics. Show one subtle waiting indicator, show reasoning only during genuine reasoning, and never expose private traces. Stream without synthetic delays. Clean up the composer, sidebar and waiting state on every terminal path.
 
 Adapt response depth, structure and format to the current task and explicit instructions. Preserve relevant earlier constraints through revisions and discard unrelated context. Use editable writing blocks for standalone drafts. Keep controls and metadata separate from content in persistence, clipboard, export, speech and subsequent turns. Custom model training is excluded.
