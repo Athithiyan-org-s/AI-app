@@ -16,7 +16,6 @@ const state = {
   execution: "",
   config: null,
   modelLoading: false,
-  lastSelectedModel: "",
   generationPhase: "",
   generationState: "idle", // idle | preparing | generating | completed | cancelled | failed
   lastOutcome: "",
@@ -107,7 +106,9 @@ function displayChatTitle(title) {
 }
 
 function formatModelName(raw) {
-  if (!raw || /\.gguf$|^tfm-/i.test(raw)) return /reasoning/i.test(raw || "") ? "TFA 1.1 ? Reasoning" : "TFA 1.1";
+  if (!raw) return "Auto";
+  if (raw === instantId) return "TFA 1.1 Instant";
+  if (raw === thinkingId) return "TFA 1.1 Thinking";
   return raw;
 }
 
@@ -257,6 +258,7 @@ function getFriendlyErrorMessage(error, context = "") {
 
   if (error.httpStatus === 401 || /auth|401|403/i.test(lower)) return "Authentication failed. Please check your settings.";
   if (error.httpStatus === 429 || /busy|concurrent|rate limit/i.test(lower)) return "Server is busy. Please wait and try again.";
+  if (Object.hasOwn(modelErrors, code)) return modelErrors[code];
   if (/cancelled|stopped/i.test(code)) return "Generation stopped.";
   if (code === "token_budget_exhausted") return "Response reached the generation token limit. Click Continue response to finish.";
   if (code === "model_warming_up") return "Model is still warming up. Please try again in a moment.";
@@ -1999,6 +2001,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
   try {
     const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
       content: editedContent,
+      model: modelForEffort(editEffort),
       thinking_effort: editEffort === "auto" ? undefined : editEffort,
       temporary: Boolean(state.temporaryChat),
       custom_instructions: $("pref-instructions")?.value?.trim() || null,
@@ -2007,7 +2010,10 @@ async function runInlineEditGeneration(messageId, editedContent) {
       use_memory: $("pref-memory") ? Boolean($("pref-memory").checked) : true,
       use_web_search: $("pref-web-search") ? Boolean($("pref-web-search").checked) : true,
     }, controller.signal));
-    if (!resp.ok) throw new Error("Failed to edit message.");
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(modelErrors[data.detail?.code] || "Failed to edit message.");
+    }
     let editGenerating = false;
     const completed = await readStream(
       resp,
@@ -2648,7 +2654,7 @@ function computeUnifiedStatus() {
   if (state.tunnelStatus === "timeout" || state.tunnelStatus === "stream_interrupted") return { label: "Recovering", cls: "is-warning" };
   if (state.modelLoading) return { label: "Initializing", cls: "is-loading" };
   if (state.lastOutcome === "interrupted") return { label: "Recovering", cls: "is-warning" };
-  if (!state.chatModels.length && window.workspaceFetch) return { label: "Unavailable", cls: "is-offline" };
+  if (state.registryError || !state.chatModels.length) return { label: "Models unavailable", cls: "is-offline" };
   return { label: "Ready", cls: "is-ready" };
 }
 
@@ -2681,7 +2687,12 @@ function syncIndicators() {
 
   if ($("conn-detail-status")) $("conn-detail-status").textContent = label;
   if ($("conn-detail-backend")) $("conn-detail-backend").textContent = backendText;
-  if ($("conn-detail-model")) $("conn-detail-model").textContent = $("model").value ? formatModelName($("model").value) : "Unavailable";
+  if ($("conn-detail-model")) {
+    const selected = state.modelPreference?.model;
+    $("conn-detail-model").textContent = !selected ? "Choose model" : selected === "auto" ? "Auto" :
+      formatModelName(selected) + (!state.chatModels.includes(selected) ? " (unavailable)" :
+        state.loadedModels?.includes(selected) ? " (loaded)" : " (installed)");
+  }
   if ($("conn-detail-embed")) {
     $("conn-detail-embed").textContent = state.embeddingModels.length
       ? "Ready (" + state.embeddingModels.map(formatModelName).join(", ") + ")"
@@ -2692,60 +2703,124 @@ function syncIndicators() {
 
 const efforts = ["instant", "low", "medium", "high", "extra_high"];
 const effortNames = ["Instant", "Low", "Medium", "High", "Extra High"];
-const preferenceKey = "tf-model-preference-v2";
-function readModelPreference() {
+const preferenceKey = "tf-model-preference-v3";
+// Canonical IDs are the approved GGUF basenames used by llama.cpp telemetry.
+// The legacy table only decodes saved settings. Availability comes from /api/models.
+const instantId = "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf";
+const thinkingId = "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf";
+function modelForEffort(choice) {
+  return choice === "auto" ? "auto" : choice === "instant" ? instantId :
+    efforts.includes(choice) ? thinkingId : null;
+}
+function normalizeSelection(saved, aliases = {}) {
+  const previous = efforts.indexOf(saved?.previous) > 0 ? saved.previous : "medium";
+  const raw = String(saved?.model ?? saved?.model_id ?? saved?.choice ?? saved ?? "")
+    .trim().toLowerCase().replace(/\s*·\s*/g, " ");
+  const match = id => id.toLowerCase() === raw || aliases[id]?.some(name => name.toLowerCase() === raw);
+  let choice;
+  if (raw === "auto") choice = "auto";
+  else if (match(instantId) || ["instant","instruct","ministral-instruct","tfa 1.1 instant"].includes(raw)) choice = "instant";
+  else if (match(thinkingId) || ["thinking","reasoning","ministral-reasoning","tfa 1.1 thinking","tfa 1.1 reasoning","deep reasoning"].includes(raw)) {
+    const level = saved?.effort ?? saved?.choice;
+    choice = efforts.indexOf(level) > 0 ? level : raw === "deep reasoning" ? "high" : previous;
+  } else if (efforts.includes(raw)) choice = raw;
+  else return {choice:"invalid", model:null, previous};
+  return {model:modelForEffort(choice), choice, previous:efforts.indexOf(choice) > 0 ? choice : previous};
+}
+function readModelPreference(storage = null, aliases = {}) {
   try {
-    const saved = JSON.parse(localStorage.getItem(preferenceKey));
-    if (saved && ["auto", ...efforts].includes(saved.choice)) {
-      return {choice:saved.choice, previous:efforts.indexOf(saved.choice) > 0 ? saved.choice :
-        efforts.indexOf(saved.previous) > 0 ? saved.previous : "medium"};
+    storage ??= window.localStorage;
+    for (const key of [preferenceKey, "tf-model-preference-v2"]) {
+      const raw = storage.getItem(key);
+      if (raw != null) {
+        try { return normalizeSelection(JSON.parse(raw), aliases); }
+        catch { return normalizeSelection(raw, aliases); }
+      }
     }
-    const old = ["auto","instant","medium","high"][Number(localStorage.getItem("tf-thinking-effort"))];
-    return {choice:old || "auto", previous:old === "high" ? "high" : "medium"};
-  } catch { return {choice:"auto", previous:"medium"}; }
+    const legacy = storage.getItem("tf-thinking-effort");
+    const model = storage.getItem("ai-app-model") || storage.getItem("ai-app-mode");
+    if (legacy != null && legacy !== "") {
+      return normalizeSelection(["auto","instant","medium","high","extra_high"][legacy] ?? legacy, aliases);
+    }
+    return normalizeSelection(model || "auto", aliases);
+  } catch { return normalizeSelection("invalid"); }
+}
+function persistSelection(pref) {
+  if (!pref.model) return;
+  try {
+    localStorage.setItem(preferenceKey, JSON.stringify({model:pref.model, effort:pref.choice, previous:pref.previous}));
+  } catch { status("This selection will last until refresh."); }
 }
 state.modelPreference = readModelPreference();
-function availableEfforts(data) {
-  if (data.generation_contract !== 2) return [];
+function selectionCapabilities(data) {
   const names = new Set(data.chat_models || data.models || []);
-  return efforts.filter(key => data.efforts?.includes(key) && (data.effort_models
-    ? names.has(data.effort_models[key])
-    : [...names].some(n => key === "instant" ? /-instruct-.*\.gguf$/i.test(n) : /-reasoning-.*\.gguf$/i.test(n))));
+  const compatible = data.generation_contract === 2 && Array.isArray(data.efforts) &&
+    (data.model_selection_contract == null || data.model_selection_contract === 1);
+  const models = {};
+  if (compatible) for (const key of efforts) {
+    const id = modelForEffort(key);
+    if (data.efforts.includes(key) && names.has(id) &&
+        (!data.effort_models || data.effort_models[key] === id)) models[key] = id;
+  }
+  return {compatible, models};
 }
+function selectionProblem(choice) {
+  if (choice === "invalid") return "Unrecognized saved model. Choose a model to continue.";
+  if (state.registryError) return state.registryError;
+  if (state.contract !== undefined && !state.online) return "Connection lost. Your selection is saved. Reconnect to continue.";
+  if (state.contract === undefined) return "";
+  if (!state.chatModels.length) return "No approved chat models found. Refresh models in Settings.";
+  if (choice === "auto") return "";
+  if (!state.manualSelection) return "This backend cannot apply manual model choices. Update the backend or choose Auto.";
+  if (!state.chatModels.includes(modelForEffort(choice))) return "Saved model missing or unverified. Refresh models or choose another model.";
+  if (!state.efforts.includes(choice)) return "This backend does not support the selected effort. Choose a supported level.";
+  return "";
+}
+const modelErrors = {
+  invalid_model:"Unknown saved model. Choose an installed model.",
+  model_effort_conflict:"Model and effort do not match. Select the model again.",
+  model_unavailable:"Selected model missing or unverified. Refresh models or choose another model.",
+  model_initialization_failed:"The installed model could not start. Check available memory and retry."
+};
 function clearModelWarning() {
-  if (/saved model|model unavailable|requested model|restart the local backend/i.test($("toast-text")?.textContent || "")) {
+  const text = $("toast-text")?.textContent;
+  if (text && (text === state.modelWarning || Object.values(modelErrors).includes(text))) {
     $("toast-close")?.click();
     status("");
   }
+  state.modelWarning = "";
 }
 function selectEffort(choice) {
-  if (choice !== "auto" && !state.efforts?.includes(choice)) {
-    status(state.contract === 2 ? "The requested model is unavailable." : "Restart the local backend to enable model selection.", true);
+  const problem = selectionProblem(choice);
+  if (problem && choice !== "auto") {
+    state.modelWarning = problem;
+    status(problem, true);
     syncModelPill();
     return;
   }
   clearModelWarning();
-  const previous = efforts.indexOf(choice) > 0 ? choice : state.modelPreference.previous;
-  state.modelPreference = {choice, previous};
-  try { localStorage.setItem(preferenceKey, JSON.stringify(state.modelPreference)); }
-  catch { status("This selection will last until refresh."); }
+  state.modelPreference = normalizeSelection({choice, previous:state.modelPreference.previous});
+  state.preferenceMigrated = true;
+  persistSelection(state.modelPreference);
   syncModelPill();
 }
 function snapshotEffort() {
   const choice = state.modelPreference.choice;
-  if (choice === "auto" || state.efforts?.includes(choice)) {
+  const problem = selectionProblem(choice);
+  if (!problem) {
     clearModelWarning();
     return choice;
   }
-  status($("ms-update").textContent, true);
+  state.modelWarning = problem;
+  status(problem, true);
   showPicker("models");
   return null;
 }
 function syncModelPill() {
   const {choice, previous} = state.modelPreference;
   const mode = efforts.indexOf(choice) > 0 ? "thinking" : choice;
-  const index = efforts.indexOf(choice === "auto" ? previous : choice);
-  const label = choice === "auto" ? "Auto" : effortNames[index];
+  const index = efforts.indexOf(efforts.includes(choice) ? choice : previous);
+  const label = choice === "invalid" ? "Choose model" : choice === "auto" ? "Auto" : effortNames[index];
   const pill = $("model-pill");
   $("model-pill-label").textContent = "TFA 1.1 · " + label;
   pill.setAttribute("aria-label", "TFA 1.1 " + label + (state.busy ? " for next response" : ""));
@@ -2756,12 +2831,10 @@ function syncModelPill() {
   slider.setAttribute("aria-valuetext", choice === "auto" ? "Automatic. Adjust to choose effort." : label);
   slider.disabled = !state.efforts?.includes("medium");
   const warning = $("ms-update");
-  warning.hidden = state.contract === undefined || (state.contract === 2 && (choice === "auto" || state.efforts.includes(choice)));
-  warning.textContent = state.contract === 2 ? "Saved model unavailable. Refresh models or select Auto." :
-    "Select Auto or restart the local backend to use the saved model.";
-  if (warning.hidden) clearModelWarning();
-  const selected = state.effortModels?.[choice];
-  if (selected && $("model").value !== selected) $("model").value = selected;
+  warning.textContent = selectionProblem(choice);
+  warning.hidden = !warning.textContent;
+  const selected = choice === "auto" ? state.activeModel : state.modelPreference.model;
+  if ($("model").value !== selected) $("model").value = selected || "";
   for (const option of $("model-choices").children) {
     const key = option.dataset.mode;
     option.setAttribute("aria-checked", String(key === mode));
@@ -2799,7 +2872,12 @@ function showPicker(panel, restore = false) {
   const focus = panel === "models" ? $("model-choices").querySelector('[aria-checked="true"]:enabled') || $("model-choices").firstElementChild : $("ms-top-row");
   focus.focus({preventScroll:true});
 }
-$("model-pill").onclick = () => showPicker($("effort-menu").hidden && $("model-menu").hidden ? "effort" : null);
+$("model-pill").onclick = () => {
+  const opening = $("effort-menu").hidden && $("model-menu").hidden;
+  if (opening && !state.busy && !state.modelLoading && (!state.manualSelection || state.registryError ||
+      selectionProblem(state.modelPreference.choice))) loadModels().catch(() => {});
+  showPicker(opening ? "effort" : null);
+};
 $("ms-top-row").onclick = () => showPicker("models");
 $("ms-slider").oninput = event => selectEffort(efforts[event.target.valueAsNumber]);
 $("ms-slider").onclick = event => {
@@ -2857,23 +2935,32 @@ function inferTunnelCode(error) {
 }
 
 async function loadModels() {
-  if (state.busy) return;
+  if (state.busy || state.modelLoading) return;
   const selector = $("model");
-  const previous = selector.value;
-  if (previous) state.lastSelectedModel = previous;
   state.modelLoading = true;
   syncIndicators();
   updateControls();
 
   try {
-    const data = await api("/api/models");
+    const data = await api("/api/models", {cache:"no-store", signal:AbortSignal.timeout?.(10000)});
     if (state.busy) return;
 
     state.presentationExport = data.presentation_export === true;
     state.contract = data.generation_contract || 1;
     state.targetedContinuation = data.targeted_continuation === true;
-    state.efforts = availableEfforts(data);
-    state.effortModels = data.effort_models || {};
+    const capabilities = selectionCapabilities(data);
+    state.selectionContract = data.model_selection_contract ?? null;
+    state.manualSelection = capabilities.compatible;
+    state.registryError = "";
+    state.effortModels = capabilities.models;
+    state.efforts = Object.keys(capabilities.models);
+    if (!state.preferenceMigrated) {
+      if (!state.modelPreference.model) state.modelPreference = readModelPreference(null, data.model_aliases);
+      if (state.modelPreference.model) {
+        persistSelection(state.modelPreference);
+        state.preferenceMigrated = true;
+      }
+    }
     state.temporarySupported = data.temporary_text === true;
     state.models = data.models || [];
     state.chatModels = data.chat_models || state.models;
@@ -2886,19 +2973,14 @@ async function loadModels() {
 
     selector.replaceChildren();
     if (!state.chatModels.length) {
-      const emptyLabels = {
-        tunnel_offline: "Engine offline",
-        auth_failed: "Auth failed",
-        misconfigured: "Config error",
-        timeout: "Timed out"
-      };
       const option = document.createElement("option");
       option.value = "";
-      option.textContent = emptyLabels[state.tunnelStatus] || "No installed models";
+      option.textContent = "No approved chat models";
       selector.append(option);
-      const err = new Error(data.message || "No local models available.");
-      err.code = state.tunnelStatus || "tunnel_offline";
-      throw err;
+      state.online = true;
+      state.tunnelStatus = "model_unavailable";
+      syncModelPill();
+      return;
     }
 
     for (const name of state.chatModels) {
@@ -2908,14 +2990,17 @@ async function loadModels() {
       selector.append(option);
     }
 
-    selector.value = state.effortModels[state.modelPreference.choice] ||
-      (state.chatModels.includes(state.activeModel) ? state.activeModel : state.chatModels[0]);
-    syncModelPill();
-    state.lastSelectedModel = selector.value;
     state.online = true;
+    syncModelPill();
+    if (!selectionProblem(state.modelPreference.choice)) clearModelWarning();
   } catch (error) {
     if (!state.busy) {
+      state.registryError = [401,403].includes(error.httpStatus)
+        ? "Model inventory access denied. Check your session."
+        : "Cannot reach the model inventory. Reconnect and try again.";
+      state.modelWarning = state.registryError;
       state.chatModels = [];
+      state.efforts = [];
       state.loadedModels = [];
       state.tunnelStatus = inferTunnelCode(error);
       selector.replaceChildren();
@@ -2927,6 +3012,7 @@ async function loadModels() {
           ? "Inference unavailable"
           : "Models unavailable";
       selector.append(option);
+      throw new Error(state.registryError, {cause:error});
     }
     throw error;
   } finally {
@@ -2974,11 +3060,13 @@ async function checkConnection() {
   try {
     const wasOnline = state.online;
     const wasTunnelHealthy = state.tunnelStatus === "online" && state.chatModels.length > 0;
-    const nextConfig = await api("/api/config", { signal: controller.signal });
+    const nextConfig = await api("/api/config", { signal: controller.signal, cache:"no-store" });
     if (state.busy || controller.signal.aborted) return;
     state.config = nextConfig;
     setOnline(true);
-    if (!wasOnline || !state.chatModels.length || state.tunnelStatus !== "online") {
+    if (!wasOnline || !state.chatModels.length || state.tunnelStatus !== "online" ||
+        (nextConfig.model_selection_contract ?? null) !== state.selectionContract ||
+        (state.manualSelection && state.modelPreference.model && selectionProblem(state.modelPreference.choice))) {
       try {
         await loadModels();
         if (!state.busy && !controller.signal.aborted && (!wasOnline || !wasTunnelHealthy) && state.chatModels.length) {
@@ -3154,7 +3242,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   const submittedResources = state.attachedResources.slice();
   const submittedDraft = input.value;
   const generationEffort = snapshotEffort();
-  const generationModel = state.effortModels?.[generationEffort];
+  const generationModel = modelForEffort(generationEffort);
   if (!generationEffort) return;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
@@ -3384,8 +3472,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const response = await (window.workspaceFetch || fetch)(endpoint, json("POST", payload, signal));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
-        const err = new Error(data.error || data.detail || ("Request failed (" + response.status + ")"));
-        err.code = data.code || "";
+        const err = new Error(data.error || data.detail?.message || (typeof data.detail === "string" && data.detail) || ("Request failed (" + response.status + ")"));
+        err.code = data.detail?.code || data.code || "";
+        err.httpStatus = response.status;
         throw err;
       }
 
@@ -3625,7 +3714,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         const saved = await api("/api/chats/" + generationChatId);
         if (!retry && state.selected === generationChatId && pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
           if (stats && Object.keys(stats).length) {
-            stats = { ...stats, model: stats.model || $("model").value };
+            stats = { ...stats, model: stats.model || generationModel };
           }
           showChat(saved, shouldPreserveScroll, Boolean(failure));
           const partial = addMessage("assistant", pending, { render: true });
@@ -3646,7 +3735,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             const mergedStats = {
               ...(lastMsg.stats || {}),
               ...stats,
-              model: stats.model || lastMsg.stats?.model || $("model").value,
+              model: stats.model || lastMsg.stats?.model || generationModel,
               think: stats.think ?? lastMsg.stats?.think ?? currentThink,
               thinking_ms: stats.thinking_ms || lastMsg.stats?.thinking_ms || (currentThink && clientThinkingMs > 0 ? clientThinkingMs : undefined),
               skipped_thinking: Boolean(skippedThinking || stats.skipped_thinking || lastMsg.stats?.skipped_thinking)
@@ -3732,6 +3821,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       state.lastOutcome = "";
       state.interruptedReason = "";
       status("");
+    } else if (failure && Object.hasOwn(modelErrors, failureCode)) {
+      state.lastOutcome = "";
+      state.interruptedReason = "";
+      state.modelWarning = modelErrors[failureCode];
+      status(state.modelWarning, true);
     } else if (failure) {
       state.lastOutcome = "interrupted";
       state.interruptedReason = failureCode || "";
@@ -4437,19 +4531,18 @@ document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("cl
 
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 $("model").addEventListener("change", () => {
-  state.lastSelectedModel = $("model").value;
   const key = efforts.find(k => state.effortModels?.[k] === $("model").value);
   if (key) selectEffort(key === "instant" ? key : state.modelPreference.previous);
   syncIndicators();
   updateControls();
 });
 
-try { localStorage.removeItem("ai-app-mode"); } catch {}
+
 
 $("refresh-models")?.addEventListener("click", async () => {
   try {
     await loadModels();
-    status(state.chatModels.length + " model(s) ready.");
+    status(state.chatModels.length + " approved model(s) installed.");
   } catch (error) {
     status(error.message, true);
     scheduleNextCheck();
@@ -4602,17 +4695,19 @@ async function loadModelsSettingsUI() {
   if (!box) return;
   try {
     const [mData, tel] = await Promise.all([
-      fetch("/api/models").then(r => r.json()),
-      fetch("/api/telemetry").then(r => r.json()),
+      api("/api/models", {cache:"no-store"}),
+      api("/api/telemetry").catch(() => ({})),
     ]);
     const inf = tel.inference || {};
     const models = mData.models || [];
     const loaded = mData.loaded_models || [];
     const lines = [
       `Active Engine: ${inf.engine || "llama.cpp (CUDA)"} (${inf.status || "stopped"})`,
-      `Active Model: ${inf.active_model || (loaded[0] || "None loaded")}`,
+      `Active Model: ${loaded[0] || "None loaded"}`,
       `Context Window: ${inf.context_length || 4096} tokens · GPU Layers: ${inf.gpu_layers_loaded || 0}`,
-      `Automatic Routing: Enabled (intent, coding, math, vision, and hardware-aware)`,
+      "Selected model: " + (state.modelPreference.model || "Choose an installed model"),
+      "Effort: " + state.modelPreference.choice,
+      "Manual selection: " + (selectionCapabilities(mData).compatible ? "Supported" : "Backend update required"),
       "",
       `Installed GGUF Models (${models.length}):`,
       ...(models.length ? models.map(m => `• ${m}${loaded.includes(m) ? " [Loaded]" : ""}`) : ["• No local GGUF models found"]),

@@ -13,7 +13,7 @@
   <script src="/vendor/prism.min.js" defer></script>
   <script src="/markdown.js?v=8" defer></script>
   <script src="/widgets.js?v=5" defer></script>
-  <script src="/app.js?v=64" defer></script>
+  <script src="/app.js?v=65" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
@@ -315,7 +315,7 @@
                       <input id="ms-slider" type="range" min="0" max="4" step="1" value="2" aria-label="Reasoning effort">
                       <div aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
                     </div>
-                    <small id="ms-update" hidden>Restart the local backend to enable model selection.</small>
+                    <small id="ms-update" role="status" hidden></small>
                   </div>
                   <div id="model-menu" class="popover model-menu" hidden>
                     <div id="model-heading">Select model</div>

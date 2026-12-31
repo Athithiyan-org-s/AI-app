@@ -92,3 +92,46 @@ def test_audit_storage_plugins_and_stream_ownership():
           return result;
         }""") == "AB"
         browser.close()
+
+
+def test_preference_migration_contract_recovery_and_cold_selection():
+    instruct = "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+    reasoning = "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf"
+    registry = {"models": [instruct, reasoning], "loaded_models": [], "engine_running": False}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page()
+        page.add_init_script("""localStorage.setItem("tf-model-preference-v2",
+            JSON.stringify({choice:"instant", previous:"high"}))""")
+        page.route("**/api/models", lambda r: r.fulfill(json=registry))
+        page.goto("http://127.0.0.1:8000/")
+        page.wait_for_function("state.contract === 1 && !state.modelLoading")
+        assert page.evaluate("snapshotEffort()") is None
+        assert "manual" in page.locator("#toast-text").text_content()
+        assert page.evaluate("state.modelPreference.model") == instruct
+        registry.update(generation_contract=2, model_selection_contract=1,
+                        efforts=["auto", "instant", "low", "medium", "high", "extra_high"],
+                        effort_models={level: instruct if level == "instant" else reasoning
+                                       for level in ["instant", "low", "medium", "high", "extra_high"]})
+        page.evaluate("loadModels()")
+        assert page.is_hidden("#toast")
+        assert page.evaluate("snapshotEffort()") == "instant"
+        assert page.evaluate("state.loadedModels.length") == 0
+        page.evaluate("selectEffort('extra_high')")
+        page.reload()
+        page.wait_for_function("state.manualSelection && !state.modelLoading")
+        assert page.evaluate("snapshotEffort()") == "extra_high"
+        assert page.evaluate("state.modelPreference.model") == reasoning
+        assert page.evaluate("localStorage.getItem('tf-model-preference-v2')") is not None
+        registry["models"] = [instruct]
+        page.evaluate("loadModels()")
+        assert page.evaluate("snapshotEffort()") is None
+        assert page.evaluate("state.modelPreference.model") == reasoning
+        page.evaluate("selectEffort('instant')")
+        assert page.evaluate("snapshotEffort()") == "instant"
+        assert page.is_hidden("#toast")
+        assert page.evaluate("normalizeSelection('obsolete-model').choice") == "invalid"
+        assert page.evaluate("normalizeSelection('TFA 1.1 Thinking').choice") == "medium"
+        page.evaluate("selectEffort('auto')")
+        assert page.evaluate("snapshotEffort()") == "auto"
+        browser.close()
