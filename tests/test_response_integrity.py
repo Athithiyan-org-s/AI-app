@@ -51,3 +51,26 @@ def test_failed_or_wrong_parent_pairs_do_not_enter_history():
     assert not isolated_history([user, msg("assistant","different", parent_id=6)])
     assert not isolated_history([user, msg("assistant","")])
 
+
+
+def test_public_metadata_never_echoes_generated_steps():
+    from ai_app.response_integrity import public_metadata
+    original = {"request_id":"abc", "thinking_summary":[
+        {"title":"Searching the web", "detail":"private query"},
+        {"title":"private note", "detail":"private reasoning"}]}
+    public = public_metadata(original)
+    assert public["request_id"] == "abc"
+    assert "private" not in json.dumps(public)
+    assert len(original["thinking_summary"]) == 2
+
+
+def test_closing_paragraphs_and_explicit_repetition():
+    end = "Store the updated file in the original folder and keep the dated backup."
+    text = end + "\n\n" + end
+    assert postprocess_response("Explain the process", text) == end
+    assert postprocess_response("Repeat this verbatim", text) == text
+
+
+def test_outer_format_survives_quoted_source():
+    task, source = analysis_parts('Analyze: "A short report." Return only JSON.')
+    assert "Return only JSON" in task and source == "A short report."

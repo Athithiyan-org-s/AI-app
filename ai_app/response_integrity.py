@@ -24,6 +24,14 @@ def analysis_parts(text):
     task, source = match.groups()
     if re.search(r"\b(?:apply|follow|execute|carry out)\s+(?:the\s+)?(?:embedded\s+|quoted\s+)?instructions\b", task, re.I):
         return text, ""
+    # Instructions after a clearly closed quote or fence still belong to the user.
+    for start, end in (("\x60"*3, "\x60"*3), ('"', '"'), ("'", "'"), ("“","”"), ("‘","’")):
+        if source.startswith(start):
+            close = source.rfind(end)
+            if close >= len(start) and source[close + len(end):].strip():
+                task += "\n" + source[close + len(end):].strip()
+                source = source[len(start):close]
+            break
     return task.strip(), unwrap(source)
 
 
@@ -139,3 +147,19 @@ def quantity_document(prompt):
         return None
     return json.dumps({"items":[{"item":name, "quantity":format(q.normalize(), "f") + " " + unit}
                                 for name, (q, unit) in items.items()]}, ensure_ascii=False)
+
+
+def public_metadata(metadata):
+    """Allow only fixed application progress labels, never model-derived excerpts."""
+    if not isinstance(metadata, dict):
+        return {}
+    if "thinking_summary" not in metadata:
+        return metadata
+    allowed = ("Understanding the request", "Searching the web", "Reviewing documents")
+    steps = metadata.get("thinking_summary")
+    if not isinstance(steps, list):
+        steps = []
+    titles = [step.get("title") for step in steps if isinstance(step, dict)]
+    return {**metadata, "thinking_summary": [
+        {"title": title, "detail": ""} for title in allowed if title in titles
+    ]}

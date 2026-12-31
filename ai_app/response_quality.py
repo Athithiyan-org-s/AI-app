@@ -658,6 +658,14 @@ def postprocess_response(
     if not re.search(r"\b\d+\s+(?:sentences?|lines?|words?)\b", prompt or "", re.IGNORECASE):
         out = _ARBITRARY_LIMIT_RE.sub("", out).strip()
 
+    # Drop exact duplicated closing paragraphs only in ordinary explanatory prose.
+    if (not c.get("deliverable") and not re.search(r"\b(?:repeat|verbatim|poem|lyrics|transcribe|quote)\b", prompt or "", re.I)
+            and not re.search(r"(?m)^(?:\s*(?:\x60{3}|~{3}|[|>])|    )", out)):
+        paragraphs = re.split(r"\n{2,}", out)
+        while len(paragraphs) > 1 and len(paragraphs[-1].strip()) >= 60 and paragraphs[-1].strip() == paragraphs[-2].strip():
+            duplicate = paragraphs.pop()
+            out = out[:-len(duplicate)].rstrip()
+
     # Remove dangling empty trailing heading (e.g., "### Example" with no body)
     out = _TRAILING_HEADING_RE.sub("", out).rstrip()
 

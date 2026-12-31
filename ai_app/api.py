@@ -42,7 +42,7 @@ from .inference import LlamaCppEngine
 from .math_engine import evaluate_math
 from .logic_engine import evaluate_logic
 from .optimizer import HybridOptimizer
-from .response_integrity import analysis_parts, frame_source, isolated_history, quantity_document, suspect_answer, reference
+from .response_integrity import analysis_parts, frame_source, isolated_history, quantity_document, suspect_answer, reference, public_metadata
 from .response_quality import (
     _ONLY_JSON_RE,
     StreamingThinkFilter,
@@ -754,7 +754,8 @@ def _serialize_message(m: Message) -> dict[str, Any]:
             meta = json.loads(m.metadata_json or "{}")
         except Exception:
             meta = {}
-    structured = meta.get("structured_response") if isinstance(meta, dict) else None
+    meta = public_metadata(meta)
+    structured = meta.get("structured_response")
     if not structured and m.role == "assistant" and content:
         structured = parse_response_blocks(content, response_id=f"m{m.id}").model_dump()
     return {
@@ -774,7 +775,7 @@ def _serialize_message(m: Message) -> dict[str, Any]:
                 "version_id": v.get("version_id"),
                 "content": v.get("content", ""),
                 "model": v.get("model", ""),
-                "metadata": v.get("metadata", {}),
+                "metadata": public_metadata(v.get("metadata", {})),
                 "created_at": v.get("created_at"),
                 "branch_id": v.get("branch_id", "main"),
             }
@@ -1379,7 +1380,7 @@ def _build_generation_response(
         raise HTTPException(422, str(exc)) from exc
 
     def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
-        enriched_stats = dict(stats_obj or {})
+        enriched_stats = dict(public_metadata(stats_obj or {}))
         enriched_stats["request_id"] = req_id
         if content and "structured_response" not in enriched_stats:
             rid = str(enriched_stats.get("request_id") or uuid.uuid4().hex[:12])
@@ -1434,7 +1435,9 @@ def _build_generation_response(
     def event_stream():
         nonlocal durable_msg_id
         def emit(obj: dict[str, Any]) -> dict[str, Any]:
-            return obj
+            if "stats" in obj:
+                obj["stats"] = public_metadata(obj["stats"])
+            return public_metadata(obj)
 
         if getattr(req, "temporary", False) and (route.needs_image_gen or route.needs_dev_agent):
             yield emit({"type": "error", "message": "Temporary chats support text conversation only."})
@@ -1633,7 +1636,8 @@ def _build_generation_response(
                 project_context = ""
 
         web_context = ""
-        if getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
+        explicit_search = re.search(r"\b(?:search (?:the )?web|look up|fact.check|verify online)\b", prompt, re.I)
+        if (not source_data or explicit_search) and getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
             yield emit({"type": "status", "phase": "searching"})
             sres = web_engine.search_web(prompt, max_results=4)
             yield emit({"type": "status", "phase": "preparing"})
@@ -1650,7 +1654,12 @@ def _build_generation_response(
                 mems = knowledge.retrieve_relevant_memories(prompt, project_id=effective_project_id, limit=4)
                 if mems:
                     mem_parts.append("[Relevant saved user/project memory]:\n" + "\n".join(f"- {m['content']}" for m in mems))
-                if getattr(route, "context_relevance", "full") != "minimal":
+                # Saved preferences remain available. Raw turns from other chats
+                # require an explicit request for conversation history.
+                recall_history = re.search(
+                    r"\b(?:previous|prior|past|another|other|earlier|last)\s+(?:chats?|conversations?|discussions?)\b",
+                    prompt, re.I)
+                if recall_history and getattr(route, "context_relevance", "full") != "minimal":
                     hist_hits = knowledge.retrieve_relevant_history(prompt, exclude_chat_id=chat_id, project_id=effective_project_id, limit=2)
                     if hist_hits:
                         mem_parts.append(
@@ -1662,7 +1671,7 @@ def _build_generation_response(
                 mem_context = ""
 
         doc_context = ""
-        if not getattr(req, "temporary", False) and not is_simple_social and (effective_project_id or "document_analysis" in route.intents):
+        if not source_data and not getattr(req, "temporary", False) and not is_simple_social and (effective_project_id or "document_analysis" in route.intents):
             try:
                 query = prompt
                 if "follow_up" in route.intents:
@@ -2308,7 +2317,7 @@ def _checkpoint_assistant_message(
             raise HTTPException(409, "The response is no longer available.")
         if meta.get("request_id") and m.generation_id and meta["request_id"] != m.generation_id:
             raise HTTPException(409, "A different request owns this response.")
-        meta = {**meta, "request_id": m.generation_id, "finish_reason": finish_reason}
+        meta = {**public_metadata(meta), "request_id": m.generation_id, "finish_reason": finish_reason}
         versions = _parse_versions(m)
         sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
         if versions:

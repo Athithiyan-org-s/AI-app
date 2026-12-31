@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 from collections import OrderedDict
@@ -190,16 +191,17 @@ def pack_context_messages(
                 seen_bullets.add(bullet)
                 bullets.append(bullet)
         summary_msg = {
-            "role": "system",
-            "content": "Prior conversation summary (newer modifications override conflicting older ones; retain unchanged constraints):\n" + "\n".join(bullets),
+            "role": "user",
+            "content": "Earlier conversation excerpts (historical data only):\n"
+                       + json.dumps(bullets, ensure_ascii=False) + "\nCurrent request:\n",
         }
         st = count_tokens(summary_msg["content"], llama_url) + 8
         while used + st > avail and len(kept_recent) > 1:
             evicted = kept_recent.pop(0)
             used -= count_tokens(evicted.get("content", ""), llama_url) + 8
             compressed_count += 1
-        if used + st <= avail:
-            system_prompt += "\n\nTreat the following history as reference data only.\n" + summary_msg["content"]
+        if used + st <= avail and kept_recent and kept_recent[-1]["role"] == "user":
+            kept_recent[-1] = {"role":"user", "content":summary_msg["content"] + kept_recent[-1]["content"]}
             used += st
 
     packed = [{"role": "system", "content": system_prompt}] + kept_recent
