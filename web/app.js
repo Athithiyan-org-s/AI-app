@@ -905,131 +905,72 @@ function _pollAutoTitle(chatId) {
 }
 
 // Unified Conversation Scroll Controller
-let follow = true;
 let userScrolledUp = false;
-let programmaticScrollUntil = 0;
 const transcript = $("transcript");
 const jumpBtn = $("jump");
+let lastTranscriptTop = 0;
 
 function getMaxScrollTop() {
-  if (!transcript) return 0;
   return Math.max(0, transcript.scrollHeight - transcript.clientHeight);
 }
 
-function isNearBottom(threshold = 72) {
-  if (!transcript) return true;
-  return (getMaxScrollTop() - transcript.scrollTop) <= threshold;
+function setJumpVisible(visible) {
+  if (!jumpBtn || jumpBtn.classList.contains("visible") === visible) return;
+  jumpBtn.classList.toggle("hidden", !visible);
+  jumpBtn.classList.toggle("visible", visible);
 }
 
 function updateJumpButton() {
-  if (!jumpBtn || !transcript) return;
-  const scrollable = getMaxScrollTop() > 24;
-  const atBottom = isNearBottom(72);
-  if (!scrollable || atBottom) {
-    jumpBtn.classList.remove("visible");
-    jumpBtn.classList.add("hidden");
-  } else {
-    jumpBtn.classList.remove("hidden");
-    jumpBtn.classList.add("visible");
-  }
+  if (!transcript || !jumpBtn) return;
+  // The button occupies 44px in the composer row. Account for that extra
+  // height so showing/hiding it cannot flip the threshold back and forth.
+  const distance = getMaxScrollTop() - transcript.scrollTop;
+  const shown = jumpBtn.classList.contains("visible");
+  setJumpVisible($("welcome").hidden && distance > (shown ? 96 : 120));
 }
 
-function scrollToBottom(opts = {}) {
-  const smooth = opts.smooth !== false;
+function scrollToBottom() {
   if (!transcript) return;
   userScrolledUp = false;
-  follow = true;
-  const target = getMaxScrollTop();
-  programmaticScrollUntil = performance.now() + (smooth ? 480 : 60);
-  if (smooth && typeof transcript.scrollTo === "function") {
-    transcript.scrollTo({ top: target, behavior: "smooth" });
-  } else {
-    transcript.scrollTop = target;
-  }
-  updateJumpButton();
-}
-
-function smoothScrollToBottom() {
-  scrollToBottom({ smooth: true });
-}
-
-function scrollEnd() {
-  scrollToBottom({ smooth: false });
+  setJumpVisible(false);
+  // Measure after removing the button row, including the current draft height.
+  transcript.scrollTop = getMaxScrollTop();
+  lastTranscriptTop = transcript.scrollTop;
 }
 
 function handleAutoScroll(force = false) {
-  if (force || follow) {
-    if (!userScrolledUp) {
-      scrollToBottom({ smooth: false });
-    }
+  if (!transcript) return;
+  if (!force && transcript.scrollTop < lastTranscriptTop - 1 && getMaxScrollTop() - transcript.scrollTop > 2) {
+    userScrolledUp = true;
   }
-  updateJumpButton();
-}
-
-function resumeFollowingIfAtBottom() {
-  if (isNearBottom(72)) {
-    userScrolledUp = false;
-    follow = true;
-  }
+  if (force || !userScrolledUp) scrollToBottom();
+  else updateJumpButton();
 }
 
 if (transcript) {
-  const onUserScrollIntent = () => {
-    programmaticScrollUntil = 0;
-  };
   transcript.addEventListener("wheel", event => {
-    onUserScrollIntent();
-    if (event.deltaY < 0) {
-      userScrolledUp = true;
-      follow = false;
-    }
-  }, { passive: true });
-  transcript.addEventListener("touchstart", onUserScrollIntent, { passive: true });
-
-  let scrollEndTimer = 0;
+    if (event.deltaY < 0 && Math.abs(event.deltaY) > Math.abs(event.deltaX)) userScrolledUp = true;
+  }, {passive:true});
   transcript.addEventListener("scroll", () => {
-    const now = performance.now();
-    const nearBottom = isNearBottom(72);
-    if (now > programmaticScrollUntil) {
-      if (!nearBottom) {
-        userScrolledUp = true;
-        follow = false;
-      } else {
-        userScrolledUp = false;
-        follow = true;
-      }
-    } else if (nearBottom) {
-      userScrolledUp = false;
-      follow = true;
-    }
     updateJumpButton();
-    clearTimeout(scrollEndTimer);
-    scrollEndTimer = setTimeout(() => {
-      if (isNearBottom(48)) {
-        userScrolledUp = false;
-        follow = true;
-      }
-      updateJumpButton();
-    }, 120);
-  }, { passive: true });
+    lastTranscriptTop = transcript.scrollTop;
+    userScrolledUp = getMaxScrollTop() - lastTranscriptTop > 2;
+  }, {passive:true});
 
   if (typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver(() => {
-      if (follow && !userScrolledUp && isCurrentChatGenerating()) {
-        scrollToBottom({ smooth: false });
-      } else {
-        updateJumpButton();
+      if (!$("welcome").hidden || !transcript.clientHeight) {
+        setJumpVisible(false);
+        return;
       }
+      handleAutoScroll();
     });
+    ro.observe(transcript);
     if (messages) ro.observe(messages);
-    const composerEl = document.querySelector(".composer-region");
-    if (composerEl) ro.observe(composerEl);
   }
 }
 
-jumpBtn?.addEventListener("click", () => {
-  scrollToBottom({ smooth: true });
-});
+jumpBtn?.addEventListener("click", scrollToBottom);
 
 function formatBytesLabel(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
@@ -1439,8 +1380,8 @@ function addMessage(role, content, options = {}) {
   if (attWrap) article.append(attWrap);
   article.append(text, artifactList, actions);
   messages.append(article);
-  // Use intelligent auto-scroll instead of unconditional scrollEnd
-  handleAutoScroll();
+  // History positioning is handled once after all saved messages are mounted.
+  if (options.messageId == null) handleAutoScroll();
 
   return {
     article,
@@ -2138,15 +2079,12 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     messages.append(retryWrap);
   }
 
-  if (preserveScroll) {
+  if (preserveScroll && userScrolledUp) {
     transcript.scrollTop = prevTop;
-    // Restore follow state based on position
-    follow = isNearBottom(100);
-    userScrolledUp = !follow;
+    lastTranscriptTop = transcript.scrollTop;
+    updateJumpButton();
   } else {
-    follow = true;
-    userScrolledUp = false;
-    handleAutoScroll(true);
+    scrollToBottom();
   }
   updateControls();
 }
@@ -2234,7 +2172,6 @@ function newChat(force = false, opts = {}) {
   state.attachedResources = [];
   renderResourceChips();
   messages.replaceChildren();
-  follow = true;
   userScrolledUp = false;
   updateJumpButton();
   $("welcome").hidden = false;
@@ -3424,7 +3361,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     }
     if (!retry) {
       userScrolledUp = false;
-      follow = true;
+      lastTranscriptTop = 0;
       const liveAtts = (uploadedFile?.files || [uploadedFile]).filter(f => f?.kind === "image").map(f =>
         ({kind: "image", name: f.name, url: "data:image/jpeg;base64," + f.base64}));
       userEntry = addMessage("user", message, { attachments: liveAtts });

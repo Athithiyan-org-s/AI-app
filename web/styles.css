@@ -849,9 +849,11 @@ button {
 
 .transcript {
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 24px 20px 32px;
+  scrollbar-gutter: stable both-edges;
+  padding: 20px 20px 24px;
   /* scroll-behavior: smooth; - Handled by JS for intelligent auto-scroll */
 }
 
@@ -955,6 +957,14 @@ button {
   display: none !important;
 }
 
+.message.user .msg-actions:empty { display: none; }
+@media (min-width: 769px) and (hover: hover) {
+  /* Keep hover actions beside the bubble instead of reserving a blank row. */
+  .message.user:has(> .message-text:not([hidden])):not(:has(.msg-attachments)) {
+    flex-flow: row-reverse wrap;
+    align-items: center;
+  }
+}
 .message.assistant {
   align-items: flex-start;
 }
@@ -1235,8 +1245,8 @@ button {
 
 .code-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   padding: 7px 12px;
   background: var(--surface);
@@ -1245,6 +1255,9 @@ button {
 }
 
 .code-lang {
+  margin-inline-end: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   color: var(--muted);
   text-transform: lowercase;
@@ -1252,6 +1265,8 @@ button {
 }
 
 .code-copy {
+  flex: none;
+  max-width: 100%;
   min-height: 26px;
   padding: 3px 9px;
   border-radius: 6px;
@@ -1281,18 +1296,22 @@ button {
   border-right: 1px solid var(--border);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.55;
   white-space: pre;
   flex: 0 0 auto;
   opacity: 0.65;
 }
 
+.code-body pre > code { font: inherit; white-space: inherit; }
 .code-body pre {
   margin: 0;
   padding: 12px 14px;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 0 max-content;
+  white-space: pre;
+  overflow: visible;
+  overflow-wrap: normal;
+  word-break: normal;
   font-family: var(--font-mono);
   font-size: 13.5px;
   line-height: 1.55;
@@ -1642,10 +1661,8 @@ button {
 
 /* Scroll-to-bottom button - isolated component */
 .tf-scroll-to-bottom {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 12px);
-  transform: translateX(-50%);
+  position: static;
+  margin: 0 auto 8px;
   width: 36px;
   height: 36px;
   min-width: 36px;
@@ -1663,7 +1680,6 @@ button {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  z-index: 15;
   opacity: 0;
   visibility: hidden;
   transition: opacity 200ms ease, visibility 200ms ease, transform 200ms ease, background-color 180ms ease, border-color 180ms ease;
@@ -1681,20 +1697,16 @@ button {
 }
 
 .tf-scroll-to-bottom:active {
-  transform: translateX(-50%) scale(0.95);
+  transform: scale(0.95);
 }
 
 .tf-scroll-to-bottom.visible {
+  display: flex;
   opacity: 1;
   visibility: visible;
-  transform: translateX(-50%) translateY(0);
 }
 
-.tf-scroll-to-bottom.hidden {
-  opacity: 0;
-  visibility: hidden;
-  transform: translateX(-50%) translateY(10px);
-}
+.tf-scroll-to-bottom.hidden { display: none; }
 
 .toast {
   position: fixed;
@@ -6544,7 +6556,27 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 .message.assistant .response-wait::before { background-color: currentColor; }
 
 .artifact-export { max-width: 6em; background: var(--bg); color: var(--text); font: inherit; }
-.code-head .artifact-export { margin-left: 6px; font-size: 12px; }
+.code-head .artifact-export {
+  flex: none;
+  width: 7.5em;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 7px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.code-head [role="alert"] { flex-basis: 100%; overflow-wrap: anywhere; color: var(--danger-text); }
+.message.assistant .message-text > .md-block:first-child > :first-child { margin-top: 0; }
+.message.assistant .message-text > .md-block:last-child > :last-child { margin-bottom: 0; }
+.tf-writing-body .code-gutter { padding-block: 10px; }
+@media (max-width: 600px) {
+  .transcript { scrollbar-gutter: auto; }
+  .code-head { padding: 6px 8px; gap: 6px; }
+  .code-card .code-copy, .code-head .artifact-export { min-height: 40px; padding-inline: 7px; }
+  .code-gutter { padding-inline: 8px; }
+  .code-body pre { padding-inline: 10px; }
+}
 .is-streaming .artifact-export { display: none; }
 .code-head { user-select: none; }
 

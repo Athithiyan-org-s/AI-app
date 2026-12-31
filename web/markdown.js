@@ -267,6 +267,9 @@
     box.className = "code-card";
     header.className = "code-head";
     body.className = "code-body";
+    body.tabIndex = 0;
+    body.setAttribute("role", "region");
+    body.setAttribute("aria-label", (language || "Plain text") + " code");
     const source = lines.join("\n");
     const btn = el("button", "Copy code");
     btn.type = "button";
@@ -709,11 +712,23 @@
     }
   }
 
+  function preserveCodeScroll(container) {
+    const positions = Array.from(container.querySelectorAll?.(".code-body") || [], body => body.scrollLeft);
+    return () => {
+      if (!positions.some(Boolean)) return;
+      container.querySelectorAll(".code-body").forEach((body, index) => {
+        if (positions[index]) body.scrollLeft = positions[index];
+      });
+    };
+  }
+
   function renderMarkdown(container, source, copy = () => {}) {
+    const restore = preserveCodeScroll(container);
     container.replaceChildren();
     container.classList.add("rich");
     delete container._tfBlockCache;
     renderBlocks(container, source, copy);
+    restore();
   }
 
   function splitStableBlocks(source) {
@@ -815,6 +830,7 @@
         return;
       }
     }
+    const restore = preserveCodeScroll(container);
     while (container.children.length > prefixMatch) {
       container.lastElementChild.remove();
     }
@@ -827,6 +843,7 @@
       nextCache.push({ raw: blocks[idx], stable: idx < stableCount });
     }
     container._tfBlockCache = nextCache;
+    restore();
   }
 
   root.renderMarkdown = renderMarkdown;

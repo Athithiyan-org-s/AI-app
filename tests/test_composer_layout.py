@@ -221,3 +221,57 @@ def test_effort_pointer_touch_keyboard_and_request(width, height):
         page.keyboard.press("Escape")
         assert menu.is_hidden()
         browser.close()
+
+
+@pytest.mark.parametrize("width,height", [(1366, 768), (844, 390), (390, 844), (320, 660)])
+def test_code_and_scroll_ownership(width, height):
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": width, "height": height})
+        page.goto("http://127.0.0.1:8000/")
+        page.locator("#welcome-suggestions").wait_for()
+        page.evaluate(r"""() => {
+            addMessage("user", "Show an example");
+            const entry = addMessage("assistant", "", {render:false});
+            const fence = String.fromCharCode(96).repeat(3);
+            window.extendExample = n => {
+                const lines = ("print('" + "x".repeat(220) + "')\n").repeat(n);
+                renderMarkdownIncremental(entry.text, fence + "python\n" + lines + fence + "\n\nFinal line");
+                handleAutoScroll();
+            };
+            extendExample(80);
+            handleAutoScroll(true);
+        }""")
+        head = page.locator(".code-head").last
+        assert head.evaluate("""el => {
+            const boxes = [".code-lang", ".code-copy", ".artifact-export"].map(s =>
+                el.querySelector(s).getBoundingClientRect());
+            const r = el.getBoundingClientRect();
+            return el.scrollWidth <= el.clientWidth + 1 && boxes[2].width >= 80 &&
+                boxes.every((b,i) => b.width && b.left >= r.left && b.right <= r.right + 1 &&
+                    boxes.slice(i+1).every(c => b.right <= c.left || b.bottom <= c.top));
+        }""")
+        body = page.locator(".code-body").last
+        assert body.evaluate("""el => el.scrollWidth > el.clientWidth &&
+            el.scrollHeight <= el.clientHeight + 1 && !!el.querySelector(".code-gutter") &&
+            el.querySelector("pre code").textContent.includes("print")""")
+        page.locator("#transcript").evaluate("el => el.scrollTop = 110")
+        jump = page.locator("#jump")
+        jump.wait_for(state="visible")
+        assert jump.evaluate("""el => {
+            const r = el.getBoundingClientRect();
+            const c = document.querySelector("#composer").getBoundingClientRect();
+            return r.top >= document.querySelector("#transcript").getBoundingClientRect().bottom - 1 &&
+                r.bottom <= c.top && Math.abs(r.left + r.right - c.left - c.right) < 3;
+        }""")
+        body.evaluate("el => el.scrollLeft = 72")
+        page.evaluate("extendExample(100)")
+        assert body.evaluate("el => el.scrollLeft") == 72
+        assert page.locator("#transcript").evaluate("el => el.scrollTop") == 110
+        jump.click()
+        jump.wait_for(state="hidden")
+        assert page.locator("#transcript").evaluate("""el =>
+            el.scrollHeight - el.clientHeight - el.scrollTop <= 1 &&
+            el.querySelector(".assistant .message-text").getBoundingClientRect().bottom <=
+                document.querySelector("#composer").getBoundingClientRect().top""")
+        browser.close()
