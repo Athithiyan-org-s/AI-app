@@ -4683,7 +4683,7 @@ async function loadSettingsArchivedChats() {
       row.className = "settings-row";
       const info = document.createElement("div");
       info.className = "settings-row-info";
-      info.innerHTML = `<div class="settings-row-title">${escapeHtml(displayChatTitle(c.title) || "New chat")}</div>`;
+      info.textContent = displayChatTitle(c.title) || "New chat";
       const ctrl = document.createElement("div");
       ctrl.className = "settings-row-control";
       const unBtn = document.createElement("button");
@@ -4705,12 +4705,16 @@ async function loadSettingsArchivedChats() {
   }
 }
 
+let storageLoad = 0;
 async function loadSettingsStorage() {
   const box = $("settings-storage-list");
   if (!box) return;
+  const load = ++storageLoad;
   box.textContent = "Loading…";
   try {
     const items = await api("/api/library");
+    if (load !== storageLoad) return;
+    if (!Array.isArray(items)) throw new TypeError("Invalid storage response");
     box.replaceChildren();
     if (!items?.length) { box.textContent = "No uploaded documents or generated files."; return; }
     for (const item of items) {
@@ -4718,12 +4722,26 @@ async function loadSettingsStorage() {
       row.className = "settings-row";
       const info = document.createElement("div");
       info.className = "settings-row-info";
-      info.innerHTML = `<div class="settings-row-title">${escapeHtml(item.title || item.filename || "File")}</div><div class="settings-row-desc">${escapeHtml(item.kind || "file")}</div>`;
+      const title = document.createElement("div"), kind = document.createElement("div");
+      title.className = "settings-row-title";
+      title.textContent = item.name || item.title || item.filename || "File";
+      kind.className = "settings-row-desc";
+      kind.textContent = item.kind || "file";
+      info.append(title, kind);
       row.append(info);
       box.append(row);
     }
-  } catch {
-    box.textContent = "Unable to load storage items.";
+  } catch (error) {
+    if (load !== storageLoad) return;
+    box.textContent = [401, 403].includes(error.httpStatus) ? "Access to storage was denied. " :
+      error instanceof TypeError && error.message === "Invalid storage response" ? "Unexpected storage response. " :
+      "Unable to load storage items. ";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "action-btn";
+    retry.textContent = "Retry";
+    retry.onclick = loadSettingsStorage;
+    box.append(retry);
   }
 }
 
@@ -4749,7 +4767,10 @@ $("settings-search-input")?.addEventListener("input", e => {
   for (const h of hits.slice(0, 8)) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.innerHTML = `<span>${escapeHtml(h.title)}</span><small>${escapeHtml(h.cat)}</small>`;
+    const caption = document.createElement("span"), category = document.createElement("small");
+    caption.textContent = h.title;
+    category.textContent = h.cat;
+    btn.append(caption, category);
     btn.addEventListener("click", () => {
       resBox.hidden = true;
       e.target.value = "";
@@ -5998,7 +6019,7 @@ function renderIntegrationsList() {
     name.textContent = m.name;
     const sub = document.createElement("div");
     sub.className = "settings-plugin-sub";
-    sub.textContent = `MCP (${m.transport.toUpperCase()}) · ${m.status} · ${(m.tools || []).length} tools`;
+    sub.textContent = `MCP (${String(m.transport || "MCP").toUpperCase()}) · ${m.status} · ${(m.tools || []).length} tools`;
     meta.append(name, sub);
     info.append(logo, meta);
 
@@ -6259,16 +6280,6 @@ function renderPluginsDirectory() {
   });
 
   host.replaceChildren();
-  if (!filtered.length) {
-    const empty = document.createElement("div");
-    empty.className = "plugins-status";
-    empty.textContent = pluginsPageFilter === "connected"
-      ? "No plugins connected yet."
-      : "No matching plugins found.";
-    host.append(empty);
-    return;
-  }
-
   const sections = [];
   if (q || pluginsPageFilter !== "all") {
     sections.push({ title: q ? "Search results" : (pluginsPageFilter === "connected" ? "Connected plugins" : "Available plugins"), items: filtered });
@@ -6368,6 +6379,11 @@ function renderPluginsDirectory() {
     }
     secEl.append(head, grid);
     host.append(secEl);
+  }
+  if (!host.childElementCount) {
+    host.textContent = pluginsLoadFailed ? "Directory unavailable." :
+      q ? "No matching plugins found." : pluginsPageFilter === "connected" ? "No plugins connected yet." :
+      "No plugins available. Use Add to create a plugin or add an MCP server.";
   }
 }
 
@@ -6519,6 +6535,7 @@ function renderPluginsManageView() {
 }
 
 function closePluginsPage(opts = {}) {
+  ++pluginsLoad;
   const page = $("plugins-page");
   const mainEl = document.querySelector(".main");
   if (page) page.hidden = true;
@@ -6683,7 +6700,10 @@ function openSkillEditorDialog(existing = null) {
   if (!dlg.open) dlg.showModal();
 }
 
+let pluginsLoad = 0;
+let pluginsLoadFailed = false;
 async function openPluginsPage(opts = {}) {
+  const load = ++pluginsLoad;
   const page = $("plugins-page");
   const mainEl = document.querySelector(".main");
   if (!page) return openSettingsDialog("integrations");
@@ -6697,17 +6717,35 @@ async function openPluginsPage(opts = {}) {
   }
   _setPluginsStatus("");
   const dirEl = $("plugins-directory-view");
-  if (dirEl && !cachedConnectors.length) dirEl.textContent = "Loading plugins…";
+  pluginsLoadFailed = false;
+  _switchPluginsSubView("directory");
+  dirEl.textContent = "Loading plugins…";
   try {
-    const [connRes, plugRes, skillRes] = await Promise.all([
-      fetch("/api/connectors").then(r => r.json()),
-      fetch("/api/plugins").then(r => r.json()).catch(() => ({ plugins: [], mcp_servers: [] })),
-      fetch("/api/skills").then(r => r.json()).catch(() => ({ skills: [] }))
-    ]);
+    const results = await Promise.allSettled(["connectors", "plugins", "skills"].map(async key => {
+      const data = await api("/api/" + key);
+      if (!Array.isArray(data?.[key]) || (key === "plugins" && !Array.isArray(data.mcp_servers))) {
+        throw new Error("Unexpected directory response.");
+      }
+      return data;
+    }));
+    if (load !== pluginsLoad || page.hidden) return;
+    const [connRes, plugRes, skillRes] = results.map(r => r.value || {});
     cachedConnectors = connRes.connectors || [];
     cachedUserPlugins = plugRes.plugins || [];
     cachedMcpServers = plugRes.mcp_servers || [];
     cachedUserSkills = skillRes.skills || [];
+    pluginsLoadFailed = results.slice(0, 2).some(r => r.status === "rejected");
+    const errors = results.flatMap((r, i) => r.status === "fulfilled" ? [] :
+      [["Connectors","Plugins","Skills"][i] + ([401,403].includes(r.reason?.httpStatus) ? " access denied." : " failed to load.")]);
+    if (errors.length) {
+      _setPluginsStatus(errors.join(" "));
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "action-btn";
+      retry.textContent = "Retry";
+      retry.onclick = () => openPluginsPage({...opts, skipPush:true});
+      $("plugins-status").append(retry);
+    }
     if (opts.view === "detail" && opts.provider) {
       openPluginDetail(opts.provider);
     } else if (opts.view === "skills") {
@@ -6716,7 +6754,9 @@ async function openPluginsPage(opts = {}) {
       _switchPluginsSubView("directory");
     }
   } catch (err) {
-    _setPluginsStatus(`Unable to load plugins (${err?.message || "network error"}).`);
+    if (load !== pluginsLoad || page.hidden) return;
+    _setPluginsStatus("Unable to display plugins.");
+    dirEl.hidden = false;
     if (dirEl) {
       dirEl.replaceChildren();
       const retryBtn = document.createElement("button");
@@ -6760,6 +6800,7 @@ $("plugins-add-btn")?.addEventListener("click", e => {
   if (!menu) return;
   _setPluginsFilterMenuOpen(false);
   _setPluginsAddMenuOpen(menu.hidden);
+  if (!menu.hidden) menu.querySelector("button")?.focus();
 });
 $("plugins-add-create")?.addEventListener("click", () => {
   _setPluginsAddMenuOpen(false);
@@ -6966,7 +7007,10 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if ($("plugins-add-menu") && !$("plugins-add-menu").hidden) _setPluginsAddMenuOpen(false);
+    if ($("plugins-add-menu") && !$("plugins-add-menu").hidden) {
+      _setPluginsAddMenuOpen(false);
+      $("plugins-add-btn")?.focus();
+    }
     if ($("plugins-filter-menu") && !$("plugins-filter-menu").hidden) _setPluginsFilterMenuOpen(false);
   }
 });

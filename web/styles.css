@@ -3044,6 +3044,22 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 }
 
 /* Full-page Plugins & Skills Directory */
+.main.is-plugins-open {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+.main.is-plugins-open .plugins-page { width: 100%; }
+.main.is-plugins-open .plugins-add-menu {
+  min-width: 0;
+  width: min(260px, calc(100vw - 48px));
+  max-height: min(55dvh, 320px);
+  overflow-y: auto;
+  color: var(--text);
+  background: var(--surface);
+}
+
 .main.is-plugins-open .topbar,
 .main.is-plugins-open .transcript,
 .main.is-plugins-open .composer-region {

@@ -59,3 +59,36 @@ def test_home_composer(width, height):
         page.click("#remove-file")
         assert page.is_hidden("#send")
         browser.close()
+
+
+def test_audit_storage_plugins_and_stream_ownership():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page()
+        page.goto("http://127.0.0.1:8000/")
+        page.route("**/api/library", lambda r: r.fulfill(status=403, json={}))
+        page.evaluate("loadSettingsStorage()")
+        assert "denied" in page.locator("#settings-storage-list").text_content()
+        page.unroute("**/api/library")
+        page.route("**/api/library", lambda r: r.fulfill(json=[{"name": "<draft>", "kind": "document"}]))
+        page.evaluate("loadSettingsStorage()")
+        assert "<draft>" in page.locator("#settings-storage-list").text_content()
+        page.route("**/api/connectors", lambda r: r.fulfill(json={"connectors": []}))
+        page.route("**/api/plugins", lambda r: r.fulfill(json={"plugins": [], "mcp_servers": []}))
+        page.route("**/api/skills", lambda r: r.fulfill(json={"skills": []}))
+        page.evaluate("openPluginsPage()")
+        assert "No plugins available" in page.locator("#plugins-directory-view").inner_text()
+        page.click("#plugins-add-btn")
+        assert page.is_visible("#plugins-add-create")
+        page.keyboard.press("Escape")
+        assert page.is_hidden("#plugins-add-menu")
+        assert page.evaluate(r"""async () => {
+          const events = [{type:"delta",text:"A",sequence:0},{type:"delta",text:"A",sequence:0},
+                          {type:"delta",text:"B",sequence:1},{type:"done",sequence:2}];
+          const wire = events.map(e => JSON.stringify({...e,request_id:"r",chat_id:"c",target_message_id:1})).join("\n");
+          let result = "";
+          await readStream(new Response(wire), d => result += d, null,null,null,null,null,null,
+                           {chatId:"c",targetId:1,requestId:"r"});
+          return result;
+        }""") == "AB"
+        browser.close()
