@@ -233,6 +233,10 @@ class StreamingThinkFilter:
         self._active_close: str | None = None
         self.saw_think_tag = False
 
+    @property
+    def reasoning_active(self) -> bool:
+        return self._active_close is not None
+
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""

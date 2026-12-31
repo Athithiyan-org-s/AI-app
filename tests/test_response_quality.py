@@ -186,3 +186,14 @@ def test_domain_neutral_prompt_and_json_example_validation():
     )
     assert "invalid_json_example" in bad_json["issues"]
     assert bad_json["retryable"] is True
+
+
+def test_reasoning_activity_tracks_only_open_private_sections():
+    from ai_app.response_quality import StreamingThinkFilter
+    flt = StreamingThinkFilter()
+    assert not flt.reasoning_active
+    assert flt.feed("<thi") == ""
+    assert flt.feed("nk>hidden") == ""
+    assert flt.reasoning_active
+    assert flt.feed("</think>Answer") + flt.flush() == "Answer"
+    assert not flt.reasoning_active

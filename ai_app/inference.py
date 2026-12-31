@@ -359,6 +359,8 @@ class LlamaCppEngine:
 
         t_start = time.perf_counter()
         wall_start = time.time()
+        last_progress_ts = wall_start
+        reasoning_started = False
         last_raw_ts = wall_start
         last_visible_ts = wall_start
         self.telemetry.last_token_ts = wall_start
@@ -406,12 +408,12 @@ class LlamaCppEngine:
                     return
                 if now - wall_start > max_dur_s:
                     stall_reason = f"execution deadline ({int(max_dur_s)}s) exceeded"
-                elif first_token_time is None and (now - wall_start) > max(45.0, stall_timeout_s):
+                elif first_token_time is None and not reasoning_started and (now - wall_start) > max(45.0, stall_timeout_s):
                     stall_reason = "no initial token received"
-                elif first_token_time is not None and (now - last_raw_ts) > stall_timeout_s:
+                elif (first_token_time is not None or reasoning_started) and (now - last_raw_ts) > stall_timeout_s:
                     stall_reason = f"stream inactive for {int(now - last_raw_ts)}s"
-                elif first_token_time is not None and (now - last_visible_ts) > max(30.0, stall_timeout_s + 5.0):
-                    stall_reason = f"no visible output for {int(now - last_visible_ts)}s"
+                elif (first_token_time is not None or reasoning_started) and (now - last_progress_ts) > max(30.0, stall_timeout_s + 5.0):
+                    stall_reason = f"no inference progress for {int(now - last_progress_ts)}s"
                 if stall_reason:
                     with self._active_lock:
                         r_ref = self._active_response
@@ -464,6 +466,12 @@ class LlamaCppEngine:
                                 if choices[0].get("finish_reason"):
                                     finish_reason = str(choices[0]["finish_reason"])
                                 delta = choices[0].get("delta") or {}
+                                # Private tokens prove liveness but must never enter events or history.
+                                if delta.get("reasoning_content") or delta.get("reasoning"):
+                                    last_progress_ts = now
+                                    if not reasoning_started and first_token_time is None:
+                                        reasoning_started = True
+                                        yield {"type": "reasoning"}
                                 content = delta.get("content")
                                 if content is not None and content != "":
                                     if first_token_time is None:
@@ -472,7 +480,7 @@ class LlamaCppEngine:
                                         self.telemetry.current_stage = "generating"
                                     if content.strip():
                                         whitespace_streak = 0
-                                        last_visible_ts = now
+                                        last_progress_ts = last_visible_ts = now
                                         self.telemetry.last_visible_ts = now
                                     else:
                                         whitespace_streak += 1
@@ -481,7 +489,7 @@ class LlamaCppEngine:
                                             break
                                     yield {"type": "delta", "text": content}
                                 for tc in delta.get("tool_calls") or []:
-                                    last_visible_ts = now
+                                    last_progress_ts = last_visible_ts = now
                                     self.telemetry.last_visible_ts = now
                                     idx = int(tc.get("index", 0))
                                     buf = tool_buffers.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "name": "", "arguments": ""})
