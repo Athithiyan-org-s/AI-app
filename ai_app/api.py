@@ -1,6 +1,7 @@
 """FastAPI local-first backend for ThinkFrame AI V3 (zero Ollama, zero Supabase)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -1508,6 +1509,7 @@ def _build_generation_response(
                     )
             except Exception:
                 doc_context = ""
+                yield emit({"type": "status", "phase": "preparing"})
 
         connector_context = ""
         attached_res = getattr(req, "attached_resources", []) or []
@@ -1622,7 +1624,7 @@ def _build_generation_response(
                     durable_msg_id = created.get("message_id")
                 except Exception:
                     durable_msg_id = None
-            if reasoning:
+            if reasoning and route.context_strategy != "greeting":
                 yield emit({"type": "status", "phase": "reasoning", "reasoning_active": True})
             for ev in engine.stream_chat(
                 llm_messages,
@@ -1933,6 +1935,7 @@ def _build_generation_response(
                         if event["type"] in ("error", "done", "cancelled"):
                             terminal = event
                             break
+                        generation_state.publish(req_id, event)
                         events.put(event)
                 finally:
                     stream.close()
@@ -2166,11 +2169,41 @@ class GenerationState:
         self.request_id = None
         self.chat_id = None
         self._lock = threading.Lock()
+        self._preview = []
+        self._revision = 0
+        self._phase = "preparing"
+
+    def publish(self, request_id: str, event: dict) -> None:
+        # Only post-filter display deltas are replayable. Never retain tool payloads or traces.
+        with self._lock:
+            if request_id != self.request_id or self.chat_id == "temporary":
+                return
+            kind = event.get("type")
+            if kind == "delta":
+                self._preview.append(event["text"])
+            elif kind == "reset":
+                self._preview.clear()
+                self._revision += 1
+            elif kind == "status":
+                phase = event.get("phase")
+                self._phase = phase if phase in (
+                    "searching", "processing_document", "analyzing_image", "calculating",
+                    "creating_image", "creating_file") else "preparing"
+
+    def snapshot(self, chat_id, request_id, revision, offset):
+        with self._lock:
+            if not request_id or self.request_id != request_id or self.chat_id != chat_id or chat_id == "temporary":
+                return None
+            start = offset if self._revision == revision else 0
+            return self._revision, len(self._preview), "".join(self._preview[start:]), self._phase
 
     def begin(self, request_id: str, chat_id: str) -> bool:
         with self._lock:
             if self.request_id or self.state not in ("idle", "completed", "cancelled", "failed"):
                 return False
+            self._preview.clear()
+            self._revision = 0
+            self._phase = "preparing"
             self.state = "preparing"
             self.request_id = request_id
             self.chat_id = chat_id
@@ -2192,6 +2225,7 @@ class GenerationState:
             if not self.request_id or request_id not in (None, self.request_id):
                 return
             self.state = state
+            self._preview.clear()
             self.request_id = None
             self.chat_id = None
 
@@ -2217,6 +2251,36 @@ generation_state = GenerationState()
 @app.get("/api/generation-state")
 def generation_state_endpoint(conversation_id: str | None = None) -> dict[str, Any]:
     return generation_state.status(conversation_id=conversation_id)
+
+
+@app.get("/api/chats/{chat_id}/generation/{request_id}")
+def follow_generation(chat_id: str, request_id: str):
+    with db.session() as sess:
+        _require_user_chat(sess, chat_id)
+    if generation_state.snapshot(chat_id, request_id, 0, 0) is None:
+        raise HTTPException(404, "Generation is no longer active.")
+
+    async def follow():
+        revision, offset, phase = 0, 0, None
+        while True:
+            snapshot = generation_state.snapshot(chat_id, request_id, revision, offset)
+            if snapshot is None:
+                # The database holds the authoritative terminal status and message.
+                yield '{"type":"reconcile"}\n'
+                return
+            next_revision, offset, delta, current = snapshot
+            if revision != next_revision:
+                revision = next_revision
+                yield '{"type":"reset"}\n'
+            if current != phase:
+                phase = current
+                yield json.dumps({"type": "status", "phase": phase}) + "\n"
+            if delta:
+                yield json.dumps({"type": "delta", "text": delta}) + "\n"
+            await asyncio.sleep(0.08)
+
+    return StreamingResponse(follow(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 class CancelReq(BaseModel):
@@ -2555,22 +2619,30 @@ def _vision_idle_reaper() -> None:
         try:
             if (
                 _LAST_VISION_ACTIVITY_TS > 0
-                and engine.is_running()
                 and engine.telemetry.mmproj_path
+                and engine.is_running()
                 and engine.telemetry.status != "busy"
                 and (time.time() - _LAST_VISION_ACTIVITY_TS) >= _VISION_IDLE_TIMEOUT_SEC
             ):
                 if _GPU_WORKLOAD_LOCK.acquire(blocking=False):
                     try:
+                        if generation_state.status()["request_id"] or time.time() - _LAST_VISION_ACTIVITY_TS < _VISION_IDLE_TIMEOUT_SEC:
+                            continue
                         if engine.is_running() and engine.telemetry.mmproj_path and engine.telemetry.status != "busy":
+                            hw = detect_hardware()
+                            # Detaching a projector requires a complete server restart.
+                            if (not hw.gpu_vram_total_mb or hw.gpu_vram_free_mb >= 512 or
+                                    generation_state.status()["request_id"]):
+                                continue
                             mpath = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
                             if mpath and mpath.exists():
                                 engine.start(
                                     mpath,
                                     mmproj_path=None,
-                                    n_gpu_layers=engine.telemetry.gpu_layers_loaded or 99,
+                                    n_gpu_layers=engine.telemetry.gpu_layers_loaded,
                                     ctx_size=engine.telemetry.context_length or 8192,
-                                    flash_attn=True,
+                                    flash_attn=engine.telemetry.flash_attention,
+                                    kv_type=engine.telemetry.kv_type,
                                 )
                     finally:
                         _GPU_WORKLOAD_LOCK.release()

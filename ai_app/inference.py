@@ -99,9 +99,19 @@ class LlamaCppEngine:
         with self.workload:
             if request_id and self.cancelled(request_id):
                 raise InterruptedError
-            if (self.telemetry.model_path == str(path) and
-                    (not projector or self.telemetry.mmproj_path == str(projector)) and self.is_running()):
-                return
+            compatible = self.telemetry.model_path == str(path) and (
+                not projector or self.telemetry.mmproj_path == str(projector))
+            if compatible:
+                # A busy health endpoint can time out while the process remains healthy.
+                for attempt in range(3):
+                    if request_id and self.cancelled(request_id):
+                        raise InterruptedError
+                    if self.is_running():
+                        return
+                    if self._proc is None or self._proc.poll() is not None:
+                        break
+                    if attempt < 2:
+                        time.sleep(0.15)
             key = (path, projector)
             if self._failed_loads.get(key, 0) > time.monotonic():
                 raise RuntimeError("Model cooling down after failed initialization")
@@ -254,6 +264,7 @@ class LlamaCppEngine:
                         from .context_manager import clear_token_cache
                         clear_token_cache()
                         self.telemetry.status = "ready"
+                        self._healthy_until = time.monotonic() + 0.75
                         self.telemetry.load_time_ms = int((time.perf_counter() - t0) * 1000)
                         self.telemetry.last_error = ""
                         return {"reused": False, "telemetry": self.telemetry.to_dict()}
@@ -391,13 +402,15 @@ class LlamaCppEngine:
                 if self._cancel_event.is_set():
                     return
                 now = time.time()
+                if finish_reason or saw_done:
+                    return
                 if now - wall_start > max_dur_s:
                     stall_reason = f"execution deadline ({int(max_dur_s)}s) exceeded"
                 elif first_token_time is None and (now - wall_start) > max(45.0, stall_timeout_s):
                     stall_reason = "no initial token received"
-                elif (now - last_raw_ts) > stall_timeout_s:
+                elif first_token_time is not None and (now - last_raw_ts) > stall_timeout_s:
                     stall_reason = f"stream inactive for {int(now - last_raw_ts)}s"
-                elif (now - last_visible_ts) > max(30.0, stall_timeout_s + 5.0):
+                elif first_token_time is not None and (now - last_visible_ts) > max(30.0, stall_timeout_s + 5.0):
                     stall_reason = f"no visible output for {int(now - last_visible_ts)}s"
                 if stall_reason:
                     with self._active_lock:
@@ -414,7 +427,8 @@ class LlamaCppEngine:
 
         try:
             with nullcontext(self._client) as client:
-                with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload) as resp:
+                with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload,
+                                   timeout=httpx.Timeout(max_dur_s, connect=5, read=min(max_dur_s, max(45.0, stall_timeout_s)))) as resp:
                     with self._active_lock:
                         self._active_response = resp
                     if resp.status_code != 200:
@@ -495,7 +509,7 @@ class LlamaCppEngine:
                             cancelled = True
                             finish_reason = "cancelled"
                             yield {"type": "cancelled"}
-                        elif not stall_reason:
+                        elif not (stall_reason or finish_reason or saw_done):
                             raise
 
             if not (cancelled or stall_reason or finish_reason or saw_done):

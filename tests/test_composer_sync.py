@@ -65,3 +65,50 @@ def test_cancel_retains_slot_until_checkpoint_and_late_events_are_ignored():
     assert gs.begin("second", "B")
     gs.complete("first")
     assert gs.status()["request_id"] == "second"
+
+
+def test_follow_generation_scoped_replay_reset_and_terminal_cleanup():
+    gs = GenerationState()
+    assert gs.begin("req", "chat")
+    gs.publish("req", {"type": "status", "phase": "loading", "text": "Loading model..."})
+    gs.publish("req", {"type": "reasoning", "text": "private"})
+    gs.publish("wrong", {"type": "delta", "text": "stale"})
+    gs.publish("req", {"type": "delta", "text": "Hi"})
+    assert gs.snapshot("other", "req", 0, 0) is None
+    assert gs.snapshot("chat", "wrong", 0, 0) is None
+    assert gs.snapshot("chat", "req", 0, 0) == (0, 1, "Hi", "preparing")
+    gs.publish("req", {"type": "delta", "text": "!"})
+    assert gs.snapshot("chat", "req", 0, 1)[2] == "!"
+    gs.publish("req", {"type": "reset"})
+    gs.publish("req", {"type": "delta", "text": "Hello"})
+    assert gs.snapshot("chat", "req", 0, 2) == (1, 1, "Hello", "preparing")
+    gs.complete("req")
+    assert gs.snapshot("chat", "req", 1, 1) is None
+    assert gs.begin("temp", "temporary")
+    gs.publish("temp", {"type": "delta", "text": "private"})
+    assert gs.snapshot("temporary", "temp", 0, 0) is None
+
+
+def test_warm_engine_survives_transient_probe_failure(monkeypatch, tmp_path):
+    from threading import RLock
+    from types import SimpleNamespace
+    from ai_app.inference import LlamaCppEngine
+
+    model = tmp_path / "approved.gguf"
+    probes = iter([False, True, True])
+    engine = SimpleNamespace(
+        workload=RLock(), telemetry=SimpleNamespace(model_path=str(model)),
+        _proc=SimpleNamespace(poll=lambda: None), is_running=lambda: next(probes),
+        cancelled=lambda request_id: False,
+    )
+    monkeypatch.setattr("ai_app.inference.time.sleep", lambda _: None)
+    for request in ("hello-1", "hello-2"):
+        LlamaCppEngine.ensure_resident(engine, model, None, request)
+
+
+def test_auto_greeting_routes_to_instruct():
+    from ai_app.router import classify_request
+    for history in (False, True):
+        route = classify_request("hello", has_history=history)
+        assert route.model_role == "ministral-instruct"
+        assert route.context_strategy == "greeting"
