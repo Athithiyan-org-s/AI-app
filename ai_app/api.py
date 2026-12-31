@@ -752,7 +752,7 @@ def _serialize_message(m: Message) -> dict[str, Any]:
     return {
         "id": m.id,
         "parent_id": getattr(m, "parent_id", None),
-        "branch_id": getattr(m, "branch_id", None) or "main",
+        "branch_id": (versions[sel].get("branch_id") if versions else None) or m.branch_id or "main",
         "role": m.role,
         "content": content,
         "model": model,
@@ -837,6 +837,8 @@ def patch_chat(chat_id: str, req: ChatPatchReq) -> dict[str, Any]:
 
 @app.post("/api/chats/{chat_id}/messages/{message_id}/version")
 def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq) -> dict[str, Any]:
+    if generation_state.status(chat_id).get("request_id"):
+        raise HTTPException(409, "Wait for this response to finish before switching versions.")
     with db.session() as sess:
         c = _require_user_chat(sess, chat_id)
         m = sess.get(Message, message_id)
@@ -848,7 +850,11 @@ def select_message_version(chat_id: str, message_id: int, req: VersionSelectReq)
         m.selected_version = idx
         m.content = chosen.get("content", m.content)
         m.model = chosen.get("model", m.model)
-        m.metadata_json = json.dumps(chosen.get("metadata", {}), ensure_ascii=False)
+        metadata = chosen.get("metadata") or {}
+        m.metadata_json = json.dumps(metadata, ensure_ascii=False)
+        if m.role == "assistant":
+            m.generation_id = metadata.get("request_id") or ""
+            _finalize_version(m, metadata)
         m.versions_json = json.dumps(versions, ensure_ascii=False)
         c.updated_at = utc_now()
     return get_chat(chat_id)
@@ -1193,7 +1199,8 @@ def _continuation_target(active_msgs, req):
     for idx, msg in enumerate(active_msgs):
         if msg.id != req.message_id or msg.role != "assistant":
             continue
-        if (req.branch_id != (msg.branch_id or "main") or
+        selected = _parse_versions(msg)[msg.selected_version or 0]
+        if (req.branch_id != (selected.get("branch_id") or msg.branch_id or "main") or
                 req.version_index != (msg.selected_version or 0) or
                 req.source_generation_id != (msg.generation_id or "")):
             break
@@ -1220,7 +1227,7 @@ def continue_stream(req: RetryReq):
             {"role": "user", "content": "Continue directly from where you stopped to finish cleanly. Do not repeat earlier text."},
         ]
         target_msg_id = target_msg.id
-        branch_id = getattr(target_msg, "branch_id", None) or "main"
+        branch_id = req.branch_id
         chat_project_id = chat.project_id
 
     return _build_generation_response(
@@ -1979,7 +1986,8 @@ def _build_generation_response(
                             )
                         elif partial_so_far:
                             _persist_assistant(chat_id, partial_so_far, engine.telemetry.active_model, {**last_stats, "cancelled": True}, branch_id=branch_id, parent_id=parent_id, generation_id=req_id, generation_status="cancelled")
-                    completed_cleanly = True
+                    # The continuation partial is saved by the shared exit handler.
+                    completed_cleanly = mode != "continue"
                     yield emit({"type": "cancelled", "request_id": req_id})
         except Exception as exc:
             logging.error("Generation failure for request %s: %s", req_id, type(exc).__name__)
@@ -2158,15 +2166,11 @@ def _checkpoint_assistant_message(
     now = utc_now()
     with db.session() as sess:
         m = sess.get(Message, message_id)
-        if not m or m.chat_id != chat_id:
-            return _persist_assistant(
-                chat_id,
-                content,
-                model,
-                meta,
-                generation_status=generation_status,
-                finish_reason=finish_reason,
-            )
+        if not m or m.chat_id != chat_id or m.role != "assistant":
+            raise HTTPException(409, "The response is no longer available.")
+        if meta.get("request_id") and m.generation_id and meta["request_id"] != m.generation_id:
+            raise HTTPException(409, "A different request owns this response.")
+        meta = {**meta, "request_id": m.generation_id, "finish_reason": finish_reason}
         versions = _parse_versions(m)
         sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
         if versions:
@@ -2198,7 +2202,12 @@ def _checkpoint_assistant_message(
 
 def _finalize_version(m: Message, meta: dict[str, Any]) -> None:
     m.finish_reason = str(meta.get("finish_reason") or "")
-    m.generation_status = "truncated" if m.finish_reason == "length" else "completed"
+    if meta.get("cancelled") or m.finish_reason == "cancelled":
+        m.generation_status = "cancelled"
+    elif meta.get("interrupted") or m.finish_reason == "interrupted":
+        m.generation_status = "interrupted"
+    else:
+        m.generation_status = "truncated" if m.finish_reason == "length" else "completed"
     m.generation_id = meta.get("request_id") or m.generation_id
     m.updated_at = utc_now()
 
@@ -2214,8 +2223,8 @@ def _append_message_version(
     with db.session() as sess:
         chat = sess.get(Chat, chat_id)
         m = sess.get(Message, message_id)
-        if not chat or not m or m.chat_id != chat_id:
-            return _persist_assistant(chat_id, content, model, meta)
+        if not chat or not m or m.chat_id != chat_id or m.role != "assistant":
+            raise HTTPException(409, "Regeneration target is no longer available.")
         active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
         has_later = any(x.id > m.id for x in active_msgs)
         versions = _parse_versions(m)
@@ -2268,8 +2277,6 @@ def _update_message_version(
         m.model = model
         m.metadata_json = json.dumps(meta, ensure_ascii=False)
         _finalize_version(m, meta)
-        if m.finish_reason in ("cancelled", "interrupted"):
-            m.generation_status = m.finish_reason
         vcount = len(versions)
         msg_id = m.id
     _index_saved_answer(msg_id, chat_id, content)

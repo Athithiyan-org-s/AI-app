@@ -335,3 +335,48 @@ def test_effort_inventory_tracks_removed_and_restored_weights(monkeypatch, tmp_p
     monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: path)
     api._check_saved_effort(saved)
     assert api._approved_choices() == {"instant": path.name}
+
+
+def test_token_limit_then_targeted_continuation(client, monkeypatch):
+    monkeypatch.setattr(api.title_queue, "db", api.db)
+    cid = client.post("/api/chats", json={}).json()["id"]
+    with (
+        patch.object(api.engine, "is_running", return_value=True),
+        patch.object(api.engine, "ensure_resident"),
+        patch.object(api.engine, "stream_chat", side_effect=_fake_stream("First part.", finish_reason="length")),
+    ):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "message": "Explain cloud storage.", "use_web_search": False,
+        }))
+    assert events[-1]["type"] == "done"
+    assert [ev["sequence"] for ev in events] == list(range(len(events)))
+    original = client.get(f"/api/chats/{cid}").json()["messages"][-1]
+    assert original["generation_status"] == "truncated"
+    req = {"chat_id": cid, "message_id": original["id"], "branch_id": original["branch_id"],
+           "source_generation_id": original["generation_id"], "version_index": original["selected_version"]}
+    with (
+        patch.object(api.engine, "is_running", return_value=True),
+        patch.object(api.engine, "ensure_resident"),
+        patch.object(api.engine, "stream_chat", side_effect=_fake_stream(" Second part.")),
+    ):
+        result = _parse_ndjson(client.post("/api/continue", json=req))
+    assert result[-1]["type"] == "done"
+    assert all(e["target_message_id"] == original["id"] for e in result)
+    saved = client.get(f"/api/chats/{cid}").json()["messages"]
+    assert len(saved) == 2
+    assert saved[-1]["id"] == original["id"]
+    assert saved[-1]["content"] == "First part. Second part."
+    assert saved[-1]["generation_status"] == "completed"
+
+
+def test_cancel_rejects_stale_or_unscoped_requests(client, monkeypatch):
+    state = api.GenerationState()
+    monkeypatch.setattr(api, "generation_state", state)
+    assert state.begin("current", "a")
+    with patch.object(api.engine, "cancel_active", return_value=True) as cancel:
+        for identity in ({"conversation_id": "a"}, {"conversation_id": "b", "request_id": "current"},
+                         {"conversation_id": "a", "request_id": "old"}):
+            assert not client.post("/api/chat/cancel", json=identity).json()["cancelled"]
+        cancel.assert_not_called()
+        assert client.post("/api/chat/cancel", json={"conversation_id": "a", "request_id": "current"}).json()["cancelled"]
+        cancel.assert_called_once_with("current")

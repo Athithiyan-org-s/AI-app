@@ -3051,7 +3051,7 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
     else if (event.type === "status") onStatus(event.text, event.phase, event);
     else if (event.type === "tool_status") onToolStatus?.(event);
     else if (event.type === "artifact") onArtifact?.(event.artifact);
-    else if (event.type === "stats") onStats(event.stats);
+    else if (event.type === "stats") onStats?.(event.stats);
     else if (event.type === "cancelled") {
       done = false;
       const err = new Error("Stopped generating.");
@@ -3226,7 +3226,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       else cancelTimeout = setTimeout(() => controller.abort(), 3500);
       return;
     }
-    const cancelPayload = { request_id: activeRequestId, conversation_id: generationChatId };
+    const cancelPayload = { request_id: activeRequestId, conversation_id: temporary ? "temporary" : generationChatId };
     cancelTimeout = setTimeout(() => controller.abort(), 3500);
     (window.workspaceFetch || fetch)("/api/chat/cancel", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -3459,6 +3459,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           if (jobEv.request_id) {
             activeRequestId = jobEv.request_id;
             state.activeRequestId = jobEv.request_id;
+            setChatGenState(generationChatId, { requestId: activeRequestId, cancelFn: state.cancelCurrentGeneration });
             if (stopRequestedByUser) {
               clearTimeout(cancelTimeout);
               state.cancelCurrentGeneration?.();
@@ -3638,7 +3639,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         } else if (state.selected === generationChatId) {
           const lastMsg = saved.messages?.find(m => m.role === "assistant" &&
             (targetMessageId != null ? m.id === targetMessageId : activeRequestId && m.generation_id === activeRequestId));
-          if (lastMsg && lastMsg.generation_id === activeRequestId && activeRequestId) {
+          if (lastMsg && activeRequestId && lastMsg.generation_id === activeRequestId) {
             if (streamedArtifacts.length && (!lastMsg.artifacts || !lastMsg.artifacts.length)) {
               lastMsg.artifacts = streamedArtifacts;
             }
@@ -3701,6 +3702,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           _pollAutoTitle(state.selected);
         }
       }
+    } else if (!sent && retry && retryPrevSnapshot && generationChatId === state.selected) {
+      if (answer?.text) answer.text.innerHTML = retryPrevSnapshot.html;
+      answer?.actions?.replaceChildren(...retryPrevSnapshot.actionsNodes);
+      const saved = await api("/api/chats/" + encodeURIComponent(generationChatId)).catch(() => null);
+      if (saved && state.selected === generationChatId) showChat(saved, true);
     } else if (!sent && failure && userEntry) {
       userEntry.article.remove();
       answer?.article.remove();
@@ -3884,7 +3890,7 @@ $("stop").addEventListener("click", () => {
   // Bounded cancellation acknowledgement watchdog (3.5s) to prevent permanently stuck Stop state
   setTimeout(async () => {
     const cur = getChatGenState(targetChatId);
-    if (!cur || cur.state !== "cancelling") return;
+    if (!cur || cur.state !== "cancelling" || cur.requestId !== targetReqId) return;
     try {
       const convParam = targetChatId ? `?conversation_id=${encodeURIComponent(targetChatId)}` : "";
       const st = await api(`/api/generation-state${convParam}`);
