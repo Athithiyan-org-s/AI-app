@@ -1,13 +1,14 @@
 ﻿param(
-    [int]$Port = 8000,
-    [int]$LlamaPort = 8081,
+    [ValidateRange(1, 65535)][int]$Port = 8000,
+    [ValidateRange(1, 65535)][int]$LlamaPort = 8081,
     [switch]$NonInteractive,
     [switch]$SkipBrowser,
     [switch]$LocalWifi
 )
 
 $ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+Set-Location -LiteralPath $PSScriptRoot
+Write-Host "Launcher: $PSCommandPath | PowerShell $($PSVersionTable.PSVersion)"
 
 # Load optional .env.local (gitignored)
 $envLocal = Join-Path $PSScriptRoot ".env.local"
@@ -15,6 +16,7 @@ if (Test-Path -LiteralPath $envLocal) {
     Get-Content -LiteralPath $envLocal | ForEach-Object {
         if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
             $k = $matches[1]; $v = $matches[2].Trim()
+            if ($v -match '^"(.*)"$' -or $v -match "^'(.*)'$") { $v = $Matches[1] }
             if (-not [Environment]::GetEnvironmentVariable($k)) {
                 [Environment]::SetEnvironmentVariable($k, $v, "Process")
             }
@@ -22,10 +24,18 @@ if (Test-Path -LiteralPath $envLocal) {
     }
 }
 
+$root = $PSScriptRoot
+$venvPy = Join-Path $root ".venv\Scripts\python.exe"
+foreach ($candidate in @($venvPy, (Join-Path $root "venv\Scripts\python.exe"), "E:\ThinkFrame-AI\venv\Scripts\python.exe")) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $venvPy = $candidate
+        break
+    }
+}
+
 Write-Host "Starting ThinkFrame AI (Local-First)..." -ForegroundColor Cyan
 
 # 1. Locate Python environment
-$venvPy = "E:\ThinkFrame-AI\venv\Scripts\python.exe"
 if (Test-Path -LiteralPath $venvPy) {
     $PythonExe = $venvPy
 } else {
@@ -41,12 +51,14 @@ $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
 if ($nodeCmd) {
     $nv = (& $nodeCmd.Source --version 2>$null | Out-String).Trim()
     Write-Host "Node.js: $nv" -ForegroundColor Green
+} else {
+    Write-Warning "Node.js was not found. PDF export will be unavailable."
 }
 
 # 3. Hardware & CUDA check
-$gpuInfo = & nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader 2>$null
-if ($LASTEXITCODE -eq 0 -and $gpuInfo) {
-    Write-Host "GPU CUDA Ready: $gpuInfo" -ForegroundColor Green
+$gpuInfo = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader 2>$null }
+if ($gpuInfo) {
+    Write-Host "NVIDIA device and memory: $gpuInfo" -ForegroundColor Green
 } else {
     Write-Host "NVIDIA GPU not detected; CPU fallback will be used." -ForegroundColor Yellow
 }
@@ -54,35 +66,46 @@ if ($LASTEXITCODE -eq 0 -and $gpuInfo) {
 # 4. Initialize Database (PostgreSQL when configured, otherwise SQLite)
 $env:THINKFRAME_PORT = "$Port"
 $env:THINKFRAME_LLAMA_PORT = "$LlamaPort"
-$usePg = ($env:THINKFRAME_DB_BACKEND -eq "postgresql") -or ($env:THINKFRAME_DATABASE_URL -like "postgresql*")
-if ($usePg) {
-    $pgSvc = Get-Service -Name "postgresql-x64-17" -ErrorAction SilentlyContinue
-    if (-not $pgSvc) { throw "PostgreSQL service 'postgresql-x64-17' not found. Run .\scripts\Install-PostgreSQL.ps1 first." }
-    if ($pgSvc.Status -ne "Running") {
-        Start-Service -Name $pgSvc.Name
-        $pgSvc.WaitForStatus("Running", (New-TimeSpan -Seconds 20))
-    }
-    & $PythonExe -c "from ai_app.database import DatabaseManager; from ai_app.config import CONFIG; from sqlalchemy import text; db = DatabaseManager(CONFIG.db_path, CONFIG.database_url); conn = db.engine.connect(); conn.execute(text('SELECT 1')); exts = [r[0] for r in conn.execute(text(\"SELECT extname FROM pg_extension WHERE extname IN ('vector','pg_trgm')\")).fetchall()]; conn.close(); print('PostgreSQL ready | extensions:', exts)"
-    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL connectivity check failed." }
-} else {
-    & $PythonExe -c "from ai_app.database import DatabaseManager; from ai_app.config import CONFIG; db = DatabaseManager(CONFIG.db_path); res = db.migrate_legacy_sqlite(CONFIG.legacy_db_path); print('SQLite ready:', CONFIG.db_path, '| Legacy migration:', res)"
+if ($Port -eq $LlamaPort) { throw "Choose distinct API and llama.cpp ports." }
+# Legacy API needs the same URL scheme as the startup probe.
+if ($env:THINKFRAME_DATABASE_URL -match '^postgres(ql)?://') {
+    $env:THINKFRAME_DATABASE_URL = $env:THINKFRAME_DATABASE_URL -replace '^postgres(ql)?://', 'postgresql+psycopg://'
 }
 
-# 5. Stop duplicate listener on $Port if already bound by stale process
+# Only start an unambiguous local service. Remote and custom instances manage their own lifecycle.
+if ($env:THINKFRAME_DATABASE_URL -match '^postgres(ql)?(\+[^:]+)?://([^/]*@)?(127\.0\.0\.1|localhost)(:5432)?/') {
+    $services = @(Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue)
+    if ($services.Count -eq 1 -and $services[0].Status -eq 'Stopped') {
+        Start-Service -InputObject $services[0]
+        $services[0].WaitForStatus('Running', (New-TimeSpan -Seconds 20))
+    }
+}
+
+& $PythonExe -m ai_app.startup_check
+$preflightCode = $LASTEXITCODE
+if ($preflightCode -ne 0) {
+    if ($preflightCode -eq 1 -or $preflightCode -eq 8) {
+        throw "Python could not run ai_app.startup_check. Check the interpreter and Python error above."
+    }
+    throw "Startup check stopped (exit $preflightCode). See the specific diagnostic above."
+}
+
+# Reuse an existing API, never terminate another listener.
 $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($existing) {
     try {
         $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
-        if ($health.status -eq "ok") {
+        if ($health.status -eq "ok" -and $null -ne $health.engine_running) {
             Write-Host "ThinkFrame AI V3 is already running at http://127.0.0.1:$Port" -ForegroundColor Green
             if (-not $SkipBrowser) { Start-Process "http://127.0.0.1:$Port" }
             exit 0
         }
-    } catch {
-        foreach ($c in $existing) {
-            if ($c.OwningProcess -gt 0) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }
-        }
-    }
+    } catch { Write-Verbose $_.Exception.Message }
+    throw "Port $Port is already in use. Choose a different -Port or stop the existing application."
+}
+
+if (Get-NetTCPConnection -LocalPort $LlamaPort -State Listen -ErrorAction SilentlyContinue) {
+    throw "Inference port $LlamaPort is busy. Choose a free -LlamaPort. No listener was stopped."
 }
 
 # 6. Start FastAPI backend (which also auto-starts & warms up llama-server.exe when model is present)
