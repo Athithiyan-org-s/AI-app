@@ -828,8 +828,10 @@ async function copyText(text, btn) {
     } else {
       status("Copied to clipboard.");
     }
+    return true;
   } catch {
     status("Clipboard unavailable. Select text manually to copy.", true);
+    return false;
   }
 }
 
@@ -2688,7 +2690,7 @@ function updateControls() {
   const isGenerating = Boolean(activeGen && (activeGen.state === "preparing" || activeGen.state === "generating" || activeGen.state === "cancelling"));
   const isCancelling = Boolean(activeGen && activeGen.state === "cancelling");
   const unavailable = isGenerating || !state.online || !hasModel || Boolean(tunnelBlocked);
-  const emptyPrompt = !input.value.trim() && !attachment;
+  const emptyPrompt = !input.value.trim() && !attachment && !state.attachedResources?.length;
 
   $("send").disabled = unavailable || emptyPrompt || attachmentReading;
   $("attach").disabled = isGenerating;
@@ -2701,7 +2703,12 @@ function updateControls() {
   $("stop").hidden = !isGenerating;
   $("stop").disabled = isCancelling;
   // Send button visible when not generating
-  $("send").hidden = isGenerating;
+  const showVoice = Boolean(state.voiceAvailable && emptyPrompt && !isGenerating && !attachmentReading);
+  $("voice-entry").hidden = !showVoice;
+  $("voice-entry").disabled = unavailable || Boolean(state.voicePending);
+  $("mic-btn").disabled = isGenerating || Boolean(state.voicePending);
+  $("send").hidden = isGenerating || emptyPrompt;
+  $("model-pill").disabled = isGenerating;
   const effortButton = $("thinking-effort-button");
   if (effortButton) effortButton.disabled = isGenerating;
   if (isGenerating) setThinkingEffortOpen(false);
@@ -2902,7 +2909,26 @@ function syncModelPill() {
   const level = _MS_LEVELS[stop];
   const pct = (stop / 3) * 100;
 
-  label.textContent = level.title;
+  label.textContent = "TFA 1.1 \u00b7 " + (stop === 3 ? "Deep reasoning" : level.title);
+  pill.setAttribute("aria-label", "Model: " + label.textContent);
+  const choices = $("model-choices");
+  if (choices && !choices.children.length) {
+    for (const option of _MS_LEVELS) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.setAttribute("role", "menuitemradio");
+      item.textContent = "TFA 1.1 \u00b7 " + (option.stop === 3 ? "Deep reasoning" : option.title);
+      item.addEventListener("click", () => {
+        _msSetOpen(false, true);
+        _msSelectStop(option.stop);
+      });
+      choices.append(item);
+    }
+  }
+  Array.from(choices?.children || []).forEach((button, i) => {
+    button.setAttribute("aria-checked", String(i === stop));
+    button.disabled = state.busy || (i === 3 && !state.chatModels.some(m => /reasoning/i.test(m)));
+  });
   pill.classList.toggle("is-selected", stop > 0);
   if (levelEl) levelEl.textContent = level.title;
   if (slider) {
@@ -2931,18 +2957,50 @@ async function _msSelectStop(stop, commitModel = true) {
     try {
       await api("/api/engine/start", json("POST", { model_name: target }));
       await loadModels().catch(() => {});
-    } catch {}
+    } catch {
+      status("Could not load the selected model.", true);
+    }
   }
 }
+
+function positionModelMenu() {
+  const menu = $("model-menu");
+  if (!menu || menu.hidden) return;
+  const anchor = $("model-pill").getBoundingClientRect();
+  const view = window.visualViewport;
+  const top = view?.offsetTop || 0;
+  const above = anchor.top - top - 22;
+  const below = top + (view?.height || innerHeight) - anchor.bottom - 22;
+  const downward = above < 250 && below > above;
+  menu.style.top = downward ? "calc(100% + 10px)" : "auto";
+  menu.style.bottom = downward ? "auto" : "calc(100% + 10px)";
+  menu.style.maxHeight = Math.max(80, Math.min(320, downward ? below : above)) + "px";
+}
+window.addEventListener("resize", positionModelMenu);
+window.addEventListener("scroll", positionModelMenu, true);
+window.visualViewport?.addEventListener("resize", positionModelMenu);
+
+$("model-choices").addEventListener("keydown", e => {
+  const options = [...e.currentTarget.querySelectorAll("button:enabled")];
+  if (!options.length || !["ArrowDown","ArrowUp","Home","End"].includes(e.key)) return;
+  e.preventDefault();
+  const i = options.indexOf(e.target);
+  const target = e.key === "Home" ? 0 : e.key === "End" ? options.length - 1 : (i + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+  options[target].focus();
+});
 
 function _msSetOpen(open, restoreFocus = false) {
   const menu = $("model-menu");
   const pill = $("model-pill");
   if (!menu || !pill) return;
+  if (open) { setPlusMenuOpen(false); setHeaderMoreOpen(false); }
   menu.hidden = !open;
   pill.setAttribute("aria-expanded", String(open));
   if (open) {
     syncModelPill();
+    positionModelMenu();
+    menu.scrollTop = 0;
+    menu.querySelector("[aria-checked=true]")?.focus({ preventScroll: true });
   } else if (restoreFocus) {
     pill.focus();
   }
@@ -3272,7 +3330,8 @@ async function submit(event) {
   event.preventDefault();
   if (isCurrentChatGenerating()) return;
   let message = input.value.trim();
-  if (!message && !attachment) return;
+  if (!message && !attachment && !state.attachedResources?.length) return;
+  if (!message && !attachment && state.attachedResources?.length) message = "Summarize the attached resources.";
   if (attachmentReading) return;
   const attachedMeta = attachment ? { ...attachment } : null;
   if (attachment?.kind === "image") {
@@ -5250,23 +5309,26 @@ $("remove-file").onclick = clearAttachment;
 // Unified Plus menu, header menus, temp chat, drag-drop, and clipboard paste
 function positionPlusMenu() {
   const menu = $("plus-menu");
-  const btn = $("attach");
-  if (!menu || !btn || menu.hidden) return;
-  const rect = btn.getBoundingClientRect();
-  const mw = menu.offsetWidth || 300;
-  const mh = menu.offsetHeight || 280;
-  const spaceAbove = rect.top - 12;
-  const spaceBelow = window.innerHeight - rect.bottom - 12;
-  let top;
-  if (spaceAbove >= mh || spaceAbove >= spaceBelow) {
-    top = Math.max(12, rect.top - mh - 8);
-  } else {
-    top = Math.min(window.innerHeight - mh - 12, rect.bottom + 8);
-  }
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - mw - 12));
-  menu.style.left = `${Math.round(left)}px`;
-  menu.style.top = `${Math.round(top)}px`;
+  if (!menu || menu.hidden) return;
+  const rect = $("composer").getBoundingClientRect();
+  const view = window.visualViewport;
+  const edge = (view?.offsetTop || 0) + 10;
+  const bottom = edge + (view?.height || window.innerHeight) - 20;
+  const above = rect.top - edge - 8;
+  const below = bottom - rect.bottom - 8;
+  const opensUp = above >= below;
+  const available = Math.max(80, opensUp ? above : below);
+  menu.style.width = rect.width + "px";
+  menu.style.left = rect.left + "px";
+  menu.style.maxHeight = Math.min(320, available) + "px";
+  const top = opensUp ? rect.top - menu.offsetHeight - 8 : rect.bottom + 8;
+  menu.style.top = Math.max(edge, Math.min(top, bottom - menu.offsetHeight)) + "px";
 }
+
+if (window.ResizeObserver) new ResizeObserver(positionPlusMenu).observe($("composer"));
+window.visualViewport?.addEventListener("resize", positionPlusMenu);
+window.visualViewport?.addEventListener("scroll", positionPlusMenu);
+
 
 function _onPlusMenuViewportChange() {
   positionPlusMenu();
@@ -5370,11 +5432,13 @@ function setPlusMenuOpen(open, restoreFocus = false) {
   const btn = $("attach");
   if (!menu || !btn) return;
   if (open) {
+    _msSetOpen(false);
     if (menu.parentElement !== document.body) {
       document.body.appendChild(menu);
     }
     menu.hidden = false;
     btn.setAttribute("aria-expanded", "true");
+    menu.scrollTop = 0;
     renderPlusDynamicTools();
     positionPlusMenu();
     window.addEventListener("resize", _onPlusMenuViewportChange);
@@ -7801,7 +7865,10 @@ function stopVoiceUi() {
   $("mic-btn")?.classList.remove("is-recording");
 }
 
-async function startVoiceRecording() {
+async function startVoiceRecording(voiceChat = false) {
+  if (state.voicePending || state.voiceRequesting) return;
+  const originalChat = state.selected;
+  const originalLoad = state.loadId;
   if (voiceRecorder && voiceRecorder.state === "recording") {
     voiceCancelled = false;
     voiceRecorder.stop();
@@ -7812,11 +7879,15 @@ async function startVoiceRecording() {
     return;
   }
   try {
+    state.voiceRequesting = true;
     voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (state.loadId !== originalLoad || state.selected !== originalChat) { stopVoiceUi(); return; }
   } catch (err) {
     const msg = err?.name === "NotAllowedError" ? "Microphone permission denied." : "No microphone found or permission denied.";
     status(msg, true);
     return;
+  } finally {
+    state.voiceRequesting = false;
   }
 
   voiceCancelled = false;
@@ -7824,6 +7895,7 @@ async function startVoiceRecording() {
   if ($("voice-bar")) $("voice-bar").hidden = false;
   if ($("voice-status")) $("voice-status").textContent = "Listening…";
   if ($("voice-timer")) $("voice-timer").textContent = "0:00";
+  $("voice-stop-btn").textContent = voiceChat ? "Stop and send" : "Stop";
   $("mic-btn")?.classList.add("is-recording");
 
   const startedAt = Date.now();
@@ -7861,7 +7933,8 @@ async function startVoiceRecording() {
     }
   } catch {}
 
-  voiceRecorder = new MediaRecorder(voiceStream);
+  try { voiceRecorder = new MediaRecorder(voiceStream); }
+  catch { stopVoiceUi(); status("This browser cannot record microphone audio.", true); return; }
   voiceRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) voiceChunks.push(e.data); };
   voiceRecorder.onstop = async () => {
     const wasCancelled = voiceCancelled;
@@ -7871,6 +7944,8 @@ async function startVoiceRecording() {
       if (!wasCancelled) status("Empty recording discarded.");
       return;
     }
+    state.voicePending = true;
+    updateControls();
     status("Transcribing speech locally…");
     try {
       const fd = new FormData();
@@ -7878,6 +7953,21 @@ async function startVoiceRecording() {
       const lang = $("pref-language")?.value || "auto";
       const res = await fetch(`/api/voice/transcribe?language=${encodeURIComponent(lang)}`, { method: "POST", body: fd }).then(r => r.json());
       if (res.ok && res.text) {
+        if (state.selected !== originalChat || state.loadId !== originalLoad) return;
+        if (voiceChat && !input.value.trim() && !attachment && !state.busy) {
+          state.voicePending = false;
+          const before = messages.querySelectorAll(".message.assistant").length;
+          await runGeneration(res.text.trim(), false);
+          if (!state.lastOutcome && !state.busy && originalLoad === state.loadId && messages.querySelectorAll(".message.assistant").length > before) {
+            const spoken = [...messages.querySelectorAll(".message.assistant .message-text")].pop()?.innerText;
+            if (spoken) {
+              const utterance = new SpeechSynthesisUtterance(spoken.slice(0, 3500));
+              utterance.lang = res.language === "ta" ? "ta-IN" : "en-US";
+              speechSynthesis.speak(utterance);
+            }
+          }
+          return;
+        }
         const prefix = input.value && !/\s$/.test(input.value) ? " " : "";
         input.value = (input.value + prefix + res.text).trimStart();
         resizeInput();
@@ -7889,12 +7979,23 @@ async function startVoiceRecording() {
       }
     } catch (e) {
       status("Local transcription failed: " + (e?.message || "unknown error"), true);
+    } finally {
+      state.voicePending = false;
+      updateControls();
     }
   };
-  voiceRecorder.start();
+  try { voiceRecorder.start(); }
+  catch { stopVoiceUi(); status("Recording could not start.", true); }
 }
 
-$("mic-btn")?.addEventListener("click", startVoiceRecording);
+$("mic-btn")?.addEventListener("click", () => startVoiceRecording(false));
+$("voice-entry")?.addEventListener("click", () => startVoiceRecording(true));
+if (navigator.mediaDevices?.getUserMedia && window.MediaRecorder && window.speechSynthesis && window.SpeechSynthesisUtterance) {
+  api("/api/voice/status").then(info => {
+    state.voiceAvailable = Boolean(info.stt_available);
+    updateControls();
+  }).catch(() => {});
+}
 $("voice-stop-btn")?.addEventListener("click", () => {
   if (voiceRecorder && voiceRecorder.state === "recording") {
     voiceCancelled = false;

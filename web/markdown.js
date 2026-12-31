@@ -239,9 +239,11 @@
     const btn = el("button", "Copy code");
     btn.type = "button";
     btn.className = "code-copy";
-    btn.addEventListener("click", () => {
-      copy(source);
-      btn.textContent = "Copied";
+    btn.title = "Copy code to clipboard";
+    btn.setAttribute("aria-live", "polite");
+    btn.addEventListener("click", async () => {
+      const copied = await copy(source);
+      btn.textContent = copied === false ? "Select code to copy" : "Copied";
       setTimeout(() => { btn.textContent = "Copy code"; }, 1800);
     });
     const langLabel = el("span", language || "text");

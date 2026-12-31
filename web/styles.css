@@ -3222,7 +3222,6 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   padding-top: 6px;
 }
 
-.main.is-welcome .suggestions,
 .main:not(.is-welcome) .suggestions {
   display: none !important;
 }
@@ -6631,4 +6630,65 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 
 .composer-mic.is-recording {
   color: #ef4444;
+}
+
+/* Home and conversation surfaces share the same composer geometry. */
+.main.is-welcome:not(.is-plugins-open) .composer-region { position: static; }
+.main.is-welcome:not(.is-plugins-open) .disclaimer {
+  position: absolute; inset: auto 12px max(10px, env(safe-area-inset-bottom));
+  margin: 0; text-align: center; line-height: 1.4;
+}
+.main.is-welcome { position: relative; padding-bottom: 44px; }
+.main.is-welcome #welcome-suggestions {
+  display: flex !important; flex-wrap: wrap; align-items: center; justify-content: center;
+  width: 100%; max-width: 680px; gap: 8px; margin: 18px auto 0;
+}
+#welcome-suggestions button { width: auto; min-height: 38px; padding: 8px 14px; }
+#welcome-suggestions button:nth-child(1) .sug-icon, #plus-upload-files svg { color: #438bea; }
+#welcome-suggestions button:nth-child(2) .sug-icon, #plus-project-files svg { color: #cf8627; }
+#welcome-suggestions button:nth-child(3) .sug-icon, #plus-generate-image svg { color: #aa73e9; }
+#welcome-suggestions button:nth-child(4) .sug-icon, #plus-web-search svg { color: #13a885; }
+#welcome-suggestions button:nth-child(5) .sug-icon, #plus-deep-research svg { color: #eb6486; }
+#welcome-suggestions button:nth-child(6) .sug-icon, #plus-sketch svg { color: #359eb8; }
+#plus-open-integrations svg { color: #9174f4; }
+#plus-menu { box-sizing: border-box; min-width: 0; max-width: none; overflow-y: auto;
+  overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; padding: 8px; }
+#plus-menu .plus-menu-group, #plus-menu .plus-menu-sep { flex: none; }
+#plus-menu .plus-menu-item { min-height: 46px; gap: 14px; }
+#plus-menu .plus-item-desc { margin-left: auto; }
+#plus-menu .plus-menu-item svg { width: 20px; height: 20px; flex-basis: 20px; }
+#model-menu { max-height: min(320px,45dvh); overflow-y: auto; }
+#model-pill-label { white-space: nowrap; }
+.model-choices { display: grid; gap: 2px; }
+.model-choices button { border: 0; border-radius: 9px; padding: 9px; display: flex; justify-content: space-between; background: none; color: var(--text); font-size: 13px; }
+.model-choices button:hover, .model-choices button[aria-checked="true"] { background: var(--surface); }
+.model-choices button[aria-checked="true"]::after { content: "\2713"; font-weight: 700; }
+#voice-entry[hidden], #send[hidden], #stop[hidden] { display: none !important; }
+#voice-entry { display: grid; place-items: center; background: var(--text); color: var(--bg); border-radius: 50%; width: 36px; height: 36px; padding: 0; }
+#sidebar .sidebar-footer { flex: 0 0 auto; margin-top: auto; background: inherit; }
+#sidebar .side-primary-nav { min-height: 0; flex-shrink: 1; }
+#sidebar #projects-drawer { max-height: 22dvh; overflow-y: auto; }
+#sidebar #side-projects-toggle { margin-top: 10px; }
+#sidebar #your-chats-label { margin-top: 12px; }
+#sidebar #history { min-height: 0; flex: 1 1 110px; overflow-y: auto; }
+.message .code-card, .code-card { border-radius: 16px; overflow: hidden; border: 1px solid var(--border); }
+.code-card .code-body { overflow-x: auto; }
+.code-card .code-copy { color: var(--text); background: var(--bg); min-height: 32px; border-radius: 10px; font-weight: 550; padding-inline: 12px; }
+.code-card .code-copy:hover { background: var(--elevated); }
+@media (max-width: 580px) {
+  #plus-menu .plus-item-desc { display: none; }
+  .main.is-welcome #welcome-suggestions { gap: 6px; margin-top: 12px; }
+  #welcome-suggestions button { padding: 6px 10px; font-size: 12px; }
+  #model-menu { right: -68px; max-width: calc(100vw - 48px); }
+  #composer .composer-row { flex-direction: column; align-items: stretch; }
+  #composer .composer-bottom-row { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+  #composer .composer-controls { margin-left: auto; }
+  #composer #model-pill { max-width: calc(100vw - 202px); }
+  #model-pill-label { overflow: hidden; text-overflow: ellipsis; }
+  #composer textarea { min-width: 56px; }
+}
+@media (max-height: 520px) {
+  .main.is-welcome:not(.is-plugins-open) .disclaimer { position: static; margin-top: 18px; }
+  .main.is-welcome { padding-bottom: 0; }
+  #sidebar .side-primary-nav { overflow-y: auto; max-height: 42dvh; }
 }

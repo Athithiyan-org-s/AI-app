@@ -8,12 +8,12 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=39">
+  <link rel="stylesheet" href="/styles.css?v=42">
   <script src="/vendor/katex/katex.min.js" defer></script>
   <script src="/vendor/prism.min.js" defer></script>
-  <script src="/markdown.js?v=5" defer></script>
+  <script src="/markdown.js?v=6" defer></script>
   <script src="/widgets.js?v=5" defer></script>
-  <script src="/app.js?v=50" defer></script>
+  <script src="/app.js?v=54" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
@@ -38,16 +38,6 @@
           <span class="side-nav-label">New chat</span>
         </button>
 
-        <button id="side-projects-toggle" class="side-nav-item" type="button" aria-expanded="false" aria-controls="projects-drawer" title="Projects">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
-          <span class="side-nav-label">Projects</span>
-          <svg class="side-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
-        </button>
-
-        <div id="projects-drawer" class="projects-drawer" hidden>
-          <button id="new-project-btn" class="side-sub-item" type="button">+ New project</button>
-          <div id="projects-list" class="projects-list"></div>
-        </div>
 
         <button id="side-apps-btn" class="side-nav-item" type="button" title="Plugins">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"></rect><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"></rect><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"></rect></svg>
@@ -88,9 +78,19 @@
             </button>
           </div>
         </div>
+        <button id="side-projects-toggle" class="side-nav-item" type="button" aria-expanded="false" aria-controls="projects-drawer" title="Projects">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+          <span class="side-nav-label">Projects</span>
+          <svg class="side-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+        </button>
+
+        <div id="projects-drawer" class="projects-drawer" hidden>
+          <button id="new-project-btn" class="side-sub-item" type="button">+ New project</button>
+          <div id="projects-list" class="projects-list"></div>
+        </div>
       </nav>
 
-      <div id="your-chats-label" class="side-label">Your chats</div>
+      <div id="your-chats-label" class="side-label">Recents</div>
       <nav id="history" class="history" aria-label="Chat history"></nav>
 
       <div class="sidebar-footer">
@@ -312,6 +312,7 @@
                       <span id="ms-level-label" class="ms-level-label">Auto</span>
                       <svg class="ms-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
                     </button>
+                    <div id="model-choices" class="model-choices" role="menu" aria-label="TFA 1.1 modes"></div>
                     <div id="ms-slider" class="ms-slider" role="slider" tabindex="0" aria-label="Intelligence level" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" aria-valuetext="Auto">
                       <div class="ms-track">
                         <div id="ms-fill" class="ms-fill"></div>
@@ -324,10 +325,11 @@
                     </div>
                   </div>
                 </div>
-                <button id="mic-btn" class="icon composer-icon composer-mic" type="button" aria-label="Voice input" title="Voice input (English &amp; Tamil)">
+                <button id="mic-btn" class="icon composer-icon composer-mic" type="button" aria-label="Dictate" title="Dictate a message">
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"></rect><path d="M5 10a7 7 0 0 0 14 0"></path><line x1="12" y1="17" x2="12" y2="22"></line><line x1="8" y1="22" x2="16" y2="22"></line></svg>
                 </button>
                 <div class="composer-primary-action">
+                  <button type="button" hidden id="voice-entry" aria-label="Start voice chat" title="Voice chat: speak, then stop to send and hear the answer"><svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/></svg></button>
                   <button id="send" class="send" type="submit" disabled aria-label="Send message" title="Send message">
                     <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg>
                   </button>
@@ -341,7 +343,7 @@
           </div>
         </form>
       </div>
-      <div id="welcome-suggestions" class="suggestions" aria-label="Conversation starters" hidden>
+      <div id="welcome-suggestions" class="suggestions" aria-label="Conversation starters">
           <button type="button" data-prompt="Help me write and understand a Python function.">
             <span class="sug-icon" aria-hidden="true">&lt;/&gt;</span>
             <span>Write code</span>
