@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import re
 import subprocess
@@ -117,7 +118,8 @@ def score_response(scenario: dict[str, Any], reply: str) -> dict[str, Any]:
 
 
 def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str, Any]:
-    rows = [json.loads(ln) for ln in eval_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    dataset = eval_path.read_bytes()
+    rows = [json.loads(ln) for ln in dataset.decode("utf-8-sig").splitlines() if ln.strip()]
     if limit_per_cat > 0:
         counts: dict[str, int] = defaultdict(int)
         filtered = []
@@ -146,6 +148,7 @@ def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str
 
         parts: list[str] = []
         stats: dict[str, Any] = {}
+        terminal = None
         for ln in raw.splitlines():
             if not ln.strip():
                 continue
@@ -153,7 +156,12 @@ def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str
                 ev = json.loads(ln)
             except json.JSONDecodeError:
                 continue
-            if ev.get("type") == "delta":
+            if ev.get("type") == "reset":
+                parts.clear()
+            elif ev.get("type") in ("done", "cancelled", "error"):
+                terminal = ev["type"]
+                stats.update(ev.get("stats") or {})
+            elif ev.get("type") == "delta":
                 parts.append(ev.get("text", ""))
             elif ev.get("type") == "stats":
                 stats = ev.get("stats", {})
@@ -164,6 +172,14 @@ def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str
             tps_list.append(float(stats["gen_tps"]))
 
         sc = score_response(r, "".join(parts))
+        sc["id"] = r["id"]
+        sc["chat_id"] = cid
+        sc["terminal"] = terminal
+        sc["finish_reason"] = stats.get("finish_reason")
+        if terminal != "done" or stats.get("finish_reason") == "length":
+            sc["passed"] = sc["complete"] = False
+        sc["failure"] = ("stream" if terminal != "done" else "incomplete" if not sc["complete"]
+                         else "constraint" if not sc["passed"] else None)
         sc["latency_ms"] = round(lat_ms, 1)
         per_cat[r["category"]].append(sc)
 
@@ -183,6 +199,9 @@ def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str
 
     total = len(rows)
     return {
+        "dataset_sha256": hashlib.sha256(dataset).hexdigest(),
+        "sample_limit": limit_per_cat,
+        "review": [item for group in per_cat.values() for item in group if not item["passed"]],
         "total_scenarios": total,
         "overall_pass_rate": round(total_pass / total * 100, 1) if total else 0.0,
         "overall_completeness_rate": round(total_complete / total * 100, 1) if total else 0.0,
@@ -199,9 +218,19 @@ def main() -> None:
     parser.add_argument("--eval-file", default=str(DEFAULT_EVAL))
     parser.add_argument("--limit-per-cat", type=int, default=0, help="Stratified sample per category (0 = all)")
     parser.add_argument("--out", default="")
+    parser.add_argument("--baseline", type=Path, help="Prior JSON report on the same sample")
+    parser.add_argument("--configuration", help="Owner-supplied model and prompt configuration label")
     args = parser.parse_args()
 
     rep = run_eval(args.url, Path(args.eval_file), limit_per_cat=args.limit_per_cat)
+    rep["configuration"] = args.configuration
+    if args.baseline:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+        if any(rep[key] != baseline.get(key) for key in ("dataset_sha256", "sample_limit", "total_scenarios")):
+            parser.error("Baseline and candidate must use identical datasets and sampling limits")
+        rep["baseline_configuration"] = baseline.get("configuration")
+        rep["change"] = {key: round(rep[key] - baseline[key], 3) for key in
+                         ("overall_pass_rate", "overall_completeness_rate", "avg_latency_ms", "avg_ttft_ms", "avg_gen_tps")}
     print(json.dumps(rep, indent=2))
     if args.out:
         Path(args.out).write_text(json.dumps(rep, indent=2), encoding="utf-8")
