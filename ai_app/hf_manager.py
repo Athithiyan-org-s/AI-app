@@ -110,6 +110,7 @@ class HuggingFaceManager:
                     "name": p.name,
                     "category": cat,
                     "approved_role": roles.get(p),
+                    "model_id": p.name if roles.get(p) in ("instruct", "reasoning") else None,
                     "gguf": inspect_gguf(p) if roles.get(p) in ("instruct", "reasoning") else None,
                     "path": str(p),
                     "size_bytes": size,

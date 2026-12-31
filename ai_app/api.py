@@ -241,7 +241,7 @@ app.add_middleware(
 async def disable_static_asset_cache(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path or ""
-    if path == "/" or path in ("/library", "/apps", "/plugins", "/workspace", "/settings") or path.startswith(("/c/", "/projects/", "/settings/")) or path.endswith((".html", ".js", ".css")):
+    if path in ("/", "/api/config", "/api/models", "/api/health", "/library", "/apps", "/plugins", "/workspace", "/settings") or path.startswith(("/c/", "/projects/", "/settings/")) or path.endswith((".html", ".js", ".css")):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -314,6 +314,7 @@ class BranchReq(BaseModel):
 
 
 class EditMessageReq(BaseModel):
+    model: str | None = None
     thinking_effort: Literal["auto", "instant", "low", "medium", "high", "extra_high"] | None = None
     content: str = Field(..., min_length=1, max_length=32000)
     temporary: bool = False
@@ -452,6 +453,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "version": "3.0.0",
         "generation_contract": 2,
+        "model_selection_contract": 1,
         "targeted_continuation": True,
         "ollama_required": False,
         "supabase_required": False,
@@ -481,6 +483,7 @@ def _is_developer_mode() -> bool:
 def get_config() -> dict[str, Any]:
     return {
         "provider": "llama.cpp",
+        "model_selection_contract": 1,
         "model": engine.telemetry.active_model or CONFIG.default_instruct_file,
         "engine_running": engine.is_running(),
         "online": web_engine.is_online(),
@@ -1019,10 +1022,44 @@ def _approved_choices():
     return choices
 
 
+def _model_aliases():
+    """Only registered identities, never paths supplied by clients."""
+    return {
+        CONFIG.default_instruct_file: ["instant", "instruct", "ministral-instruct", "tfa 1.1 instant",
+                                       CONFIG.default_instruct_repo],
+        CONFIG.default_reasoning_file: ["thinking", "reasoning", "ministral-reasoning", "tfa 1.1 thinking",
+                                        "tfa 1.1 reasoning", "deep reasoning", CONFIG.default_reasoning_repo],
+    }
+
+
+def _selection_error(code, message, status=409):
+    raise HTTPException(status, detail={"code": code, "message": message, "action": "select_model"})
+
+
 def _check_saved_effort(req):
     choice = req.thinking_effort or "auto"
-    if choice != "auto" and choice not in _approved_choices():
-        raise HTTPException(409, "Saved model unavailable. Refresh models or select Auto.")
+    raw = (req.model or "").strip().casefold()
+    requested = next((name for name, aliases in _model_aliases().items()
+                      if raw in {alias.casefold() for alias in [name, *aliases]}), None)
+    if raw and raw != "auto" and not requested:
+        _selection_error("invalid_model", "Unknown saved model. Choose an installed model.", 422)
+    if requested and choice == "auto":
+        choice = "instant" if requested == CONFIG.default_instruct_file else "medium"
+    if getattr(req, "skip_thinking", False):
+        if choice not in ("auto", "instant"):
+            _selection_error("model_effort_conflict", "Choose Instant to disable reasoning.", 422)
+        choice = "instant"
+    if choice == "auto":
+        req.model = "auto"
+        return
+    expected = CONFIG.default_instruct_file if choice == "instant" else CONFIG.default_reasoning_file
+    if requested and requested != expected:
+        _selection_error("model_effort_conflict", "The selected model and effort disagree. Select the model again.", 422)
+    installed = _approved_choices().get(choice)
+    if not installed:
+        _selection_error("model_unavailable", "Selected model is missing or unverified. Refresh models or choose another installed model.")
+    req.model = installed
+    req.thinking_effort = choice
 
 
 @app.post("/api/chat")
@@ -1449,12 +1486,15 @@ def _build_generation_response(
         reasoning = route.model_role == "ministral-reasoning"
         desired = hf_manager.find_reasoning_gguf() if reasoning else hf_manager.find_primary_instruct_gguf()
         running = engine.is_running()
-        if not auto and running and effort_override == "auto":
+        if not auto and running and effort_override == "auto" and current in _approved_choices().values():
             reasoning = current == CONFIG.default_reasoning_file
         elif not desired:
             yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
             return
-        elif not running or desired.name != current:
+        elif effort_override != "auto" and effective_effort != "tool" and req.model != desired.name:
+            yield emit({"type": "error", "code": "model_effort_conflict", "message": "Model routing changed. Select the model again."})
+            return
+        elif not running or desired.name != current or engine.telemetry.model_path != str(desired):
             yield emit({"type": "status", "phase": "loading"})
             try:
                 engine.ensure_resident(desired, optimizer, req_id)
@@ -1462,11 +1502,8 @@ def _build_generation_response(
                 raise
             except Exception as exc:
                 logging.error("Model readiness failed for %s (%s)", desired.name, type(exc).__name__)
-                yield emit({"type": "error", "code": "model_unavailable", "message": "Could not get ready. Check model settings and retry."})
+                yield emit({"type": "error", "code": "model_initialization_failed", "message": "The installed model could not start. Check available memory and retry."})
                 return
-        elif not desired:
-            yield emit({"type": "error", "code": "model_unavailable", "message": "The requested model is unavailable."})
-            return
         if engine.cancelled(req_id):
             raise InterruptedError
 
@@ -2510,10 +2547,12 @@ def list_models() -> dict[str, Any]:
         "targeted_continuation": True,
         "presentation_export": importlib.util.find_spec("pptx") is not None,
         "generation_contract": 2,
+        "model_selection_contract": 1,
+        "model_aliases": _model_aliases(),
         "effort_models": choices,
         "efforts": ["auto", *choices],
         "loaded_models": [engine.telemetry.active_model] if ready else [],
-        "tunnel_status": "online" if (ready or gguf_names) else "offline",
+        "tunnel_status": "online" if gguf_names else "model_unavailable",
         "inventory": inv,
         "downloads": hf_manager.get_download_status(),
         "active_model": engine.telemetry.active_model if ready else "",

@@ -380,3 +380,33 @@ def test_cancel_rejects_stale_or_unscoped_requests(client, monkeypatch):
         cancel.assert_not_called()
         assert client.post("/api/chat/cancel", json={"conversation_id": "a", "request_id": "current"}).json()["cancelled"]
         cancel.assert_called_once_with("current")
+
+
+@pytest.mark.parametrize("alias,effort,role", [
+    ("TFA 1.1 Instant", None, "instruct"), ("ministral-instruct", "instant", "instruct"),
+    ("TFA 1.1 Thinking", None, "reasoning"), ("thinking", "low", "reasoning"),
+    ("ministral-reasoning", "medium", "reasoning"), ("reasoning", "high", "reasoning"),
+    ("thinking", "extra_high", "reasoning"),
+])
+def test_saved_model_uses_installed_registry_without_loading(monkeypatch, alias, effort, role):
+    instruct, reasoning = Path(api.CONFIG.default_instruct_file), Path(api.CONFIG.default_reasoning_file)
+    monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: instruct)
+    monkeypatch.setattr(api.hf_manager, "find_reasoning_gguf", lambda: reasoning)
+    with patch.object(api.engine, "is_running", return_value=False), patch.object(api.engine, "start") as start:
+        req = api.ChatMessageReq(chat_id="a", model=alias, thinking_effort=effort)
+        api._check_saved_effort(req)
+        assert req.model == (instruct if role == "instruct" else reasoning).name
+        assert req.thinking_effort == (effort or ("instant" if role == "instruct" else "medium"))
+        assert api._approved_choices()[req.thinking_effort] == req.model
+        start.assert_not_called()
+
+
+def test_saved_model_conflict_and_unknown_id_are_actionable(client):
+    for name, code in [("thinking", "model_effort_conflict"), ("unknown-weight", "invalid_model")]:
+        response = client.post("/api/chat", json={"chat_id":"unused", "message":"hello",
+                                                  "model":name, "thinking_effort":"instant"})
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == code
+    automatic = api.RetryReq(chat_id="a", model="auto")
+    api._check_saved_effort(automatic)
+    assert automatic.model == "auto" and not automatic.thinking_effort
