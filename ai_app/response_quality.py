@@ -591,7 +591,11 @@ def postprocess_response(
 
     if c.get("deliverable") and not c.get("plain_output") and not c.get("only_json") and not c.get("only_code"):
         out = re.sub(r"(?im)^\s*Edit\s*Copy\s*Download\s*\.md\s*DOCX\s*PDF\s*$", "", out).strip()
-        if out and not re.search(r"(?m)^\s*(?:`{3,}|~{3,})", out) and not out.endswith("?"):
+        # A drafted message can end in a question. Keep standalone clarifications in chat.
+        clarification = out.endswith("?") and "\n\n" not in out and not re.match(
+            r"(?i)^(?:subject:|dear\s|hi\s|hello\s|#{1,3}\s)", out
+        )
+        if out and not re.search(r"(?m)^\s*(?:`{3,}|~{3,})", out) and not clarification:
             return "```writing\n" + out + "\n```"
 
     # Close unbalanced code fence so markdown rendering stays intact

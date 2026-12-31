@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import csv
+import logging
+import threading
+import zipfile
+from urllib.parse import urlsplit
 import re
 import uuid
 from pathlib import Path
@@ -96,11 +100,39 @@ def chunk_text(text_content: str, chunk_size: int = 900, overlap: int = 150) -> 
     return chunks
 
 
+def search_evidence(results):
+    """Format bounded, distinct search snippets as untrusted evidence."""
+    seen, lines = set(), []
+    for row in results[:16]:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").strip().split("#", 1)[0]
+        if len(url) > 2048 or re.search(r"[\s\x00-\x1f\\<>]", url):
+            continue
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+                continue
+            key = (parts.scheme, parts.hostname, parts.port, parts.path or "/", parts.query)
+        except ValueError:
+            continue
+        snippet = " ".join(str(row.get("snippet") or "").split())[:600]
+        if not snippet or key in seen:
+            continue
+        seen.add(key)
+        title = " ".join(str(row.get("title") or parts.hostname).split())[:140]
+        lines.append(f"- {title} <{url}> {snippet}")
+        if len(lines) == 4:
+            break
+    return "\n".join(lines)
+
+
 class KnowledgeManager:
     def __init__(self, db: DatabaseManager, config: AppConfig = CONFIG, embedder: Any = None):
         self.db = db
         self.config = config
         self.embedder = embedder
+        self._ingest_lock = threading.Lock()
 
     def ingest_document(
         self,
@@ -110,13 +142,45 @@ class KnowledgeManager:
         project_id: str | None = None,
         mime_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
-        doc_id = uuid.uuid4().hex
         safe_name = Path(filename).name
-        save_path = self.config.uploads_dir / f"{doc_id}_{safe_name}"
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        save_path.write_bytes(raw_bytes)
+        if not safe_name or len(safe_name) > 180 or re.search(r'[<>:"|?*\x00-\x1f]', safe_name):
+            raise ValueError("Invalid document name.")
+        with self._ingest_lock:
+            with self.db.session() as sess:
+                candidates = sess.query(DocumentRecord).filter_by(
+                    project_id=project_id, filename=safe_name, size_bytes=len(raw_bytes)
+                )
+                for rec in candidates:
+                    path = Path(rec.storage_path)
+                    if path.is_file() and path.read_bytes() == raw_bytes:
+                        count = sess.query(DocumentChunk).filter_by(document_id=rec.id).count()
+                        if count:
+                            return {"id": rec.id, "filename": safe_name, "size_bytes": len(raw_bytes),
+                                    "chunks": count, "summary": rec.summary, "reused": True}
+            doc_id = uuid.uuid4().hex
+            path = self.config.uploads_dir / f"{doc_id}_{safe_name}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                path.write_bytes(raw_bytes)
+                if path.suffix.lower() in (".docx", ".xlsx"):
+                    with zipfile.ZipFile(path) as archive:
+                        if sum(i.file_size for i in archive.infolist()) > 64 * 1024 * 1024:
+                            raise ValueError("Expanded document exceeds 64 MB.")
+                try:
+                    extracted = extract_text_from_file(path).strip()
+                except Exception as exc:
+                    raise ValueError("Document extraction failed.") from exc
+                if not extracted or extracted.startswith("[XLSX extraction failed:") or "\x00" in extracted:
+                    raise ValueError("No readable text found. Try a text or CSV export.")
+                return self._index_document(doc_id, project_id, safe_name, mime_type, raw_bytes, path, extracted)
+            except zipfile.BadZipFile as exc:
+                path.unlink(missing_ok=True)
+                raise ValueError("Invalid document archive.") from exc
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
 
-        extracted = extract_text_from_file(save_path)
+    def _index_document(self, doc_id, project_id, safe_name, mime_type, raw_bytes, save_path, extracted):
         chunks = chunk_text(extracted)
         summary = extracted[:500].strip()
 
@@ -149,7 +213,10 @@ class KnowledgeManager:
                     )
 
         if self.embedder is not None:
-            self.embedder.trigger_backfill()
+            try:
+                self.embedder.trigger_backfill()
+            except Exception:
+                logging.getLogger(__name__).exception("Document indexed, embedding backfill deferred")
         return {
             "id": doc_id,
             "filename": safe_name,

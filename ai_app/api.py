@@ -31,7 +31,7 @@ from .task_planner import build_decomposition_guidance, decompose_prompt
 from .context_manager import count_tokens, pack_context_messages
 from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, MemoryItem, Message, MessageFeedback, Project, ProjectSource, Setting, utc_now
 from .dev_agent import AutonomousDevAgent
-from .documents import KnowledgeManager, extract_text_from_file
+from .documents import KnowledgeManager, extract_text_from_file, search_evidence
 from .embeddings import EmbeddingService
 from .title_gen import TitleGenerationQueue
 from .github_integration import GitHubClient, disconnect_github, save_github_token_secure
@@ -1485,10 +1485,9 @@ def _build_generation_response(
             sres = web_engine.search_web(prompt, max_results=4)
             yield emit({"type": "status", "phase": "preparing"})
             if sres.get("ok") and sres.get("results"):
-                snippets = "\n".join(
-                    f"- [{r['title']}]({r['url']}): {r['snippet']}" for r in sres["results"]
-                )
-                web_context = f"[Web search results (cite URLs used)]:\n{snippets}"
+                snippets = search_evidence(sres["results"])
+                if snippets:
+                    web_context = f"[Web search results (cite URLs used)]:\n{snippets}"
 
         is_simple_social = route.context_strategy == "greeting" or route.category in ("greeting", "acknowledgment", "farewell", "appreciation", "casual")
         mem_context = ""
@@ -2844,19 +2843,25 @@ def extract_attachment(file: UploadFile = File(...)) -> dict[str, str]:
 
 
 @app.post("/api/documents/upload")
-async def upload_document(file: UploadFile = File(...), project_id: str | None = None) -> dict[str, Any]:
-    raw = await file.read()
-    return knowledge.ingest_document(
-        file.filename or "document.txt",
-        raw,
-        project_id=project_id,
-        mime_type=file.content_type or "application/octet-stream",
-    )
+def upload_document(file: UploadFile = File(...), project_id: str | None = None) -> dict[str, Any]:
+    if project_id:
+        with db.session() as sess:
+            if not sess.get(Project, project_id):
+                raise HTTPException(404, "Project not found.")
+    raw = file.file.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise HTTPException(413, "Choose a document up to 16 MB.")
+    try:
+        return knowledge.ingest_document(file.filename or "document.txt", raw,
+                                         project_id=project_id or None,
+                                         mime_type=file.content_type or "application/octet-stream")
+    except ValueError as exc:
+        raise HTTPException(422, "No readable content. Check the filename or try a text export.") from exc
 
 
 @app.get("/api/documents/search")
-def search_documents(q: str) -> list[dict[str, Any]]:
-    return knowledge.search_documents(q)
+def search_documents(q: str, project_id: str | None = None) -> list[dict[str, Any]]:
+    return knowledge.search_documents(q, project_id=project_id)
 
 
 @app.post("/api/memories")
