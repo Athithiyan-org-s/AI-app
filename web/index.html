@@ -8,12 +8,12 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=43">
+  <link rel="stylesheet" href="/styles.css?v=44">
   <script src="/vendor/katex/katex.min.js" defer></script>
   <script src="/vendor/prism.min.js" defer></script>
   <script src="/markdown.js?v=7" defer></script>
   <script src="/widgets.js?v=5" defer></script>
-  <script src="/app.js?v=57" defer></script>
+  <script src="/app.js?v=58" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
@@ -303,26 +303,26 @@
               </div>
               <div class="composer-controls">
                 <div id="model-switcher" class="model-switcher">
-                  <button id="model-pill" class="model-pill" type="button" aria-expanded="false" aria-controls="model-menu" aria-label="Intelligence mode">
-                    <span id="model-pill-label" class="model-pill-label">Auto</span>
+                  <button id="model-pill" class="model-pill" type="button" aria-controls="effort-menu model-menu" aria-haspopup="dialog" aria-expanded="false">
+                    <span id="model-pill-label" class="model-pill-label">TFA 1.1 · Auto</span>
                   </button>
-                  <div id="model-menu" class="popover model-menu" role="dialog" aria-label="Model and intelligence selector" hidden>
-                    <button id="ms-top-row" class="ms-top-row" type="button" title="Click to restore Auto routing">
-                      <svg class="ms-bolt" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-                      <span class="ms-brand">TFA 1.1</span>
-                      <span id="ms-level-label" class="ms-level-label">Auto</span>
-                      <svg class="ms-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+                  <div id="effort-menu" class="popover model-menu" role="dialog" aria-label="Reasoning effort" hidden>
+                    <button id="ms-top-row" type="button" aria-haspopup="menu" aria-controls="model-menu" aria-expanded="false">
+                      <span id="ms-level-label">TFA 1.1 Auto</span>
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg>
                     </button>
-                    <div id="model-choices" class="model-choices" role="menu" aria-label="TFA 1.1 modes"></div>
-                    <div id="ms-slider" class="ms-slider" role="slider" tabindex="0" aria-label="Intelligence level" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" aria-valuetext="Auto">
-                      <div class="ms-track">
-                        <div id="ms-fill" class="ms-fill"></div>
-                        <span class="ms-marker" style="left:0%"></span>
-                        <span class="ms-marker" style="left:33.33%"></span>
-                        <span class="ms-marker" style="left:66.66%"></span>
-                        <span class="ms-marker" style="left:100%"></span>
-                      </div>
-                      <div id="ms-thumb" class="ms-thumb" aria-hidden="true"></div>
+                    <div class="effort-track">
+                      <input id="ms-slider" type="range" min="0" max="4" step="1" value="2" aria-label="Reasoning effort">
+                      <div aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+                    </div>
+                    <small id="ms-update" hidden>Restart the local backend to enable model selection.</small>
+                  </div>
+                  <div id="model-menu" class="popover model-menu" hidden>
+                    <div id="model-heading">Select model</div>
+                    <div id="model-choices" class="model-choices" role="menu" aria-labelledby="model-heading">
+                      <button type="button" role="menuitemradio" data-mode="auto">Auto</button>
+                      <button type="button" role="menuitemradio" data-mode="instant">TFA 1.1 Instant</button>
+                      <button type="button" role="menuitemradio" data-mode="thinking">TFA 1.1 Thinking</button>
                     </div>
                   </div>
                 </div>

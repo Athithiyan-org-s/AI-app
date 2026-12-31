@@ -558,3 +558,54 @@ def classify_request(
         intents=intents,
         constraints=constraints,
     ))
+
+# Public effort names describe orchestration over the two approved GGUFs.
+# llama.cpp receives only its normal sampling and context parameters.
+EFFORTS = ("instant", "low", "medium", "high", "extra_high")
+_PROFILES = {
+    # context class, max output, sampling ceiling, bounded continuations, private review guidance
+    "instant": ("fast", 2048, 0.7, 1, ""),
+    "low": ("fast", 1280, 0.35, 1, "Use a direct solution and check its key assumption."),
+    "medium": ("standard", 2048, 0.3, 1, "Break down dependencies and verify the conclusion against the request."),
+    "high": ("deep", 3072, 0.25, 2, "Check constraints, edge cases and an independent way to verify the result."),
+    "extra_high": ("deep", 4096, 0.2, 2, "Compare viable approaches, look for counterexamples and independently validate the chosen result against every constraint."),
+}
+
+
+def configure_effort(route: TaskRoute, requested: str, prompt: str, history: list[dict], *,
+                     reasoning_available: bool, context_limit: int) -> str:
+    if requested not in ("auto", *EFFORTS):
+        raise ValueError("Unknown reasoning effort")
+    if route.needs_image_gen or route.needs_vision or route.is_pure_arithmetic:
+        return "tool"
+    level = requested
+    if requested == "auto":
+        intents = set(route.intents)
+        technical = intents.intersection({"code_generation", "code_debugging", "code_review",
+                                        "mathematics", "logical_reasoning", "application_development"})
+        writing = route.constraints.get("deliverable") or "creative_writing" in intents
+        simple = route.context_strategy == "greeting" or writing or "prompt_generation" in intents
+        prior = sum(len(m.get("content", "")) for m in history[-4:]) if "follow_up" in intents else 0
+        score = (2 * int(route.model_role == "ministral-reasoning") +
+                 min(2, len(technical)) + int("code_debugging" in intents) +
+                 min(2, max(0, len(route.constraints.get("subtasks") or []) - 1)) +
+                 int(prior > 1200) + int(len(prompt) > 350 or "```" in prompt) +
+                 int(bool(technical) and route.reasoning_effort == "deep") +
+                 int(bool(technical) and bool(re.search(r"\b(?:prove|derive|invariant|deadlock|architecture|complexity)\b", prompt, re.I))))
+        if simple or not reasoning_available or score < 3:
+            route.model_role = "ministral-instruct"
+            if route.context_strategy == "greeting":
+                route.reasoning_effort = "fast"
+            return "instant"
+        level = "high" if score >= 5 and context_limit >= 4096 else "medium" if context_limit >= 3072 else "low"
+
+    depth, cap, temperature, continuations, review = _PROFILES[level]
+    route.model_role = "ministral-instruct" if level == "instant" else "ministral-reasoning"
+    route.reasoning_effort = depth
+    route.temperature = min(route.temperature, temperature)
+    route.constraints.update(effort_cap=cap, continuation_limit=continuations, review=review)
+    if level == "instant":
+        route.max_tokens = min(route.max_tokens, cap)
+    else:
+        route.max_tokens = min(cap, max(route.max_tokens, cap // 2))
+    return level

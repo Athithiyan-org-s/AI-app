@@ -24,7 +24,28 @@ def test_home_composer(width, height):
         assert 0 <= menu["y"] <= height - menu["height"]
         page.click("#model-pill")
         assert page.is_hidden("#plus-menu")
+        assert page.is_visible("#effort-menu")
+        assert page.is_hidden("#model-menu")
+        assert page.locator("#ms-slider").get_attribute("max") == "4"
+        page.click("#ms-top-row")
+        assert page.is_visible("#model-menu")
+        assert page.is_hidden("#effort-menu")
+        assert page.locator("#model-menu input").count() == 0
+        assert page.locator("#model-choices button").all_text_contents() == ["Auto", "TFA 1.1 Instant", "TFA 1.1 Thinking"]
         assert page.locator("#model-choices [aria-checked=true]").count() == 1
+        if page.locator('[data-mode="thinking"]').is_enabled():
+            page.click('[data-mode="thinking"]')
+            page.locator("#ms-slider").press("End")
+            assert page.locator("#ms-slider").input_value() == "4"
+            page.click("#ms-top-row")
+            page.click('[data-mode="instant"]')
+            assert page.locator("#ms-slider").input_value() == "0"
+            page.click("#ms-top-row")
+            page.click('[data-mode="thinking"]')
+            assert page.locator("#ms-slider").input_value() == "4"
+        page.keyboard.press("Escape")
+        assert page.is_hidden("#effort-menu")
+        page.click("#model-pill")
         page.click("#attach")
         assert page.is_hidden("#model-menu")
         page.keyboard.press("Escape")

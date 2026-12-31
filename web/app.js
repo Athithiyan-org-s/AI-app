@@ -28,7 +28,7 @@ const state = {
   deletedChatIds: new Set(),
   cancelReason: "",
   interruptedReason: "",
-  thinkingEffort: 0,
+  modelPreference: null,
   attachedResources: [],
   activeRequestId: null, // Track current request ID for deduplication
   chatGenerations: new Map(), // chatId -> { state, requestId, phase, cancelFn, controller }
@@ -367,81 +367,8 @@ try {
   if (Array.isArray(saved)) pinned = new Set(saved);
 } catch {}
 
-const THINKING_EFFORTS = [
-  { value: "auto", label: "Auto", description: "Automatically selects effort for text requests." },
-  { value: "low", label: "Low", description: "Fast responses with concise reasoning." },
-  { value: "medium", label: "Medium", description: "Balanced reasoning using the standard mode." },
-  { value: "high", label: "High", description: "Deep reasoning for complex questions." },
-  { value: "extra_high", label: "Extra High", description: "Maximum reasoning depth and token budget." }
-];
-
-function setThinkingEffortOpen(open, restoreFocus = false) {
-  const popover = $("thinking-effort-popover");
-  const button = $("thinking-effort-button");
-  if (!popover || !button) return;
-  popover.hidden = !open;
-  button.setAttribute("aria-expanded", String(open));
-  if (open) $("thinking-effort-range")?.focus();
-  else if (restoreFocus && !button.disabled) button.focus();
-}
-
-function renderThinkingEffort() {
-  const item = THINKING_EFFORTS[state.thinkingEffort] || THINKING_EFFORTS[0];
-  const range = $("thinking-effort-range");
-  const button = $("thinking-effort-button");
-  const resetBtn = $("thinking-effort-reset");
-  const modelEl = $("thinking-effort-model");
-  if (!range || !button) return;
-  range.value = String(state.thinkingEffort);
-  range.setAttribute("aria-valuetext", item.label);
-  $("thinking-effort-title").textContent = item.label;
-  $("thinking-effort-note").textContent = item.description;
-  $("thinking-effort-track").style.setProperty("--effort-progress", (state.thinkingEffort / (THINKING_EFFORTS.length - 1) * 100) + "%");
-  button.textContent = state.thinkingEffort === 0 ? "Select effort" : item.label;
-  button.classList.toggle("is-overridden", state.thinkingEffort > 0);
-  button.setAttribute("aria-label", "Reasoning effort: " + item.label);
-  if (resetBtn) resetBtn.disabled = state.thinkingEffort === 0;
-  if (modelEl) {
-    const activeModel = $("model")?.value || "";
-    modelEl.textContent = "ThinkFrame AI V3";
-    modelEl.title = activeModel ? "Active model: " + activeModel : "ThinkFrame AI V3";
-  }
-}
-
-function initThinkingEffort() {
-  const control = $("thinking-effort-control");
-  const range = $("thinking-effort-range");
-  const button = $("thinking-effort-button");
-  const resetBtn = $("thinking-effort-reset");
-  if (!control || !range || !button) return;
-  control.hidden = false;
-  renderThinkingEffort();
-  button.addEventListener("click", () => {
-    const open = $("thinking-effort-popover").hidden;
-    closeFloatingMenus();
-    if (open && !state.busy) setThinkingEffortOpen(true);
-  });
-  resetBtn?.addEventListener("click", () => {
-    state.thinkingEffort = 0;
-    renderThinkingEffort();
-    range.focus();
-  });
-  range.addEventListener("input", () => {
-    const index = Number(range.value);
-    if (!Number.isInteger(index) || !THINKING_EFFORTS[index]) return;
-    state.thinkingEffort = index;
-    renderThinkingEffort();
-  });
-  range.addEventListener("keydown", event => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      setThinkingEffortOpen(false, true);
-    }
-  });
-}
-
 function closeFloatingMenus() {
-  setThinkingEffortOpen(false);
+  showPicker(null);
   if (activeMenu) {
     const { menu, anchor } = activeMenu;
     menu.remove();
@@ -2056,6 +1983,8 @@ function beginInlineUserEdit(entry, message) {
 }
 
 async function runInlineEditGeneration(messageId, editedContent) {
+  const editEffort = snapshotEffort();
+  if (!editEffort) return;
   if (state.busy || !state.selected || !messageId) return;
   const chatId = state.selected;
   const controller = new AbortController();
@@ -2093,6 +2022,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
   try {
     const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
       content: editedContent,
+      thinking_effort: editEffort === "auto" ? undefined : editEffort,
       temporary: Boolean(state.temporaryChat),
       custom_instructions: $("pref-instructions")?.value?.trim() || null,
       response_length: $("pref-length")?.value || "auto",
@@ -2566,10 +2496,7 @@ function updateControls() {
   $("voice-entry").disabled = unavailable || Boolean(state.voicePending);
   $("mic-btn").disabled = isGenerating || Boolean(state.voicePending);
   $("send").hidden = isGenerating || emptyPrompt;
-  $("model-pill").disabled = isGenerating;
-  const effortButton = $("thinking-effort-button");
-  if (effortButton) effortButton.disabled = isGenerating;
-  if (isGenerating) setThinkingEffortOpen(false);
+  syncModelPill();
   document.querySelectorAll("[data-prompt], .message.user .action-btn").forEach(el => {
     el.disabled = isGenerating;
   });
@@ -2782,198 +2709,125 @@ function syncIndicators() {
   syncModelPill();
 }
 
-const _MS_LEVELS = [
-  { stop: 0, effortIndex: 0, title: "Auto", role: "auto" },
-  { stop: 1, effortIndex: 1, title: "Instant", role: "instruct" },
-  { stop: 2, effortIndex: 2, title: "Thinking", role: "instruct" },
-  { stop: 3, effortIndex: 3, title: "Deep", role: "reasoning" },
-];
-
-try {
-  const savedEffort = Number(localStorage.getItem("tf-thinking-effort"));
-  if (Number.isInteger(savedEffort) && savedEffort >= 0 && savedEffort <= 3) {
-    state.thinkingEffort = savedEffort;
-  }
-} catch {}
-
-function _msActiveStop() {
-  return Math.max(0, Math.min(3, Number(state.thinkingEffort) || 0));
-}
-
-function syncModelPill() {
-  const pill = $("model-pill");
-  const label = $("model-pill-label");
-  const levelEl = $("ms-level-label");
-  const slider = $("ms-slider");
-  const fill = $("ms-fill");
-  const thumb = $("ms-thumb");
-  if (!pill || !label) return;
-
-  const stop = _msActiveStop();
-  const level = _MS_LEVELS[stop];
-  const pct = (stop / 3) * 100;
-
-  label.textContent = "TFA 1.1 \u00b7 " + (stop === 3 ? "Deep reasoning" : level.title);
-  pill.setAttribute("aria-label", "Model: " + label.textContent);
-  const choices = $("model-choices");
-  if (choices && !choices.children.length) {
-    for (const option of _MS_LEVELS) {
-      const item = document.createElement("button");
-      item.type = "button";
-      item.setAttribute("role", "menuitemradio");
-      item.textContent = "TFA 1.1 \u00b7 " + (option.stop === 3 ? "Deep reasoning" : option.title);
-      item.addEventListener("click", () => {
-        _msSetOpen(false, true);
-        _msSelectStop(option.stop);
-      });
-      choices.append(item);
+const efforts = ["instant", "low", "medium", "high", "extra_high"];
+const effortNames = ["Instant", "Low", "Medium", "High", "Extra High"];
+const preferenceKey = "tf-model-preference-v2";
+function readModelPreference() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(preferenceKey));
+    if (saved && ["auto", ...efforts].includes(saved.choice)) {
+      return {choice:saved.choice, previous:efforts.indexOf(saved.choice) > 0 ? saved.choice :
+        efforts.indexOf(saved.previous) > 0 ? saved.previous : "medium"};
     }
-  }
-  Array.from(choices?.children || []).forEach((button, i) => {
-    button.setAttribute("aria-checked", String(i === stop));
-    button.disabled = state.busy || (i === 3 && !state.chatModels.some(m => /reasoning/i.test(m)));
-  });
-  pill.classList.toggle("is-selected", stop > 0);
-  if (levelEl) levelEl.textContent = level.title;
-  if (slider) {
-    slider.setAttribute("aria-valuenow", String(stop));
-    slider.setAttribute("aria-valuetext", level.title);
-  }
-  if (fill) fill.style.width = `${pct}%`;
-  if (thumb) thumb.style.left = `${pct}%`;
+    const old = ["auto","instant","medium","high"][Number(localStorage.getItem("tf-thinking-effort"))];
+    return {choice:old || "auto", previous:old === "high" ? "high" : "medium"};
+  } catch { return {choice:"auto", previous:"medium"}; }
 }
-
-async function _msSelectStop(stop, commitModel = true) {
-  const clamped = Math.max(0, Math.min(3, stop));
-  const level = _MS_LEVELS[clamped];
-  state.thinkingEffort = level.effortIndex;
-  try { localStorage.setItem("tf-thinking-effort", String(clamped)); } catch {}
+state.modelPreference = readModelPreference();
+function selectEffort(choice) {
+  if (choice !== "auto" && !state.efforts?.includes(choice)) {
+    status(state.contract === 2 ? "The requested model is unavailable." : "Restart the local backend to enable model selection.", true);
+    syncModelPill();
+    return;
+  }
+  const previous = efforts.indexOf(choice) > 0 ? choice : state.modelPreference.previous;
+  state.modelPreference = {choice, previous};
+  try { localStorage.setItem(preferenceKey, JSON.stringify(state.modelPreference)); }
+  catch { status("This selection will last until refresh."); }
   syncModelPill();
-
-  // The server resolves the approved model once per submitted request.
 }
-
+function snapshotEffort() {
+  const choice = state.modelPreference.choice;
+  if (choice === "auto" || (state.contract === 2 && state.efforts?.includes(choice))) return choice;
+  status("Select Auto or restart the updated backend to use the saved model.", true);
+  return null;
+}
+function syncModelPill() {
+  const {choice, previous} = state.modelPreference;
+  const mode = efforts.indexOf(choice) > 0 ? "thinking" : choice;
+  const index = efforts.indexOf(choice === "auto" ? previous : choice);
+  const label = choice === "auto" ? "Auto" : effortNames[index];
+  const pill = $("model-pill");
+  $("model-pill-label").textContent = "TFA 1.1 · " + label;
+  pill.setAttribute("aria-label", "TFA 1.1 " + label + (state.busy ? " for next response" : ""));
+  $("ms-level-label").textContent = "TFA 1.1 " + label;
+  const slider = $("ms-slider");
+  slider.value = String(index);
+  slider.dataset.auto = String(mode === "auto");
+  slider.setAttribute("aria-valuetext", choice === "auto" ? "Automatic. Adjust to choose effort." : label);
+  slider.disabled = !state.efforts?.includes("medium");
+  $("ms-update").hidden = state.contract === 2 || state.contract === undefined;
+  for (const option of $("model-choices").children) {
+    const key = option.dataset.mode;
+    option.setAttribute("aria-checked", String(key === mode));
+    option.disabled = key !== "auto" && !state.efforts?.includes(key === "thinking" ? previous : key);
+    option.tabIndex = key === mode && !option.disabled ? 0 : -1;
+  }
+}
 function positionModelMenu() {
-  const menu = $("model-menu");
-  if (!menu || menu.hidden) return;
-  const anchor = $("model-pill").getBoundingClientRect();
-  const view = window.visualViewport;
-  const top = view?.offsetTop || 0;
-  const above = anchor.top - top - 22;
-  const below = top + (view?.height || innerHeight) - anchor.bottom - 22;
-  const downward = above < 250 && below > above;
-  menu.style.top = downward ? "calc(100% + 10px)" : "auto";
-  menu.style.bottom = downward ? "auto" : "calc(100% + 10px)";
-  menu.style.maxHeight = Math.max(80, Math.min(320, downward ? below : above)) + "px";
+  const menu = [$("effort-menu"), $("model-menu")].find(el => !el.hidden);
+  if (!menu) return;
+  const anchor = $("model-pill").getBoundingClientRect(), view = window.visualViewport;
+  const top = view?.offsetTop || 0, left = view?.offsetLeft || 0;
+  const above = anchor.top - top - 18;
+  const below = top + (view?.height || innerHeight) - anchor.bottom - 18;
+  const downward = above < menu.scrollHeight && below > above;
+  menu.style.maxHeight = Math.max(48, downward ? below : above) + "px";
+  menu.style.top = downward ? "calc(100% + 8px)" : "auto";
+  menu.style.bottom = downward ? "auto" : "calc(100% + 8px)";
+  const x = Math.max(left + 10, Math.min(anchor.right - menu.offsetWidth, left + (view?.width || innerWidth) - menu.offsetWidth - 10));
+  menu.style.right = "auto";
+  menu.style.left = (x - $("model-switcher").getBoundingClientRect().left) + "px";
 }
+function showPicker(panel, restore = false) {
+  if (panel) { setPlusMenuOpen(false); setHeaderMoreOpen(false); }
+  $("effort-menu").hidden = panel !== "effort";
+  $("model-menu").hidden = panel !== "models";
+  $("model-pill").setAttribute("aria-expanded", String(Boolean(panel)));
+  $("ms-top-row").setAttribute("aria-expanded", String(panel === "models"));
+  if (!panel) {
+    if (restore) $("model-pill").focus({preventScroll:true});
+    return;
+  }
+  syncModelPill();
+  positionModelMenu();
+  const focus = panel === "models" ? $("model-choices").querySelector('[aria-checked="true"]:enabled') || $("model-choices").firstElementChild : $("ms-top-row");
+  focus.focus({preventScroll:true});
+}
+$("model-pill").onclick = () => showPicker($("effort-menu").hidden && $("model-menu").hidden ? "effort" : null);
+$("ms-top-row").onclick = () => showPicker("models");
+$("ms-slider").oninput = event => selectEffort(efforts[event.target.valueAsNumber]);
+$("ms-slider").onclick = event => {
+  if (state.modelPreference.choice === "auto") selectEffort(efforts[event.target.valueAsNumber]);
+};
+for (const option of $("model-choices").children) option.onclick = () => {
+  selectEffort(option.dataset.mode === "thinking" ? state.modelPreference.previous : option.dataset.mode);
+  showPicker("effort");
+};
+$("model-switcher").addEventListener("keydown", event => {
+  const key = event.key, target = event.target;
+  if (key === "Escape") showPicker(null, true);
+  else if (target === $("model-pill") && ["ArrowDown","ArrowUp"].includes(key)) showPicker("effort");
+  else if (target === $("ms-top-row") && key === "ArrowRight") showPicker("models");
+  else if (target === $("ms-top-row") && key === "ArrowDown") $("ms-slider").focus();
+  else if (!$("model-menu").hidden && key === "ArrowLeft") showPicker("effort");
+  else if (!$("model-menu").hidden && ["ArrowDown","ArrowUp","Home","End"].includes(key)) {
+    const rows = [...$("model-choices").querySelectorAll("button:enabled")];
+    const i = rows.indexOf(target);
+    rows[key === "Home" ? 0 : key === "End" ? rows.length - 1 : (i + (key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length].focus();
+  } else return;
+  event.preventDefault();
+  event.stopPropagation();
+});
+function dismissPicker(event) {
+  if (!$("model-switcher").contains(event.target) && $("model-pill").getAttribute("aria-expanded") === "true") showPicker(null);
+}
+document.addEventListener("pointerdown", dismissPicker, true);
+document.addEventListener("focusin", dismissPicker);
 window.addEventListener("resize", positionModelMenu);
 window.addEventListener("scroll", positionModelMenu, true);
 window.visualViewport?.addEventListener("resize", positionModelMenu);
-
-$("model-choices").addEventListener("keydown", e => {
-  const options = [...e.currentTarget.querySelectorAll("button:enabled")];
-  if (!options.length || !["ArrowDown","ArrowUp","Home","End"].includes(e.key)) return;
-  e.preventDefault();
-  const i = options.indexOf(e.target);
-  const target = e.key === "Home" ? 0 : e.key === "End" ? options.length - 1 : (i + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
-  options[target].focus();
-});
-
-function _msSetOpen(open, restoreFocus = false) {
-  const menu = $("model-menu");
-  const pill = $("model-pill");
-  if (!menu || !pill) return;
-  if (open) { setPlusMenuOpen(false); setHeaderMoreOpen(false); }
-  menu.hidden = !open;
-  pill.setAttribute("aria-expanded", String(open));
-  if (open) {
-    syncModelPill();
-    positionModelMenu();
-    menu.scrollTop = 0;
-    menu.querySelector("[aria-checked=true]")?.focus({ preventScroll: true });
-  } else if (restoreFocus) {
-    pill.focus();
-  }
-}
-
-$("model-pill")?.addEventListener("click", e => {
-  e.stopPropagation();
-  const menu = $("model-menu");
-  if (!menu) return;
-  _msSetOpen(menu.hidden);
-});
-
-$("ms-top-row")?.addEventListener("click", e => {
-  e.stopPropagation();
-  _msSelectStop(0);
-});
-
-(() => {
-  const slider = $("ms-slider");
-  if (!slider) return;
-  let dragging = false;
-
-  const stopFromClientX = clientX => {
-    const rect = slider.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Math.round(ratio * 3);
-  };
-
-  slider.addEventListener("pointerdown", e => {
-    e.stopPropagation();
-    dragging = true;
-    slider.setPointerCapture?.(e.pointerId);
-    _msSelectStop(stopFromClientX(e.clientX), false);
-  });
-
-  slider.addEventListener("pointermove", e => {
-    if (!dragging) return;
-    _msSelectStop(stopFromClientX(e.clientX), false);
-  });
-
-  slider.addEventListener("pointerup", e => {
-    if (!dragging) return;
-    dragging = false;
-    _msSelectStop(stopFromClientX(e.clientX), true);
-  });
-
-  slider.addEventListener("pointercancel", () => { dragging = false; });
-
-  slider.addEventListener("keydown", e => {
-    const cur = _msActiveStop();
-    if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-      e.preventDefault();
-      _msSelectStop(Math.min(3, cur + 1));
-    } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-      e.preventDefault();
-      _msSelectStop(Math.max(0, cur - 1));
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      _msSelectStop(0);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      _msSelectStop(3);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      _msSetOpen(false, true);
-    }
-  });
-})();
-
-document.addEventListener("click", e => {
-  const switcher = $("model-switcher");
-  const menu = $("model-menu");
-  if (switcher && menu && !menu.hidden && !switcher.contains(e.target)) {
-    _msSetOpen(false);
-  }
-});
-
-document.addEventListener("keydown", e => {
-  const menu = $("model-menu");
-  if (e.key === "Escape" && menu && !menu.hidden) {
-    _msSetOpen(false, true);
-  }
-});
+syncModelPill();
 
 function setOnline(online) {
   state.online = online;
@@ -3012,6 +2866,9 @@ async function loadModels() {
     const data = await api("/api/models");
     if (state.busy) return;
 
+    state.contract = data.generation_contract || 1;
+    state.efforts = state.contract === 2 ? data.efforts || [] :
+      (data.chat_models || data.models || []).some(name => /reasoning/i.test(name)) ? efforts : ["instant"];
     state.temporarySupported = data.temporary_text === true;
     state.models = data.models || [];
     state.chatModels = data.chat_models || state.models;
@@ -3276,7 +3133,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   stopPlayback();
   const submittedResources = state.attachedResources.slice();
   const submittedDraft = input.value;
-  const generationEffort = THINKING_EFFORTS[state.thinkingEffort].value;
+  const generationEffort = snapshotEffort();
+  if (!generationEffort) return;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
   state.healthController?.abort();
@@ -3521,10 +3379,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         attached_resources: submittedResources,
       };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
-      if (reqType !== "continue" && !useSkipThinking &&
-          generationEffort !== "auto" && uploadedFile?.kind !== "image") {
-        payload.thinking_effort = generationEffort;
-      }
+      if (!useSkipThinking && generationEffort !== "auto") payload.thinking_effort = generationEffort;
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
@@ -4038,8 +3893,6 @@ $("provider")?.addEventListener("click", event => {
 });
 
 document.addEventListener("click", event => {
-  const effortControl = $("thinking-effort-control");
-  if (effortControl && !effortControl.contains(event.target)) setThinkingEffortOpen(false);
   if (activeMenu && !activeMenu.menu.contains(event.target) && !activeMenu.anchor.contains(event.target)) {
     closeFloatingMenus();
   }
@@ -4053,7 +3906,6 @@ document.addEventListener("click", event => {
 });
 
 $("new-chat").addEventListener("click", newChat);
-initThinkingEffort();
 $("composer").addEventListener("submit", submit);
 $("stop").addEventListener("click", () => {
   const targetChatId = state.selected;
@@ -4595,12 +4447,6 @@ document.addEventListener("keydown", event => {
       acctMenu.hidden = true;
       $("account-menu-btn")?.setAttribute("aria-expanded", "false");
       $("account-menu-btn")?.focus();
-      return;
-    }
-    const effortPopover = $("thinking-effort-popover");
-    if (effortPopover && !effortPopover.hidden) {
-      event.preventDefault();
-      setThinkingEffortOpen(false, true);
       return;
     }
     if (activeMenu || !$("connection-popover")?.hidden || openStatsAnchor) {
@@ -5361,7 +5207,7 @@ function setPlusMenuOpen(open, restoreFocus = false) {
   const btn = $("attach");
   if (!menu || !btn) return;
   if (open) {
-    _msSetOpen(false);
+    showPicker(null);
     if (menu.parentElement !== document.body) {
       document.body.appendChild(menu);
     }

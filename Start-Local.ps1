@@ -96,6 +96,9 @@ if ($existing) {
     try {
         $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
         if ($health.status -eq "ok" -and $null -ne $health.engine_running) {
+            if ($health.PSObject.Properties.Name -notcontains "generation_contract" -or $health.generation_contract -ne 2) {
+                Write-Warning "The running ThinkFrame backend predates the current generation controls. Save your work and restart it when ready. No process was stopped."
+            }
             Write-Host "ThinkFrame AI V3 is already running at http://127.0.0.1:$Port" -ForegroundColor Green
             if (-not $SkipBrowser) { Start-Process "http://127.0.0.1:$Port" }
             exit 0

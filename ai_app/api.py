@@ -11,7 +11,7 @@ import time
 import uuid
 import base64
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,7 +50,7 @@ from .response_quality import (
     postprocess_response,
     validate_response_quality,
 )
-from .router import classify_request
+from .router import EFFORTS, classify_request, configure_effort
 from .structured_response import parse_response_blocks, revise_writing
 from .tools import ToolRegistry
 from .vision import analyze_image_with_engine
@@ -261,7 +261,7 @@ class ChatMessageReq(BaseModel):
     uploaded_files: list[dict[str, Any]] = Field(default_factory=list)
     project_id: str | None = None
     autonomous: bool = False
-    thinking_effort: str | None = None
+    thinking_effort: Literal["auto", "instant", "low", "medium", "high", "extra_high"] | None = None
     skip_thinking: bool = False
     temporary: bool = False
     custom_instructions: str | None = None
@@ -279,7 +279,7 @@ class RetryReq(BaseModel):
     chat_id: str
     message_id: int | None = None
     project_id: str | None = None
-    thinking_effort: str | None = None
+    thinking_effort: Literal["auto", "instant", "low", "medium", "high", "extra_high"] | None = None
     skip_thinking: bool = False
     temporary: bool = False
     custom_instructions: str | None = None
@@ -305,6 +305,7 @@ class BranchReq(BaseModel):
 
 
 class EditMessageReq(BaseModel):
+    thinking_effort: Literal["auto", "instant", "low", "medium", "high", "extra_high"] | None = None
     content: str = Field(..., min_length=1, max_length=32000)
     temporary: bool = False
     custom_instructions: str | None = None
@@ -441,6 +442,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "version": "3.0.0",
+        "generation_contract": 2,
         "ollama_required": False,
         "supabase_required": False,
         "docker_required": False,
@@ -1223,24 +1225,17 @@ def _build_generation_response(
         has_history=len(raw_history) > 1,
     )
     adapt_delivery(route, prompt, raw_history[:-1])
-    effort_override = (getattr(req, "thinking_effort", None) or "").strip().lower()
-    if effort_override in {"low", "medium", "high", "extra_high"}:
-        effort_map = {
-            "low": ("fast", min(route.max_tokens, 768)),
-            "medium": ("standard", max(route.max_tokens, 1280)),
-            "high": ("deep", max(route.max_tokens, 2400)),
-            "extra_high": ("deep", max(route.max_tokens, 3584)),
-        }
-        route.reasoning_effort, route.max_tokens = effort_map[effort_override]
+    effort_override = (getattr(req, "thinking_effort", None) or "auto").strip().lower()
     if getattr(req, "skip_thinking", False):
-        route.reasoning_effort = "fast"
-        route.max_tokens = min(route.max_tokens, 768)
-
-    if route.model_role != "vision" and not route.is_pure_arithmetic:
-        if getattr(req, "skip_thinking", False) or effort_override == "low":
-            route.model_role = "ministral-instruct"
-        elif effort_override in ("high", "extra_high"):
-            route.model_role = "ministral-reasoning"
+        effort_override = "instant"
+    try:
+        effective_effort = configure_effort(
+            route, effort_override, prompt, raw_history[:-1],
+            reasoning_available=bool(hf_manager.find_reasoning_gguf()),
+            context_limit=engine.telemetry.context_length or 8192,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
         enriched_stats = dict(stats_obj or {})
@@ -1421,7 +1416,7 @@ def _build_generation_response(
         reasoning = route.model_role == "ministral-reasoning"
         desired = hf_manager.find_reasoning_gguf() if reasoning else hf_manager.find_primary_instruct_gguf()
         running = engine.is_running()
-        if not auto and running:
+        if not auto and running and effort_override == "auto":
             reasoning = current == CONFIG.default_reasoning_file
         elif not running or (desired and desired.name != current):
             if not desired:
@@ -1551,6 +1546,8 @@ def _build_generation_response(
             memory_context=mem_context,
             reasoning_effort=route.reasoning_effort,
         )
+        if reasoning and route.constraints.get("review"):
+            sys_msg += "\n" + route.constraints["review"] + " Perform these checks privately. Return only the requested answer and useful supporting evidence."
         if doc_context or web_context:
             sys_msg += "\nAttribute claims to the supplied filename and chunk or exact source URL. Say when evidence is insufficient."
         if getattr(req, "custom_instructions", None):
@@ -1569,6 +1566,7 @@ def _build_generation_response(
             decomp_note = build_decomposition_guidance(task_plan)
             if decomp_note and not any(route.constraints.get(key) for key in ("deliverable", "only_code", "only_json", "concise")):
                 sys_msg += f"\n\n{decomp_note}"
+        response_budget = min(response_budget, route.constraints.get("effort_cap", response_budget))
         packed_messages, ctx_budget = pack_context_messages(
             sys_msg,
             raw_history,
@@ -1691,7 +1689,7 @@ def _build_generation_response(
                 while (
                     not user_cancelled
                     and not stream_error
-                    and cont_steps < 2
+                    and cont_steps < route.constraints.get("continuation_limit", 2)
                     and needs_bounded_continuation(full, str(last_stats.get("finish_reason", "")))
                 ):
                     continuation_room = remaining - count_tokens(full, engine.base_url) - 64
@@ -1847,6 +1845,8 @@ def _build_generation_response(
                         "intent": route.primary_intent,
                         "intents": route.intents,
                         "reasoning_effort": route.reasoning_effort,
+                        "requested_effort": effort_override,
+                        "effective_effort": effective_effort,
                         "context_limit": ctx_budget.context_limit,
                         "compressed_turns": ctx_budget.compressed_turns,
                         "gpu_vram_used_mb": max(0, hw_now.gpu_vram_total_mb - hw_now.gpu_vram_free_mb),
@@ -2366,17 +2366,20 @@ def live_diagnostics() -> dict[str, Any]:
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
     inv = hf_manager.list_inventory()
+    ready = engine.is_running()
     gguf_names = [p.name for p in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()) if p]
     return {
         "models": gguf_names,
         "chat_models": gguf_names,
         "temporary_text": True,
-        "loaded_models": [engine.telemetry.active_model] if engine.is_running() else [],
-        "tunnel_status": "online" if (engine.is_running() or gguf_names) else "offline",
+        "generation_contract": 2,
+        "efforts": ["auto", *EFFORTS] if hf_manager.find_reasoning_gguf() else ["auto", "instant"],
+        "loaded_models": [engine.telemetry.active_model] if ready else [],
+        "tunnel_status": "online" if (ready or gguf_names) else "offline",
         "inventory": inv,
         "downloads": hf_manager.get_download_status(),
-        "active_model": engine.telemetry.active_model,
-        "engine_running": engine.is_running(),
+        "active_model": engine.telemetry.active_model if ready else "",
+        "engine_running": ready,
         "engine_status": engine.telemetry.status,
     }
 

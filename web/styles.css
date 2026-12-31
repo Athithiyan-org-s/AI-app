@@ -4229,111 +4229,30 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   display: none;
 }
 
-.ms-top-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  padding: 3px 4px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease;
+#model-switcher .model-menu {
+  box-sizing: border-box; gap: 4px; padding: 7px; width: min(252px, calc(100vw - 20px));
+  color: var(--text); overflow-y: auto; border-radius: 16px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 8%);
 }
-
-.ms-top-row:hover {
-  background: rgba(128, 128, 128, 0.1);
+#model-heading, #ms-update { color: var(--muted); padding: 6px 10px; font-size: 12px; }
+#ms-top-row {
+  display: grid; grid-template-columns: 18px 1fr 18px; align-items: center;
+  min-height: 36px; border: none; background: transparent; color: inherit;
+  font: inherit; font-size: 14px; font-weight: 500; border-radius: 10px;
 }
-
-.ms-bolt {
-  flex: 0 0 auto;
-  color: var(--text);
-  opacity: 0.85;
-}
-
-.ms-brand {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.ms-level-label {
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.ms-chevron {
-  margin-left: auto;
-  color: var(--muted);
-  flex: 0 0 auto;
-}
-
-.ms-slider {
-  position: relative;
-  height: 22px;
-  margin: 0 4px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  touch-action: none;
-  user-select: none;
-  outline: none;
-}
-
-.ms-slider:focus-visible .ms-thumb {
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35), 0 1px 4px rgba(0, 0, 0, 0.25);
-}
-
-.ms-track {
-  position: relative;
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: rgba(128, 128, 128, 0.24);
-}
-
-.ms-fill {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  width: 0%;
-  border-radius: 999px;
-  background: #3b82f6;
-  transition: width 120ms ease;
-}
-
-.ms-marker {
-  position: absolute;
-  top: 50%;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: rgba(128, 128, 128, 0.45);
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-}
-
-.ms-thumb {
-  position: absolute;
-  top: 50%;
-  left: 0%;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.14);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-  transition: left 120ms ease;
-}
+#ms-level-label { grid-column: 2; text-align: center; }
+#ms-top-row:hover, #model-choices button:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#model-choices button { align-items: center; min-height: 38px; font-size: 14px; }
+#model-switcher :focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.effort-track { position: relative; height: 36px; margin: 0 9px 3px; }
+.effort-track div { position: absolute; inset: 50% 9px auto; height: 3px; transform: translateY(-50%); background: var(--border); display: flex; align-items: center; justify-content: space-between; pointer-events: none; }
+.effort-track i { width: 5px; height: 5px; background: var(--muted); border-radius: 50%; }
+#ms-slider { appearance: none; position: relative; z-index: 1; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: pan-y; }
+#ms-slider::-webkit-slider-thumb { appearance: none; width: 18px; height: 18px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 2px var(--bg); }
+#ms-slider::-moz-range-thumb { width: 18px; height: 18px; background: currentColor; border-radius: 50%; border: none; }
+#ms-slider[data-auto="true"] { opacity: .65; }
+#ms-slider:disabled { cursor: default; opacity: .35; }
+@media (pointer:coarse) { .effort-track, #ms-top-row, #model-choices button { min-height: 44px; } }
 
 .stop {
   background: var(--text);
@@ -6658,7 +6577,14 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 #plus-menu .plus-item-desc { margin-left: auto; }
 #plus-menu .plus-menu-item svg { width: 20px; height: 20px; flex-basis: 20px; }
 #model-menu { max-height: min(320px,45dvh); overflow-y: auto; }
-#model-pill-label { white-space: nowrap; }
+#model-pill-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#composer #model-pill { width: 148px; justify-content: center; }
+#model-switcher .model-menu[hidden] { display: none; }
+#model-switcher .model-menu { max-width: calc(100vw - 20px); }
+#ms-update { line-height: 1.4; }
+.memory-head { flex-wrap: wrap; gap: 6px; }
+#memory-scope { max-width: 11rem; background: var(--bg); color: inherit; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
+.memory-item span { flex: 1; overflow-wrap: anywhere; min-width: 0; }
 .model-choices { display: grid; gap: 2px; }
 .model-choices button { border: 0; border-radius: 9px; padding: 9px; display: flex; justify-content: space-between; background: none; color: var(--text); font-size: 13px; }
 .model-choices button:hover, .model-choices button[aria-checked="true"] { background: var(--surface); }
