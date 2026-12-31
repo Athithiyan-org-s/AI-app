@@ -6,6 +6,9 @@ import json
 import re
 from typing import Any
 
+from .draft_guard import professional_draft
+from .router import extract_constraints
+
 _CODE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
 _TRAILING_HEADING_RE = re.compile(r"(?:\r?\n){1,2}#{1,6}\s+[^\n]{1,60}\s*$")
 _ONLY_JSON_RE = re.compile(r"\b(?:only\s+valid\s+json|valid\s+json\s+only|return\s+only\s+json|json\s+only)\b", re.IGNORECASE)
@@ -31,16 +34,40 @@ _PLACEHOLDER_RE = re.compile(
 CORE_SYSTEM_PROMPT = """You are TFA 1.1, the ThinkFrame AI assistant powered by Hugging Face models. Give conclusions and useful explanations without private reasoning traces. Respond naturally and clearly to the user's current request. Use previous conversation context only when relevant. Answer simple questions concisely and complex questions thoroughly. Use headings only when helpful for structure, and avoid unnecessary horizontal dividers, repetitive introductions, or forced conclusions. Ask a focused question when essential information is missing. Provide complete working code when requested. Avoid unrelated examples, unnecessary suggestions, slogans and repetitive formatting. Be accurate about your capabilities and limitations. Do not fabricate facts, citations or tool results. Never recommend uploading user data, code, images, or documents to third-party services like Pastebin or similar external platforms. Use existing local capabilities instead."""
 
 
+def language_signal(language, text):
+    if language == "Tamil":
+        return bool(re.search(r"[\u0B80-\u0BFF]", text))
+    return bool(re.search(
+        r"\b(?:idhu|ithu|oru|naama|namma|neenga|unga|irukku|iruku|pannum|pannunga|aagum|"
+        r"madhiri|maari|nu|la|dhaan|thaan|enna|eppadi|romba|sollalaam|vanakkam|"
+        r"na|adhu|indha|intha|athu|apdi|mudiyum|venum|pannalaam|ungal?ukku)\b", text, re.I))
+
+
 def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
     """Select presentation separately from inference routing and tool permissions."""
     c = route.constraints
-    if route.context_strategy == "greeting" or c.get("only_code") or c.get("only_json"):
+    if c.get("only_code") or c.get("only_json"):
+        return
+    if route.context_strategy != "topic_change":
+        for message in reversed(history[-16:]):
+            if message.get("role") != "user":
+                continue
+            earlier = message["content"]
+            ongoing = re.search(r"\b(?:always|from now on|for (?:this|the rest of this) (?:chat|conversation)|every reply)\b", earlier, re.I)
+            if ongoing or "follow_up" in route.intents:
+                prior_constraints = extract_constraints(earlier)
+                for key in ("target_language", "plain_language", "audience"):
+                    if key in prior_constraints:
+                        c.setdefault(key, prior_constraints[key])
+            if re.match(r"^(?:new topic|unrelated question|switch topics|start over)\b", earlier, re.I):
+                break
+    if route.context_strategy == "greeting":
         return
     text = prompt.casefold()
     prior = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
     revision = "follow_up" in route.intents and bool(re.search(
         r"\b(?:revise|edit|rewrite|shorten|expand|improve|translate|make (?:it|this|that)|add|remove|change|update|refine)\b", text))
-    draft = re.search(r"\b(?:draft|write|compose|create|prepare|generate|rewrite|give me)\b.{0,64}?\b(email|letter|proposal|report|memo|cover letter|announcement|speech|article|essay|newsletter|resume)\b", text)
+    draft = re.search(r"\b(?:draft|write|compose|create|prepare|generate|rewrite|give me)\b.{0,64}?\b(e-?mail|letter|proposal|report|memo|cover letter|announcement|speech|article|essay|newsletter|r[eé]sum[eé]|cv|professional message|linkedin message)\b", text)
     if "prompt_generation" in route.intents:
         c["deliverable"] = "prompt"
     elif draft and "code_generation" not in route.intents:
@@ -52,6 +79,10 @@ def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
     if re.search(r"\b(?:web ?(?:site|page|app)|html5?|landing page|browser.based|front.end)\b", text) and not re.search(
             r"\b(?:react|angular|vue|svelte|next|typescript|framework|django|flask|wordpress|tailwind|bootstrap|backend|full.stack)\b", text):
         c["simple_web"] = True
+    if professional_draft(prompt, c) or (revision and any(
+        professional_draft(m["content"], {}) for m in history[-8:] if m["role"] == "user"
+    )):
+        c["professional"] = True
     if c.get("deliverable") and not c.get("concise"):
         route.max_tokens = max(route.max_tokens, 1536)
 
@@ -80,7 +111,13 @@ def build_system_prompt(
     if c.get("audience"):
         task_notes.append("Adapt vocabulary, examples and depth for " + c["audience"] + ".")
     if c.get("target_language") == "Tanglish":
-        task_notes.append("Use conversational Tamil in Latin script mixed naturally with English.")
+        task_notes.append("Answer in spoken Tamil using Latin letters throughout. Mix familiar English words naturally. Use Tamil grammar, for example 'Idhu eppadi velai seyyum?' Do not translate the question or switch to English prose.")
+    elif c.get("target_language") == "Tamil":
+        task_notes.append("Explain in natural Tamil script. Preserve the original meaning, names, units and negation. Define unfamiliar ideas with a familiar everyday example. Avoid literal word-for-word translation.")
+    if c.get("plain_language"):
+        task_notes.append("Use everyday words in the requested language. Avoid jargon, acronyms and technical terminology. Explain the idea through a familiar example.")
+    if c.get("professional"):
+        task_notes.append("Use only facts the user supplied for this draft. Never invent employers, roles, experience, qualifications, achievements, dates, financial amounts or performance figures. Prior generated examples are not evidence. Omit optional unknowns. Use a clear bracketed field for a missing essential fact or ask one focused question if it determines the entire draft.")
     if c.get("deliverable") or "prompt_generation" in intent_list:
         if not c.get("plain_output") and not (c.get("only_code") or c.get("only_json")):
             task_notes.append("Put the standalone draft inside one Markdown fence labelled writing. Keep any separately requested explanation outside. Never include interface labels, editor controls or export options in the draft.")
@@ -403,7 +440,7 @@ def validate_response_quality(
         hints.append("Do NOT invent arbitrary sentence, word, or line limits.")
 
     # Unrequested placeholders when complete implementation or deliverable was requested
-    if not re.search(r"\b(?:template|placeholder|fill.in.the.blank)s?\b", prompt or "", re.I):
+    if not c.get("professional") and not re.search(r"\b(?:template|placeholder|fill.in.the.blank)s?\b", prompt or "", re.I):
         if _PLACEHOLDER_RE.search(cleaned):
             issues.append("unrequested_placeholders")
             hints.append("Provide complete, real values/implementations instead of TODO or bracketed placeholders.")
@@ -472,6 +509,12 @@ def validate_response_quality(
             issues.append(f"incomplete_multitask:{len(resp_nums)}/{len(subtasks)}")
             hints.append(f"You must answer ALL {len(subtasks)} requested items/questions completely in numbered order.")
 
+    if c.get("target_language") == "Tanglish" and (re.search(r"[\u0B80-\u0BFF]", cleaned) or
+            (len(cleaned.split()) > 7 and not language_signal("Tanglish", cleaned) and
+             re.search(r"\b(?:the|you|it|this|that|they|these|there|a|an|is|are|and|of|to|your)\b", cleaned, re.I))):
+        issues.append("missing_tanglish")
+        hints.append("Use conversational Tamil written in Latin letters, with natural Tamil sentence structure.")
+
     # Language check (Tamil)
     if c.get("target_language", "").lower() == "tamil" and not re.search(r"[\u0B80-\u0BFF]", cleaned):
         issues.append("missing_tamil_script")
@@ -532,6 +575,7 @@ def validate_response_quality(
         "empty_response",
         "repeated_paragraphs",
         "missing_tamil_script",
+        "missing_tanglish",
         "invalid_json",
         "invalid_json_example",
         "python_syntax_error",

@@ -49,11 +49,13 @@ from .response_quality import (
     build_system_prompt,
     is_incomplete_prompt,
     ContinuationPrefix,
+    language_signal,
     needs_bounded_continuation,
     postprocess_response,
     validate_response_quality,
 )
 from .artifact_formats import MIME, SOURCE, export_bytes
+from .draft_guard import DraftGuard
 from .router import EFFORTS, classify_request, configure_effort
 from .structured_response import parse_response_blocks, revise_writing
 from .tools import ToolRegistry
@@ -1256,7 +1258,16 @@ def _build_generation_response(
         has_repo=True,
         has_history=len(raw_history) > 1,
     )
-    adapt_delivery(route, prompt, raw_history[:-1])
+    previous_turns = raw_history[:-3] if mode == "continue" else raw_history[:-1]
+    adapt_delivery(route, prompt, previous_turns)
+    draft_evidence = [prompt]
+    if route.constraints.get("professional") and "follow_up" in route.intents:
+        for turn in reversed(previous_turns[-10:]):
+            if turn["role"] != "user":
+                continue
+            draft_evidence.append(turn["content"])
+            if re.search(r"\b(?:draft|compose|write|prepare|new topic|start over)\b", turn["content"], re.I):
+                break
     effort_override = (getattr(req, "thinking_effort", None) or "auto").strip().lower()
     if getattr(req, "skip_thinking", False):
         effort_override = "instant"
@@ -1658,7 +1669,7 @@ def _build_generation_response(
         stream_error = False
         failure_event = None
         retry_count = 0
-        buffer_strict_json = bool(route.constraints.get("only_json") or _ONLY_JSON_RE.search(prompt or ""))
+        defer_display = bool(route.constraints.get("only_json") or _ONLY_JSON_RE.search(prompt or ""))
         allowed_context_text = "\n".join(
             [project_context, mem_context, doc_context] + [str(m.get("content", "")) for m in raw_history]
         )
@@ -1666,6 +1677,12 @@ def _build_generation_response(
         try:
             # Streaming helper that emits live deltas while filtering <think> tags
             parts: list[str] = []
+            guard = DraftGuard("\n".join(draft_evidence)) if route.constraints.get("professional") else None
+            language = route.constraints.get("target_language")
+            check_opening = (language in ("Tamil", "Tanglish") and not guard and not continue_base
+                             and not defer_display and not route.constraints.get("only_code")
+                             and route.category != "coding_assistance")
+            opening = ""
             prefix = ContinuationPrefix(continue_base)
             think_filter = StreamingThinkFilter()
             emitted_generating = False
@@ -1700,14 +1717,24 @@ def _build_generation_response(
             ):
                 if ev["type"] == "delta":
                     clean_delta = prefix.feed(think_filter.feed(ev["text"]))
+                    if guard:
+                        clean_delta = guard.feed(clean_delta)
+                    if check_opening and clean_delta:
+                        opening += clean_delta
+                        if not language_signal(language, opening):
+                            if len(opening) < 120:
+                                continue
+                            # A suspected mismatch can be repaired before showing any prose.
+                            defer_display = True
+                        clean_delta, opening, check_opening = opening, "", False
                     if clean_delta:
-                        if not emitted_generating and not buffer_strict_json:
+                        if not emitted_generating and not defer_display:
                             emitted_generating = True
                             generation_state.set_generating(req_id)
                             yield emit({"type": "status", "phase": "generating", "text": "Generating response…"})
                         parts.append(clean_delta)
                         streamed_chars += len(clean_delta)
-                        if not buffer_strict_json:
+                        if not defer_display:
                             yield emit({"type": "delta", "text": clean_delta})
                         if durable_msg_id is not None:
                             now_m = time.monotonic()
@@ -1735,9 +1762,14 @@ def _build_generation_response(
                     failure_event = ev
 
             tail_rem = prefix.feed(think_filter.flush(), final=True)
-            if tail_rem and not user_cancelled and not stream_error:
+            if opening:
+                tail_rem = opening + tail_rem
+                defer_display = not language_signal(language, tail_rem)
+            if guard:
+                tail_rem = guard.feed(tail_rem, final=True)
+            if tail_rem:
                 parts.append(tail_rem)
-                if not buffer_strict_json:
+                if not defer_display and not user_cancelled and not stream_error:
                     yield emit({"type": "delta", "text": tail_rem})
 
             if not stream_error:
@@ -1778,9 +1810,11 @@ def _build_generation_response(
                     ):
                         if ev["type"] == "delta":
                             clean_c = overlap.feed(cont_filter.feed(ev["text"]))
+                            if guard:
+                                clean_c = guard.feed(clean_c)
                             if clean_c:
                                 parts.append(clean_c)
-                                if not buffer_strict_json:
+                                if not defer_display:
                                     yield emit({"type": "delta", "text": clean_c})
                         elif ev["type"] == "stats":
                             last_stats = ev["stats"]
@@ -1790,9 +1824,11 @@ def _build_generation_response(
                             stream_error = True
                             failure_event = ev
                     tail_c = overlap.feed(cont_filter.flush(), final=True)
+                    if guard:
+                        tail_c = guard.feed(tail_c, final=True)
                     if tail_c and not user_cancelled and not stream_error:
                         parts.append(tail_c)
-                        if not buffer_strict_json:
+                        if not defer_display:
                             yield emit({"type": "delta", "text": tail_c})
                     if len(parts) == start_count:
                         last_stats = before_step
@@ -1809,7 +1845,7 @@ def _build_generation_response(
                         intents=route.intents,
                     )
                     repair_room = 0
-                    if (buffer_strict_json or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
+                    if not guard and (defer_display or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
                     if repair_room >= min(response_budget, max(256, len(full) // 3)):
                         original_stats = dict(last_stats)
@@ -1866,11 +1902,11 @@ def _build_generation_response(
                     full = continue_base + full
                     if last_stats.get("finish_reason") != "length":
                         full = postprocess_response(prompt, full, constraints=route.constraints)
-                    if buffer_strict_json and continue_base:
+                    if defer_display and continue_base:
                         yield emit({"type": "reset"})
-                    if buffer_strict_json and full:
+                    if defer_display and full:
                         yield emit({"type": "delta", "text": full})
-                    elif not buffer_strict_json and full != pre_post:
+                    elif not defer_display and full != pre_post:
                         if full.startswith(pre_post) and len(full) > len(pre_post):
                             yield emit({"type": "delta", "text": full[len(pre_post):]})
                         elif full:

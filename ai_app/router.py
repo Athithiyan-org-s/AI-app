@@ -145,6 +145,13 @@ _TROUBLESHOOT_RE = re.compile(
 )
 
 
+_TANGLISH = re.compile(
+    r"\b(?:enna(?:nga)?|ep+adi|epdi|edhukku|ethukku|yenna|enakku|ennaku|idhu|ithu|adha|athai|"
+    r"sollu(?:nga)?|solunga|sollunga|pannu(?:nga|ngal)?|panunga|puriyala|puriyara|puriyura|"
+    r"venum|vendam|vendaam|illama|illaama|irukku|iruku|irukka|konjam|innum|romba|"
+    r"theriyala|naama|neenga|naan|pathi|maadhiri|maari|sariya|vilakkam|kudunga|kodunga)\b", re.I)
+
+
 def extract_constraints(prompt: str) -> dict[str, Any]:
     """Extract explicit formatting, length, code-only, JSON-only, and language constraints."""
     text = (prompt or "").strip()
@@ -173,13 +180,25 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     if m_words:
         constraints["word_count"] = int(m_words.group(1))
 
-    m_lang = re.search(r"\bin\s+(tamil|english|spanish|french|german|hindi|tanglish)\b", low)
-    if re.search(r"\b(?:tanglish|thanglish)\b", low):
+    explicit = list(re.finditer(
+        r"\b(?:in|into|use|switch to|reply|answer|speak|respond)\s+(?:simple\s+|plain\s+)?"
+        r"(tamil|english|spanish|french|german|hindi|th?anglish)\b|"
+        r"\b(tamil|english|th?anglish)(?:[- ]?(?:la|le)| only| please)\b", low))
+    if explicit:
+        language = next(v for v in explicit[-1].groups() if v)
+        constraints["target_language"] = language.replace("thanglish", "tanglish").capitalize()
+    elif re.search(r"\bth?anglish\b", low):
         constraints["target_language"] = "Tanglish"
-    elif m_lang:
-        constraints["target_language"] = m_lang.group(1).capitalize()
     elif re.search(r"[\u0B80-\u0BFF]", text):
         constraints["target_language"] = "Tamil"
+    elif len(_TANGLISH.findall(low)) >= 2 or re.search(
+            r"\b(?:sollunga|solunga|pannunga|panunga|puriyala|epdi|ep+adi|venum|enna)\b", low):
+        constraints["target_language"] = "Tanglish"
+    if re.search(r"\b(?:(?:no|avoid|without|skip|don't use|do not use)\s+(?:any\s+)?(?:technical\s+)?(?:jargon|terms?|words?|language)|"
+                 r"(?:technical (?:terms?|words?)|jargon) (?:illa?ama|vendam)|plain language|simple words|non-technical)\b|எளிய தமிழில்", low):
+        constraints["plain_language"] = True
+    elif re.search(r"\b(?:use technical terms|technical detail|jargon is fine)\b", low):
+        constraints["plain_language"] = False
 
     audience = re.search(r"\b(?:for|to) (?:a |an )?(beginners?|children|kids|students?|experts?|executives?|developers?)\b", low)
     if audience:
@@ -289,7 +308,7 @@ def classify_request(
     needs_troubleshoot = bool(_TROUBLESHOOT_RE.search(text))
     topic_change = bool(re.match(r"^(?:new topic|unrelated question|switch topics|start over)\b", low))
     is_followup = has_history and not topic_change and bool(_FOLLOWUP_RE.match(text) or re.search(
-        r"^(?:next|continue|update|revise|refine|improve it|make this|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
+        r"^(?:give (?:me )?(?:another |an )?example|more examples?|simplify|now explain|innum|athai|adha|அடுத்து|மேலும்|next|continue|update|revise|refine|improve it|make this|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
 
     if needs_prompt_gen:
         intents.append("prompt_generation")
