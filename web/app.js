@@ -1961,6 +1961,7 @@ function beginInlineUserEdit(entry, message) {
 }
 
 async function runInlineEditGeneration(messageId, editedContent) {
+  const editSelection = state.modelPreference;
   const editEffort = snapshotEffort();
   if (!editEffort) return;
   if (state.busy || !state.selected || !messageId) return;
@@ -2003,8 +2004,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
   try {
     const resp = await fetch(`/api/chats/${chatId}/messages/${messageId}/edit`, json("POST", {
       content: editedContent,
-      model: modelForEffort(editEffort),
-      thinking_effort: editEffort === "auto" ? undefined : editEffort,
+      ...effortPayload(editEffort),
       temporary: Boolean(state.temporaryChat),
       custom_instructions: $("pref-instructions")?.value?.trim() || null,
       response_length: $("pref-length")?.value || "auto",
@@ -2014,7 +2014,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
     }, controller.signal));
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
-      throw new Error(modelErrors[data.detail?.code] || "Failed to edit message.");
+      throw new Error(rejectEffort(editSelection, data.detail?.code) || "Failed to edit message.");
     }
     let editGenerating = false;
     const completed = await readStream(
@@ -2792,19 +2792,50 @@ function clearModelWarning() {
   }
   state.modelWarning = "";
 }
+// A legacy listener can list installed weights without being able to route them.
+// Saving a preference is safe there. snapshotEffort still gates every request.
+function canChooseEffort(choice) {
+  if (choice === "auto") return true;
+  return state.chatModels.includes(modelForEffort(choice)) &&
+    (!state.manualSelection || state.efforts.includes(choice));
+}
+let effortDrag = null;
+let previousSelection = null;
 function selectEffort(choice) {
-  const problem = selectionProblem(choice);
-  if (problem && choice !== "auto") {
+  if (!canChooseEffort(choice)) {
+    const problem = selectionProblem(choice) || "This effort is unavailable.";
     state.modelWarning = problem;
     status(problem, true);
     syncModelPill();
     return;
   }
   clearModelWarning();
+  if (choice !== state.modelPreference.choice && !selectionProblem(state.modelPreference.choice)) {
+    previousSelection = state.modelPreference;
+  }
   state.modelPreference = normalizeSelection({choice, previous:state.modelPreference.previous});
   state.preferenceMigrated = true;
   persistSelection(state.modelPreference);
   syncModelPill();
+}
+function rejectEffort(submitted, code) {
+  if (!Object.hasOwn(modelErrors, code)) return null;
+  let reason = modelErrors[code];
+  if (submitted === state.modelPreference && previousSelection &&
+      code !== "model_initialization_failed" && !selectionProblem(previousSelection.choice) &&
+      !(code === "model_unavailable" && previousSelection.model === submitted.model)) {
+    state.modelPreference = previousSelection;
+    previousSelection = null;
+    persistSelection(state.modelPreference);
+    syncModelPill();
+    const restored = state.modelPreference.choice;
+    reason += " Restored " + (restored === "auto" ? "Auto" : effortNames[efforts.indexOf(restored)]) + ".";
+  }
+  state.modelWarning = reason;
+  return reason;
+}
+function effortPayload(choice) {
+  return {model:modelForEffort(choice), thinking_effort:choice === "auto" ? undefined : choice};
 }
 function snapshotEffort() {
   const choice = state.modelPreference.choice;
@@ -2819,7 +2850,8 @@ function snapshotEffort() {
   return null;
 }
 function syncModelPill() {
-  const {choice, previous} = state.modelPreference;
+  const {previous} = state.modelPreference;
+  const choice = effortDrag?.choice ?? state.modelPreference.choice;
   const mode = efforts.indexOf(choice) > 0 ? "thinking" : choice;
   const index = efforts.indexOf(efforts.includes(choice) ? choice : previous);
   const label = choice === "invalid" ? "Choose model" : choice === "auto" ? "Auto" : effortNames[index];
@@ -2828,19 +2860,22 @@ function syncModelPill() {
   pill.setAttribute("aria-label", "TFA 1.1 " + label + (state.busy ? " for next response" : ""));
   $("ms-level-label").textContent = "TFA 1.1 " + label;
   const slider = $("ms-slider");
-  slider.value = String(index);
+  if (slider.valueAsNumber !== index) slider.valueAsNumber = index;
   slider.dataset.auto = String(mode === "auto");
   slider.setAttribute("aria-valuetext", choice === "auto" ? "Automatic. Adjust to choose effort." : label);
-  slider.disabled = !state.efforts?.includes("medium");
+  slider.disabled = !efforts.some(canChooseEffort);
   const warning = $("ms-update");
-  warning.textContent = selectionProblem(choice);
+  warning.textContent = state.contract !== undefined && !state.manualSelection && state.online &&
+    !state.registryError && state.chatModels.length && choice !== "invalid"
+    ? "Manual choices are saved locally. Only Auto can run on this backend."
+    : selectionProblem(state.modelPreference.choice);
   warning.hidden = !warning.textContent;
-  const selected = choice === "auto" ? state.activeModel : state.modelPreference.model;
+  const selected = choice === "auto" ? state.activeModel : modelForEffort(choice);
   if ($("model").value !== selected) $("model").value = selected || "";
   for (const option of $("model-choices").children) {
     const key = option.dataset.mode;
     option.setAttribute("aria-checked", String(key === mode));
-    option.disabled = key !== "auto" && !state.efforts?.includes(key === "thinking" ? previous : key);
+    option.disabled = !canChooseEffort(key === "thinking" ? previous : key);
     option.tabIndex = key === mode && !option.disabled ? 0 : -1;
   }
 }
@@ -2855,11 +2890,13 @@ function positionModelMenu() {
   menu.style.maxHeight = Math.max(48, downward ? below : above) + "px";
   menu.style.top = downward ? "calc(100% + 8px)" : "auto";
   menu.style.bottom = downward ? "auto" : "calc(100% + 8px)";
+  menu.style.maxWidth = Math.max(0, (view?.width || innerWidth) - 20) + "px";
   const x = Math.max(left + 10, Math.min(anchor.right - menu.offsetWidth, left + (view?.width || innerWidth) - menu.offsetWidth - 10));
   menu.style.right = "auto";
   menu.style.left = (x - $("model-switcher").getBoundingClientRect().left) + "px";
 }
 function showPicker(panel, restore = false) {
+  if (effortDrag) finishEffortDrag(false);
   if (panel) { setPlusMenuOpen(false); setHeaderMoreOpen(false); }
   $("effort-menu").hidden = panel !== "effort";
   $("model-menu").hidden = panel !== "models";
@@ -2881,10 +2918,63 @@ $("model-pill").onclick = () => {
   showPicker(opening ? "effort" : null);
 };
 $("ms-top-row").onclick = () => showPicker("models");
-$("ms-slider").oninput = event => selectEffort(efforts[event.target.valueAsNumber]);
-$("ms-slider").onclick = event => {
-  if (state.modelPreference.choice === "auto") selectEffort(efforts[event.target.valueAsNumber]);
+const effortRange = $("ms-slider");
+function previewEffort(event) {
+  if (effortDrag?.id !== event.pointerId) return;
+  const bounds = effortRange.getBoundingClientRect();
+  const radius = (parseFloat(getComputedStyle(effortRange).getPropertyValue("--thumb-size")) || 16) / 2;
+  const fraction = (event.clientX - bounds.left - radius) / Math.max(1, bounds.width - 2 * radius);
+  const index = Math.round(Math.max(0, Math.min(1, fraction)) * (efforts.length - 1));
+  if (effortDrag.choice !== efforts[index]) {
+    effortDrag.choice = efforts[index];
+    syncModelPill();
+  }
+}
+function finishEffortDrag(commit) {
+  if (!effortDrag) return;
+  const {id, choice} = effortDrag;
+  effortDrag = null;
+  if (effortRange.hasPointerCapture(id)) effortRange.releasePointerCapture(id);
+  if (commit && choice) selectEffort(choice);
+  else syncModelPill();
+  positionModelMenu();
+}
+effortRange.addEventListener("pointerdown", event => {
+  if (effortRange.disabled || effortDrag || !event.isPrimary || event.button !== 0 ||
+      !effortRange.setPointerCapture) return;
+  effortRange.setPointerCapture(event.pointerId);
+  event.preventDefault();
+  effortRange.focus({preventScroll:true});
+  effortDrag = {id:event.pointerId};
+  previewEffort(event);
+});
+effortRange.addEventListener("pointermove", previewEffort);
+effortRange.addEventListener("pointerup", event => {
+  if (effortDrag?.id !== event.pointerId) return;
+  previewEffort(event);
+  finishEffortDrag(true);
+});
+for (const type of ["pointercancel", "lostpointercapture"]) {
+  effortRange.addEventListener(type, event => {
+    if (effortDrag?.id === event.pointerId) finishEffortDrag(false);
+  });
+}
+window.addEventListener("blur", () => finishEffortDrag(false));
+// Keep native range behavior for keyboard and assistive technology.
+effortRange.oninput = () => {
+  if (!effortDrag) selectEffort(efforts[effortRange.valueAsNumber]);
 };
+effortRange.addEventListener("keydown", event => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (effortDrag) {
+    if (event.key !== "Escape") event.preventDefault();
+    return;
+  }
+  if (event.key === "Home" || event.key === "End") {
+    event.preventDefault();
+    selectEffort(event.key === "Home" ? "instant" : "extra_high");
+  }
+});
 for (const option of $("model-choices").children) option.onclick = () => {
   selectEffort(option.dataset.mode === "thinking" ? state.modelPreference.previous : option.dataset.mode);
   showPicker("effort");
@@ -2905,6 +2995,7 @@ $("model-switcher").addEventListener("keydown", event => {
   event.stopPropagation();
 });
 function dismissPicker(event) {
+  if (effortDrag) return;
   if (!$("model-switcher").contains(event.target) && $("model-pill").getAttribute("aria-expanded") === "true") showPicker(null);
 }
 document.addEventListener("pointerdown", dismissPicker, true);
@@ -3021,6 +3112,7 @@ async function loadModels() {
     state.modelLoading = false;
     syncIndicators();
     updateControls();
+    if (!effortDrag) positionModelMenu();
   }
 }
 
@@ -3243,9 +3335,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   stopPlayback();
   const submittedResources = state.attachedResources.slice();
   const submittedDraft = input.value;
+  const submittedSelection = state.modelPreference;
   const generationEffort = snapshotEffort();
-  const generationModel = modelForEffort(generationEffort);
   if (!generationEffort) return;
+  const modelConfig = effortPayload(generationEffort);
+  const generationModel = modelConfig.model;
   // Stop any background health check without touching generation controller so polling never races active inference.
   clearTimeout(state.reconnectTimer);
   state.healthController?.abort();
@@ -3445,7 +3539,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const payload = {
         chat_id: temporary ? "temporary" : generationChatId,
         temporary_history: temporary ? state.temporaryTurns.slice(-8) : [],
-        model: generationModel,
+        ...modelConfig,
         temporary: Boolean(state.temporaryChat),
         custom_instructions: $("pref-instructions")?.value?.trim() || null,
         response_length: $("pref-length")?.value || "auto",
@@ -3455,7 +3549,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         attached_resources: submittedResources,
       };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
-      if (generationEffort !== "auto") payload.thinking_effort = generationEffort;
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
@@ -3826,7 +3919,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     } else if (failure && Object.hasOwn(modelErrors, failureCode)) {
       state.lastOutcome = "";
       state.interruptedReason = "";
-      state.modelWarning = modelErrors[failureCode];
+      state.modelWarning = rejectEffort(submittedSelection, failureCode);
       status(state.modelWarning, true);
     } else if (failure) {
       state.lastOutcome = "interrupted";

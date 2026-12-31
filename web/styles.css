@@ -4056,7 +4056,29 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   box-shadow: 0 6px 24px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 8%);
 }
 #model-heading, #ms-update { color: var(--muted); padding: 6px 10px; font-size: 12px; }
+#model-switcher #effort-menu {
+  min-width: 0;
+  width: min(248px, calc(100vw - 20px));
+  padding: 6px 9px 5px;
+  gap: 0;
+  background: #fff;
+  border: 1px solid rgb(0 0 0 / 7%);
+  box-shadow: 0 3px 14px rgb(0 0 0 / 9%), 0 1px 3px rgb(0 0 0 / 4%);
+  --rail: #d6d6d6;
+  --point: #8a8a8a;
+  --handle: #242424;
+}
+[data-theme="dark"] #model-switcher #effort-menu {
+  background: #252525;
+  border-color: rgb(255 255 255 / 10%);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 26%);
+  --rail: #505050;
+  --point: #a3a3a3;
+  --handle: #f5f5f5;
+}
+#ms-top-row svg { width: 15px; height: 15px; justify-self: end; color: var(--muted); }
 #ms-top-row {
+  width: 100%; padding: 0 7px;
   display: grid; grid-template-columns: 18px 1fr 18px; align-items: center;
   min-height: 36px; border: none; background: transparent; color: inherit;
   font: inherit; font-size: 14px; font-weight: 500; border-radius: 10px;
@@ -4065,14 +4087,71 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 #ms-top-row:hover, #model-choices button:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
 #model-choices button { align-items: center; min-height: 38px; font-size: 14px; }
 #model-switcher :focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-.effort-track { position: relative; height: 36px; margin: 0 9px 3px; }
-.effort-track div { position: absolute; inset: 50% 9px auto; height: 3px; transform: translateY(-50%); background: var(--border); display: flex; align-items: center; justify-content: space-between; pointer-events: none; }
-.effort-track i { width: 5px; height: 5px; background: var(--muted); border-radius: 50%; }
-#ms-slider { appearance: none; position: relative; z-index: 1; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: pan-y; }
-#ms-slider::-webkit-slider-thumb { appearance: none; width: 18px; height: 18px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 2px var(--bg); }
-#ms-slider::-moz-range-thumb { width: 18px; height: 18px; background: currentColor; border-radius: 50%; border: none; }
-#ms-slider[data-auto="true"] { opacity: .65; }
-#ms-slider:disabled { cursor: default; opacity: .35; }
+.effort-track {
+  --thumb-size: 16px;
+  position: relative;
+  height: 44px;
+  margin: 0 9px;
+  flex-shrink: 0;
+}
+.effort-track div {
+  position: absolute;
+  inset: 50% calc(var(--thumb-size) / 2) auto;
+  height: 2px;
+  transform: translateY(-50%);
+  background: var(--rail);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.effort-track i {
+  flex: 0 0 5px;
+  height: 5px;
+  background: var(--point);
+  border-radius: 50%;
+}
+.effort-track i:first-child { margin-left: -2.5px; }
+.effort-track i:last-child { margin-right: -2.5px; }
+#ms-slider {
+  appearance: none;
+  -webkit-appearance: none;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  direction: ltr;
+}
+#ms-slider:active { cursor: grabbing; }
+#ms-slider:focus-visible { outline: 2px solid var(--point); outline-offset: 1px; }
+#ms-slider::-webkit-slider-runnable-track { background: transparent; }
+#ms-slider::-moz-range-track { background: transparent; }
+#ms-slider::-moz-range-progress { background: transparent; }
+#ms-slider::-webkit-slider-thumb {
+  appearance: none; -webkit-appearance: none;
+  width: var(--thumb-size); height: var(--thumb-size);
+  border: 0; border-radius: 50%; background: var(--handle);
+}
+#ms-slider::-moz-range-thumb {
+  width: var(--thumb-size); height: var(--thumb-size);
+  border: 0; border-radius: 50%; background: var(--handle);
+}
+#ms-slider:hover:not(:disabled) { --handle: color-mix(in srgb, var(--text) 85%, var(--point)); }
+#ms-slider:disabled { cursor: default; opacity: .45; }
+@media (forced-colors: active) {
+  #ms-slider { appearance: auto; forced-color-adjust: auto; }
+  .effort-track div { display: none; }
+}
 @media (pointer:coarse) { .effort-track, #ms-top-row, #model-choices button { min-height: 44px; } }
 
 .stop {
@@ -6401,7 +6480,7 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 #model-pill-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #composer #model-pill { width: 148px; justify-content: center; }
 #model-switcher .model-menu[hidden] { display: none; }
-#model-switcher .model-menu { max-width: calc(100vw - 20px); }
+#model-switcher .model-menu { min-width: 0; max-width: calc(100vw - 20px); overscroll-behavior: contain; }
 #ms-update { line-height: 1.4; }
 .memory-head { flex-wrap: wrap; gap: 6px; }
 #memory-scope { max-width: 11rem; background: var(--bg); color: inherit; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }

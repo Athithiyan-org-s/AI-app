@@ -106,6 +106,12 @@ def test_preference_migration_contract_recovery_and_cold_selection():
         page.route("**/api/models", lambda r: r.fulfill(json=registry))
         page.goto("http://127.0.0.1:8000/")
         page.wait_for_function("state.contract === 1 && !state.modelLoading")
+        page.click("#model-pill")
+        page.wait_for_function("!state.modelLoading")
+        assert page.locator("#ms-slider").is_enabled()
+        page.locator("#ms-slider").press("End")
+        assert page.evaluate("state.modelPreference.choice") == "extra_high"
+        page.locator("#ms-slider").press("Home")
         assert page.evaluate("snapshotEffort()") is None
         assert "manual" in page.locator("#toast-text").text_content()
         assert page.evaluate("state.modelPreference.model") == instruct
@@ -134,4 +140,84 @@ def test_preference_migration_contract_recovery_and_cold_selection():
         assert page.evaluate("normalizeSelection('TFA 1.1 Thinking').choice") == "medium"
         page.evaluate("selectEffort('auto')")
         assert page.evaluate("snapshotEffort()") == "auto"
+        browser.close()
+
+
+@pytest.mark.parametrize("width,height", [(1366, 768), (1024, 768), (844, 390), (390, 844), (320, 660)])
+def test_effort_pointer_touch_keyboard_and_request(width, height):
+    instruct = "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+    reasoning = "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf"
+    keys = ["instant", "low", "medium", "high", "extra_high"]
+    labels = ["Instant", "Low", "Medium", "High", "Extra High"]
+    registry = {"models": [instruct, reasoning], "generation_contract": 2,
+                "model_selection_contract": 1, "efforts": ["auto", *keys],
+                "effort_models": {k: reasoning if i else instruct for i, k in enumerate(keys)}}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": width, "height": height}, has_touch=True)
+        page.route("**/api/models", lambda r: r.fulfill(json=registry))
+        page.goto("http://127.0.0.1:8000/")
+        page.wait_for_function("state.manualSelection && !state.modelLoading")
+        page.click("#model-pill")
+        slider = page.locator("#ms-slider")
+        menu = page.locator("#effort-menu")
+        box = menu.bounding_box()
+        assert 0 <= box["x"] <= width - box["width"]
+        assert 0 <= box["y"] <= height - box["height"]
+        assert slider.bounding_box()["height"] >= 44
+        points = page.locator(".effort-track i").evaluate_all(
+            "els => els.map(el => {const b = el.getBoundingClientRect(); return [b.x+b.width/2,b.y+b.height/2]})"
+        )
+
+        def check(index):
+            assert menu.is_visible()
+            assert slider.input_value() == str(index)
+            assert slider.get_attribute("aria-valuetext") == labels[index]
+            assert page.locator("#ms-level-label").text_content() == "TFA 1.1 " + labels[index]
+            assert page.evaluate("effortPayload(snapshotEffort())") == {
+                "model": reasoning if index else instruct, "thinking_effort": keys[index]}
+
+        assert len(points) == 5
+        for i, point in enumerate(points):
+            page.mouse.click(*point)
+            check(i)
+        page.mouse.click(points[2][0] + 7, points[2][1])
+        check(2)
+        page.evaluate("rejectEffort(state.modelPreference, 'model_effort_conflict')")
+        check(4)
+        page.mouse.move(*points[4])
+        page.mouse.down()
+        page.mouse.move(*points[1], steps=12)
+        assert slider.input_value() == "1"
+        page.mouse.move(points[0][0] - 12, points[0][1], steps=4)
+        page.mouse.up()
+        check(0)
+        slider.press("End")
+        check(4)
+        slider.press("ArrowLeft")
+        check(3)
+        slider.press("Home")
+        slider.press("ArrowRight")
+        check(1)
+
+        cdp = page.context.new_cdp_session(page)
+        def touch(kind, i=None):
+            touches = [] if i is None else [{"x": points[i][0], "y": points[i][1], "id": 5}]
+            cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": touches})
+
+        touch("touchStart", 1)
+        touch("touchMove", 3)
+        touch("touchCancel")
+        check(1)
+        touch("touchStart", 1)
+        touch("touchMove", 2)
+        touch("touchMove", 4)
+        touch("touchEnd")
+        check(4)
+        page.reload()
+        page.wait_for_function("state.manualSelection && !state.modelLoading")
+        page.click("#model-pill")
+        check(4)
+        page.keyboard.press("Escape")
+        assert menu.is_hidden()
         browser.close()
