@@ -1394,24 +1394,6 @@ def _build_generation_response(
             yield emit({"type": "done", "stats": {"clarification": True, "ttft_ms": 1.0, "intent": route.primary_intent}, **saved_info})
             return
 
-        # Autonomous software dev mode (only when explicitly requested or targeting local repo)
-        if mode == "chat" and getattr(req, "autonomous", False) and not req.temporary:
-            if engine.is_running():
-                yield emit({"type": "status", "phase": "thinking", "text": "Thinking…", "route": route.to_dict()})
-                parts: list[str] = []
-                for ev in dev_agent.run_agent_turn(prompt, allow_write=False):
-                    if ev["type"] == "delta":
-                        parts.append(ev["text"])
-                    if ev["type"] == "done":
-                        break
-                    yield emit(ev)
-                    if ev["type"] in ("error", "cancelled"):
-                        return
-                full = "".join(parts)
-                saved_info = _save_final(full, engine.telemetry.active_model, {}) if full else {}
-                yield emit({"type": "done", **saved_info})
-                return
-
         # One resident model. A successful fallback allocation is reusable even
         # when a fresh optimizer recommendation would choose another KV size.
         auto = os.getenv("THINKFRAME_AUTO_MODEL_SWITCH", "1") != "0"
@@ -1439,6 +1421,36 @@ def _build_generation_response(
             return
         if engine.cancelled(req_id):
             raise InterruptedError
+
+        # Autonomous software dev mode (only when explicitly requested or targeting local repo)
+        if mode == "chat" and getattr(req, "autonomous", False) and not req.temporary:
+            if not engine.is_running():
+                yield emit({"type": "error", "message": "Local inference is unavailable. Please retry."})
+                return
+            else:
+                yield emit({"type": "status", "phase": "thinking", "text": "Thinking…", "route": route.to_dict()})
+                parts: list[str] = []
+                task = dev_agent.create_task(prompt[:80], prompt, chat_id=chat_id, project_id=effective_project_id)
+                for ev in dev_agent.run_agent_turn(prompt, task_id=task["id"], allow_write=False, request_id=req_id, route=route):
+                    if ev["type"] == "delta":
+                        parts.append(ev["text"])
+                    if ev["type"] == "done":
+                        break
+                    if ev["type"] in ("error", "cancelled") and parts:
+                        reason = "cancelled" if ev["type"] == "cancelled" else "interrupted"
+                        _persist_assistant(chat_id, "".join(parts), engine.telemetry.active_model,
+                                           {reason: True, "task_id": task["id"]}, branch_id=branch_id,
+                                           parent_id=parent_id, generation_id=req_id, generation_status=reason)
+                    yield emit(ev)
+                    if ev["type"] in ("error", "cancelled"):
+                        return
+                full = "".join(parts)
+                if not full.strip():
+                    yield emit({"type":"error","message":"Task ended without a response."})
+                    return
+                saved_info = _save_final(full, engine.telemetry.active_model, {"task_id": task["id"]})
+                yield emit({"type": "done", **saved_info})
+                return
 
         ctx_t0 = time.perf_counter()
         yield emit({"type": "status", "phase": "preparing"})
@@ -2897,7 +2909,10 @@ def workspace_read_file(path: str) -> dict[str, Any]:
 
 
 @app.post("/api/workspace/tools")
-def execute_tool(req: ToolExecReq) -> dict[str, Any]:
+def execute_tool(req: ToolExecReq, request: Request) -> dict[str, Any]:
+    if req.allow_write or req.allow_git_write:
+        if not request.client or request.client.host not in ("127.0.0.1", "::1") or not _is_developer_mode():
+            raise HTTPException(403, "Local developer authorization is required for changes.")
     return tools.execute(req.name, req.args, allow_write=req.allow_write, allow_git_write=req.allow_git_write)
 
 
@@ -2946,7 +2961,9 @@ def resume_task(task_id: str) -> dict[str, Any]:
     res = dev_agent.resume_task(task_id)
     if not res:
         raise HTTPException(status_code=404, detail="Task not found")
-    return res
+    if res["status"] == "pending":
+        dev_agent.start_task_background(task_id, allow_write=False)
+    return dev_agent.get_task(task_id) or res
 
 
 @app.get("/api/workspace/dependents")

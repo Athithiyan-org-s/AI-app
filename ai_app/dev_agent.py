@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import hashlib
 import threading
 import time
 import uuid
@@ -11,6 +12,7 @@ from typing import Any, Iterator
 from .database import AgentTask, DatabaseManager, TaskCheckpoint, utc_now
 from .inference import LlamaCppEngine
 from .router import classify_request
+from .response_quality import strip_thinking_tags, StreamingThinkFilter
 from .tools import ToolRegistry
 
 PHASES = [
@@ -32,6 +34,8 @@ class AutonomousDevAgent:
         self.tools = tools
         self._cancel_flags: dict[str, threading.Event] = {}
         self._pause_flags: dict[str, threading.Event] = {}
+        self._running: dict[str, str] = {}
+        self._guard = threading.RLock()
 
     def create_task(self, title: str, goal: str, chat_id: str | None = None, project_id: str | None = None) -> dict[str, Any]:
         task_id = uuid.uuid4().hex
@@ -94,6 +98,12 @@ class AutonomousDevAgent:
                 for r in rows
             ]
 
+    def _interrupt(self, task_id):
+        with self._guard:
+            token = self._running.get(task_id)
+        if token:
+            self.engine.cancel_active(token)
+
     def pause_task(self, task_id: str) -> None:
         ev = self._pause_flags.setdefault(task_id, threading.Event())
         ev.set()
@@ -103,26 +113,38 @@ class AutonomousDevAgent:
                 t.status = "paused"
                 t.updated_at = utc_now()
 
+        self._interrupt(task_id)
+
     def cancel_task(self, task_id: str) -> None:
         ev = self._cancel_flags.setdefault(task_id, threading.Event())
         ev.set()
         with self.db.session() as sess:
             t = sess.get(AgentTask, task_id)
-            if t:
+            if t and t.status in ("running", "pending", "paused"):
                 t.status = "cancelled"
                 t.updated_at = utc_now()
 
+        self._interrupt(task_id)
+
     def cancel_all_active(self) -> None:
-        for ev in list(self._cancel_flags.values()):
-            ev.set()
+        with self._guard:
+            active = list(self._running)
+        for task_id in active:
+            self.cancel_task(task_id)
 
     def resume_task(self, task_id: str) -> dict[str, Any] | None:
         """Load latest checkpoint and mark a paused/interrupted task ready for continuation."""
+        with self._guard:
+            if task_id in self._running:
+                return self.get_task(task_id)
         with self.db.session() as sess:
             t = sess.get(AgentTask, task_id)
             if not t:
                 return None
             if t.status in ("paused", "failed"):
+                self._cancel_flags.pop(task_id, None)
+                self._pause_flags.pop(task_id, None)
+                t.error_message = ""
                 t.status = "pending"
                 t.updated_at = utc_now()
         return self.get_task(task_id)
@@ -145,7 +167,7 @@ class AutonomousDevAgent:
             except Exception as exc:
                 with self.db.session() as sess:
                     t = sess.get(AgentTask, task_id)
-                    if t:
+                    if t and t.status == "running":
                         t.status = "failed"
                         t.error_message = str(exc)[:1000]
                         t.updated_at = utc_now()
@@ -201,35 +223,61 @@ class AutonomousDevAgent:
         task_id: str | None = None,
         max_steps: int = 6,
         allow_write: bool = False,
+        request_id: str | None = None,
+        route=None,
     ) -> Iterator[dict[str, Any]]:
-        """Execute a structured ReAct/tool-calling autonomous development turn."""
         if not task_id:
-            created = self.create_task(goal[:80], goal)
-            task_id = created["id"]
+            task_id = self.create_task(goal[:80], goal)["id"]
+        token = request_id or "task-" + uuid.uuid4().hex
+        with self._guard:
+            duplicate = task_id in self._running
+            if not duplicate:
+                self._running[task_id] = token
+        if duplicate:
+            yield {"type": "error", "message": "Task is already running."}
+            return
+        error = "Task ended without a result."
+        try:
+            with self.db.session() as sess:
+                task = sess.get(AgentTask, task_id)
+                if not task or task.status not in ("pending", "running"):
+                    return
+                task.status = "running"
+                task.updated_at = utc_now()
+            for event in self._run_steps(goal, task_id, max_steps, allow_write, token, route):
+                if event.get("type") == "error":
+                    error = str(event.get("message") or "Inference failed.")[:500]
+                yield event
+        finally:
+            with self._guard:
+                self._running.pop(task_id, None)
+                self._pause_flags.pop(task_id, None)
+                self._cancel_flags.pop(task_id, None)
+            with self.db.session() as sess:
+                task = sess.get(AgentTask, task_id)
+                if task and task.status == "running":
+                    task.status = "cancelled" if self.engine.cancelled(token) else "failed"
+                    task.error_message = "" if task.status == "cancelled" else error
+                    task.updated_at = utc_now()
 
+    def _run_steps(self, goal, task_id, max_steps, allow_write, token, route):
         cancel_ev = self._cancel_flags.setdefault(task_id, threading.Event())
         pause_ev = self._pause_flags.setdefault(task_id, threading.Event())
-        cancel_ev.clear()
-        pause_ev.clear()
-
-        with self.db.session() as sess:
-            t = sess.get(AgentTask, task_id)
-            if t:
-                t.status = "running"
-                t.updated_at = utc_now()
+        def interrupted():
+            return cancel_ev.is_set() or pause_ev.is_set() or self.engine.cancelled(token)
 
         yield {"type": "status", "text": "Analyzing repository & requirements"}
         self.tools.snapshot_protected_tests()
         self.tools.code_index.index_repository(incremental=True)
-        route = classify_request(goal, has_repo=True)
+        route = route or classify_request(goal, has_repo=True)
         self._checkpoint(task_id, "route_classified", "inspect_repository", route.to_dict())
 
         dev_tool_names = {"list_files", "read_file", "search_code", "find_symbol", "create_file", "apply_patch", "run_tests", "inspect_git_status", "inspect_git_diff", "analyze_ci_failure"}
-        if any(p in goal.lower() for p in ("github", "google drive", "drive", "figma", "vercel", "gitlab", "notion", "connector", "workflow")):
-            dev_tool_names.update({"connector_execute", "connector_workflow"})
         if not allow_write:
-            dev_tool_names -= {"create_file", "apply_patch", "run_tests", "connector_execute", "connector_workflow"}
+            dev_tool_names -= {"create_file", "apply_patch", "run_tests"}
+        # Connector access is never authorized by generated arguments.
         schemas = [s for s in self.tools.list_schemas() if s["name"] in dev_tool_names]
+        parameters = {s["name"]: s["parameters"] for s in schemas}
         _required_map = {
             "list_files": [],
             "read_file": ["path"],
@@ -270,9 +318,21 @@ class AutonomousDevAgent:
             {"role": "user", "content": goal},
         ]
 
+        with self.db.session() as sess:
+            previous = sess.query(TaskCheckpoint).filter(TaskCheckpoint.task_id == task_id,
+                TaskCheckpoint.step_name.like("tool:%")).order_by(TaskCheckpoint.id.desc()).limit(64).all()
+            actions = [(cp.step_name[5:], json.loads(cp.state_json)) for cp in previous]
+        claimed = {data["signature"] for _, data in actions if data.get("signature")}
+        if actions:
+            recent = {}
+            for name, data in actions:
+                recent.setdefault(data.get("signature", name), (name, data))
+            recap = [name + (" succeeded" if data.get("ok") else " unconfirmed")
+                     for name, data in reversed(list(recent.values())[:12])]
+            messages[1]["content"] += "\nCheckpoint history: " + ", ".join(recap) + ". Inspect current files before continuing. Do not repeat recorded changes."
         final_answer = ""
         action_required = any(k in goal.lower() for k in ("create_file", "apply_patch", "create ", "implement ", "fix ", "build ", "write ", "dashboard", "frontend", "website", "component"))
-        did_write_tool = False
+        did_write_tool = any(name in ("create_file", "apply_patch") and data.get("ok") for name, data in actions)
         retried_missing_action = False
         next_tool_choice = "auto"
         total_tool_calls = 0
@@ -286,7 +346,7 @@ class AutonomousDevAgent:
         effective_max_steps = min(14, max(max_steps, 10 if len(referenced_files) >= 3 else (8 if needs_multi_step else max_steps)))
 
         for step in range(effective_max_steps):
-            if cancel_ev.is_set() or self.engine._cancel_event.is_set():
+            if cancel_ev.is_set() or self.engine.cancelled(token):
                 yield {"type": "cancelled"}
                 yield {"type": "status", "text": "Task cancelled"}
                 return
@@ -305,7 +365,7 @@ class AutonomousDevAgent:
             step_text_parts: list[str] = []
             native_calls: list[dict[str, Any]] = []
             step_cancelled = False
-            for ev in self.engine.stream_chat(messages, max_tokens=route.max_tokens, temperature=route.temperature, tools=openai_tools, tool_choice=next_tool_choice):
+            for ev in self.engine.stream_chat(messages, max_tokens=route.max_tokens, temperature=route.temperature, tools=openai_tools, tool_choice=next_tool_choice, request_id=token):
                 if ev["type"] == "delta":
                     step_text_parts.append(ev["text"])
                 elif ev["type"] == "tool_call":
@@ -324,7 +384,7 @@ class AutonomousDevAgent:
                 return
             next_tool_choice = "auto"
 
-            step_text = "".join(step_text_parts)
+            step_text = strip_thinking_tags("".join(step_text_parts))
             calls: list[tuple[str, dict[str, Any]]] = []
             parse_errors: list[str] = []
             for nc in native_calls:
@@ -368,25 +428,47 @@ class AutonomousDevAgent:
             tool_outputs: list[str] = []
             repeated_loop = False
             for t_name, t_args in calls[:4]:
-                if total_tool_calls >= max_tool_calls:
+                if total_tool_calls >= max_tool_calls or time.monotonic() - turn_start > max_duration_s:
                     repeated_loop = True
                     break
+                if interrupted():
+                    yield {"type": "cancelled"}
+                    return
+                if not isinstance(t_name, str) or t_name not in parameters or not isinstance(t_args, dict):
+                    tool_outputs.append("Tool unavailable or unauthorized for this task.")
+                    continue
+                schema = parameters[t_name]
+                if (any(key not in schema for key in t_args) or any(k not in t_args for k in _required_map.get(t_name, [])) or
+                        any(type(v) is not (int if schema[k] == "int" else str) for k, v in t_args.items()) or len(json.dumps(t_args)) > 64000):
+                    tool_outputs.append("Invalid or oversized arguments for " + t_name)
+                    continue
                 action_sig = f"{t_name}:{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}"
                 seen_actions[action_sig] = seen_actions.get(action_sig, 0) + 1
                 if seen_actions[action_sig] > 2:
                     tool_outputs.append(f"Stopped repeated tool call `{t_name}` (called more than twice with identical arguments).")
                     repeated_loop = True
                     break
+                signature = hashlib.sha256(action_sig.encode()).hexdigest()
+                mutating = t_name in ("create_file", "apply_patch", "run_tests")
+                if mutating and signature in claimed:
+                    tool_outputs.append("Already attempted. Inspect the current result before proposing another action.")
+                    continue
                 total_tool_calls += 1
                 try:
                     yield {"type": "status", "text": f"Running tool: {t_name}"}
+                    if interrupted():
+                        yield {"type": "cancelled"}
+                        return
+                    if mutating:
+                        self._checkpoint(task_id, f"tool:{t_name}", "implement_changes", {"signature": signature, "pending": True})
+                        claimed.add(signature)
                     res = self.tools.execute(t_name, t_args, allow_write=allow_write)
                     if t_name in ("create_file", "apply_patch") and res.get("ok"):
                         did_write_tool = True
                     tool_outputs.append(f"Tool `{t_name}` result:\n```json\n{json.dumps(res, ensure_ascii=False)[:3500]}\n```")
                     if t_name == "run_tests" and res.get("ok") is False:
                         tool_outputs.append("Tests FAILED. Inspect the error output above, fix the implementation file (not any protected test file), and re-run `run_tests`.")
-                    self._checkpoint(task_id, f"tool:{t_name}", "implement_changes", {"args": t_args, "ok": res.get("ok", True)})
+                    self._checkpoint(task_id, f"tool:{t_name}", "implement_changes", {"signature": signature, "ok": res.get("ok") is True})
                 except Exception as exc:
                     tool_outputs.append(f"Tool exec error: {exc}")
 
@@ -394,23 +476,41 @@ class AutonomousDevAgent:
             if repeated_loop:
                 break
 
-        if not final_answer and not cancel_ev.is_set() and not pause_ev.is_set() and self.engine.is_running():
+        if interrupted():
+            yield {"type": "cancelled"}
+            return
+        if not final_answer and self.engine.is_running():
             yield {"type": "status", "text": "Summarizing verified results"}
             if messages and messages[-1]["role"] == "user":
                 messages[-1]["content"] += "\n\nProvide a concise final summary based strictly on the tool results above, explicitly naming any failing test, exception type, status codes, or modified files."
             else:
                 messages.append({"role": "user", "content": "Provide a concise final summary based strictly on the tool results above, explicitly naming any failing test, exception type, status codes, or modified files."})
             sum_parts: list[str] = []
-            for ev in self.engine.stream_chat(messages, max_tokens=route.max_tokens, temperature=0.2):
-                if ev["type"] == "delta":
-                    sum_parts.append(ev["text"])
+            answer_filter = StreamingThinkFilter()
+            for ev in self.engine.stream_chat(messages, max_tokens=route.max_tokens, temperature=0.2, request_id=token):
+                if ev["type"] in ("cancelled", "error"):
                     yield ev
+                    return
+                if ev["type"] == "delta":
+                    visible = answer_filter.feed(ev["text"])
+                    if visible:
+                        sum_parts.append(visible)
+                        yield {"type": "delta", "text": visible}
                 elif ev["type"] == "stats":
                     yield ev
+            tail = answer_filter.flush()
+            if tail and not interrupted():
+                sum_parts.append(tail)
+                yield {"type": "delta", "text": tail}
             final_answer = "".join(sum_parts)
 
+        if interrupted() or not final_answer.strip():
+            yield {"type": "cancelled"} if interrupted() else {"type": "error", "message": "No task result was produced."}
+            return
         with self.db.session() as sess:
             t = sess.get(AgentTask, task_id)
+            if not t or t.status != "running":
+                return
             if t:
                 t.status = "completed"
                 t.current_phase = "completed"

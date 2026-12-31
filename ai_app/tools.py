@@ -108,22 +108,24 @@ class ToolRegistry:
         ]
 
     def execute(self, name: str, args: dict[str, Any] | None = None, allow_write: bool = True, allow_git_write: bool = False) -> dict[str, Any]:
+        if args is not None and (not isinstance(args, dict) or len(json.dumps(args)) > 200000):
+            return {"ok": False, "error": "Invalid or oversized tool arguments."}
         spec = self._tools.get(name)
         if not spec:
             return {"ok": False, "error": f"Unknown tool: {name}"}
         if spec.permission in ("write", "exec") and not allow_write:
-            self.db.log_audit("tool", f"blocked:{name}", str(args), "denied")
+            self.db.log_audit("tool", f"blocked:{name}", "", "denied")
             return {"ok": False, "error": f"Permission denied for {name} (write/exec disabled)."}
         if spec.permission == "git_write" and not allow_git_write:
-            self.db.log_audit("tool", f"blocked:{name}", str(args), "denied")
+            self.db.log_audit("tool", f"blocked:{name}", "", "denied")
             return {"ok": False, "error": f"Permission denied for {name} (explicit authorization required)."}
 
         try:
             res = spec.handler(args or {})
-            self.db.log_audit("tool", name, json.dumps(args or {})[:300], "ok" if res.get("ok", True) else "error")
+            self.db.log_audit("tool", name, json.dumps(sorted((args or {}).keys()))[:300], "ok" if res.get("ok", True) else "error")
             return res
         except Exception as exc:
-            self.db.log_audit("tool", name, json.dumps(args or {})[:300], "exception", {"error": str(exc)})
+            self.db.log_audit("tool", name, json.dumps(sorted((args or {}).keys()))[:300], "exception", {"error": type(exc).__name__})
             return {"ok": False, "error": redact_secrets(str(exc))}
 
     def _register_all(self) -> None:
@@ -396,6 +398,12 @@ class ToolRegistry:
     def _t_run_tests(self, args: dict[str, Any]) -> dict[str, Any]:
         fw = args.get("framework", "pytest")
         target = args.get("target", "")
+        if target:
+            if not isinstance(target, str) or target.startswith("-"):
+                return {"ok": False, "error": "Expected a workspace test path."}
+            path = (self.workspace_root / target).resolve()
+            if not path.is_relative_to(self.workspace_root.resolve()) or not path.exists():
+                return {"ok": False, "error": "Test path is outside the workspace or missing."}
         if fw == "pytest":
             cmd = [sys.executable, "-m", "pytest", "-q"] + ([target] if target else [])
         elif fw == "unittest":
