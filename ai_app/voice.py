@@ -143,16 +143,20 @@ class LocalVoiceEngine:
         try:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tf:
                 tmp_wav = Path(tf.name)
-            escaped = clean.replace("'", "''")
+            # Pass text as data so speech never becomes part of the PowerShell program.
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.Rate = {safe_rate}; "
-                f"$s.SetOutputToWaveFile('{str(tmp_wav)}'); "
-                f"$s.Speak('{escaped}'); "
-                "$s.Dispose();"
+                "try { $s.Rate = [int]$env:TF_SPEECH_RATE; "
+                "$s.SetOutputToWaveFile($env:TF_SPEECH_OUTPUT); "
+                "$s.Speak($env:TF_SPEECH_TEXT) } finally { $s.Dispose() }"
             )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, capture_output=True, timeout=20)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                env={**os.environ, "TF_SPEECH_RATE": str(safe_rate), "TF_SPEECH_OUTPUT": str(tmp_wav),
+                     "TF_SPEECH_TEXT": clean},
+                check=True, capture_output=True, timeout=40, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
             return tmp_wav.read_bytes() if tmp_wav.exists() else b""
         except Exception:
             return b""

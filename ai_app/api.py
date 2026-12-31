@@ -3535,10 +3535,22 @@ def voice_status() -> dict[str, Any]:
     return voice_engine.status()
 
 
+_speech_slot = threading.Lock()
+
+
 @app.post("/api/voice/transcribe")
-async def voice_transcribe(file: UploadFile = File(...), language: str = "auto") -> dict[str, Any]:
-    data = await file.read()
-    return voice_engine.transcribe_bytes(data, filename=file.filename or "recording.webm", language=language)
+def voice_transcribe(file: UploadFile = File(...), language: str = "auto") -> dict[str, Any]:
+    # FastAPI dispatches synchronous handlers to workers. Never block stream or Stop handling.
+    if not _speech_slot.acquire(blocking=False):
+        raise HTTPException(409, "Another recording is being transcribed.")
+    try:
+        limit = 16 * 1024 * 1024
+        data = file.file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413, "Choose a recording smaller than 16 MB.")
+        return voice_engine.transcribe_bytes(data, filename=file.filename or "recording.webm", language=language)
+    finally:
+        _speech_slot.release()
 
 
 @app.post("/api/voice/tts")

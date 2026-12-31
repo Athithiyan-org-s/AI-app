@@ -1804,6 +1804,98 @@ function stripWritingArtifactFences(source) {
   return out.join("\n").trim();
 }
 
+let activeSpeech = null;
+
+function stopPlayback() {
+  const session = activeSpeech;
+  if (!session) return;
+  activeSpeech = null;
+  session.controller.abort();
+  if (session.native) window.speechSynthesis?.cancel();
+  if (session.audio) {
+    session.audio.pause();
+    session.audio.removeAttribute("src");
+  }
+  if (session.url) URL.revokeObjectURL(session.url);
+  session.pause.remove();
+  session.button.classList.remove("is-active");
+  session.button.replaceChildren(makeSvgIcon(ICONS.speaker, "0 0 24 24", 18));
+  session.button.title = "Read aloud";
+  session.button.setAttribute("aria-label", "Read aloud");
+}
+
+function playResponse(button, text) {
+  const same = activeSpeech?.button === button;
+  stopPlayback();
+  if (same) return;
+  if (!text) { status("No spoken text in this response."); return; }
+  const pause = document.createElement("button");
+  pause.className = "action-btn";
+  pause.type = "button";
+  pause.textContent = "Pause";
+  pause.disabled = true;
+  const session = {button, pause, controller:new AbortController(), paused:false};
+  activeSpeech = session;
+  button.classList.add("is-active");
+  button.replaceChildren(makeSvgIcon(ICONS.stop, "0 0 24 24", 18));
+  button.title = "Stop reading";
+  button.setAttribute("aria-label", button.title);
+  button.after(pause);
+  const fail = () => {
+    if (activeSpeech !== session) return;
+    stopPlayback();
+    status("Local speech playback is unavailable.", true);
+  };
+  pause.onclick = async () => {
+    if (activeSpeech !== session) return;
+    try {
+      const player = session.native ? window.speechSynthesis : session.audio;
+      if (!session.paused) player.pause();
+      else if (session.native) player.resume();
+      else await player.play();
+      session.paused = !session.paused;
+      pause.textContent = session.paused ? "Resume" : "Pause";
+    } catch { fail(); }
+  };
+  let rest = text;
+  async function next() {
+    if (activeSpeech !== session) return;
+    if (session.url) URL.revokeObjectURL(session.url);
+    session.url = session.audio = null;
+    if (!rest || !button.isConnected) { stopPlayback(); return; }
+    pause.disabled = true;
+    const split = rest.length <= 600 ? rest.length : Math.max(rest.lastIndexOf(" ", 600), 0) || 600;
+    const part = rest.slice(0, split);
+    rest = rest.slice(split).trimStart();
+    const lang = /[\u0B80-\u0BFF]/.test(part) ? "ta" : "en";
+    const voice = window.speechSynthesis?.getVoices().find(v => v.localService && v.lang.startsWith(lang));
+    session.native = Boolean(voice && window.SpeechSynthesisUtterance);
+    try {
+      if (session.native) {
+        const utterance = new SpeechSynthesisUtterance(part);
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+        utterance.onend = next;
+        utterance.onerror = fail;
+        pause.disabled = false;
+        window.speechSynthesis.speak(utterance);
+      } else {
+        const resp = await fetch("/api/voice/tts", json("POST", {text:part, rate:0}, session.controller.signal));
+        if (!resp.ok) throw Error();
+        const blob = await resp.blob();
+        if (activeSpeech !== session) return;
+        session.url = URL.createObjectURL(blob);
+        session.audio = new Audio(session.url);
+        session.audio.onended = next;
+        session.audio.onerror = fail;
+        await session.audio.play();
+        pause.disabled = false;
+      }
+    } catch { fail(); }
+  }
+  void next();
+}
+
 function attachAssistantToolbar(entry, content, { canContinue = false, stats = null, incompleteNote = "", messageId = null, versions = null, selectedVersion = 0, createdAt = "" } = {}) {
   entry.actions.replaceChildren();
   entry.article._responseSource = content;
@@ -1860,57 +1952,9 @@ function attachAssistantToolbar(entry, content, { canContinue = false, stats = n
   // 4. Read aloud (browser SpeechSynthesis with local Windows SAPI WAV fallback)
   const speakBtn = makeIconActionBtn(ICONS.speaker, "Read aloud", async () => {
     const clean = sourceText().replace(/```[\s\S]*?```/g, "code block").replace(/https?:\/\/\S+/g, "").replace(/[#*_`>\[\]]/g, " ").trim();
-    if (!clean) return;
-    const resetSpeak = () => {
-      speakBtn.classList.remove("is-active");
-      speakBtn.replaceChildren(makeSvgIcon(ICONS.speaker, "0 0 24 24", 18));
-      speakBtn.title = "Read aloud";
-    };
-    if (window._tfAudio && !window._tfAudio.paused) {
-      window._tfAudio.pause();
-      window._tfAudio = null;
-      resetSpeak();
-      return;
-    }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      try {
-        if (window.speechSynthesis.speaking) {
-          window.speechSynthesis.cancel();
-          resetSpeak();
-          return;
-        }
-        const voices = window.speechSynthesis.getVoices().filter(v => v.localService && v.lang.startsWith(/[\u0B80-\u0BFF]/.test(clean) ? "ta" : "en"));
-        if (voices.length > 0) {
-          const utt = new SpeechSynthesisUtterance(clean.slice(0, 4000));
-          utt.lang = /[\u0B80-\u0BFF]/.test(clean) ? "ta-IN" : "en-US";
-          utt.voice = voices[0];
-          utt.onend = utt.onerror = resetSpeak;
-          speakBtn.classList.add("is-active");
-          speakBtn.replaceChildren(makeSvgIcon(ICONS.stop, "0 0 24 24", 18));
-          speakBtn.title = "Stop reading";
-          window.speechSynthesis.speak(utt);
-          return;
-        }
-      } catch {}
-    }
-    try {
-      speakBtn.classList.add("is-active");
-      speakBtn.replaceChildren(makeSvgIcon(ICONS.stop, "0 0 24 24", 18));
-      speakBtn.title = "Stop reading";
-      const resp = await fetch("/api/voice/tts", json("POST", { text: clean.slice(0, 3000), rate: 0 }));
-      if (!resp.ok) throw new Error("TTS unavailable");
-      const blob = await resp.blob();
-      const audio = new Audio(URL.createObjectURL(blob));
-      window._tfAudio = audio;
-      audio.onended = audio.onerror = () => {
-        window._tfAudio = null;
-        resetSpeak();
-      };
-      await audio.play();
-    } catch {
-      resetSpeak();
-    }
+    playResponse(speakBtn, clean);
   });
+  entry.article._readAloud = () => speakBtn.click();
 
   // 5. Share
   const shareBtn = makeIconActionBtn(ICONS.share, "Share", () => {
@@ -2099,6 +2143,7 @@ async function runInlineEditGeneration(messageId, editedContent) {
 
 function showChat(chat, preserveScroll = false, interrupted = false, options = {}) {
   detachRecovery();
+  stopPlayback();
   const prevTop = preserveScroll ? transcript.scrollTop : 0;
   const expandLastThinking = Boolean(options?.expandLastThinking);
   closeFloatingMenus();
@@ -2221,6 +2266,7 @@ async function selectChat(id, opts = {}) {
   const { skipPush = false, replaceUrl = false } = opts;
   closePluginsPage({ skipPush: true });
   saveCurrentDraft();
+  cancelAudioSession();
   const loadId = ++state.loadId;
   try {
     const chat = await api("/api/chats/" + id);
@@ -2253,6 +2299,7 @@ async function selectChat(id, opts = {}) {
 
 function newChat(force = false, opts = {}) {
   detachRecovery();
+  cancelAudioSession();
   const { skipPush = false, replaceUrl = false } = opts;
   closePluginsPage({ skipPush: true });
   saveCurrentDraft();
@@ -3226,6 +3273,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     status("Temporary chats support text only.", true);
     return;
   }
+  stopPlayback();
   const submittedResources = state.attachedResources.slice();
   const submittedDraft = input.value;
   const generationEffort = THINKING_EFFORTS[state.thinkingEffort].value;
@@ -7757,7 +7805,7 @@ function stopVoiceUi() {
 
 async function startVoiceRecording(voiceChat = false) {
   if (state.voicePending || state.voiceRequesting) return;
-  window.speechSynthesis?.cancel();
+  stopPlayback();
   const originalChat = state.selected;
   const originalLoad = state.loadId;
   if (voiceRecorder && voiceRecorder.state !== "inactive") {
@@ -7796,6 +7844,11 @@ async function startVoiceRecording(voiceChat = false) {
     const now = Date.now();
     if (voiceRecorder?.state === "recording") elapsedMs += now - lastTick;
     lastTick = now;
+    if (elapsedMs >= 300000 && voiceRecorder?.state === "recording") {
+      voiceChat = false; // A duration limit must never send a message automatically.
+      voiceRecorder.stop();
+      return;
+    }
     const sec = Math.floor(elapsedMs / 1000);
     const m = Math.floor(sec / 60);
     const s = String(sec % 60).padStart(2, "0");
@@ -7831,11 +7884,17 @@ async function startVoiceRecording(voiceChat = false) {
 
   try { voiceRecorder = new MediaRecorder(voiceStream); }
   catch { stopVoiceUi(); status("This browser cannot record microphone audio.", true); return; }
+  voiceRecorder.onerror = () => {
+    voiceCancelled = true;
+    stopVoiceUi();
+    status("Recording was interrupted. Check your microphone.", true);
+  };
   voiceRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) voiceChunks.push(e.data); };
   voiceRecorder.onstop = async () => {
-    const wasCancelled = voiceCancelled;
+    const wasCancelled = voiceCancelled || state.loadId !== originalLoad || state.selected !== originalChat;
     const blob = new Blob(voiceChunks, { type: voiceRecorder?.mimeType || "audio/webm" });
     stopVoiceUi();
+    voiceChunks = [];
     if (wasCancelled || blob.size < 256) {
       if (!wasCancelled) status("Empty recording discarded.");
       return;
@@ -7851,26 +7910,17 @@ async function startVoiceRecording(voiceChat = false) {
       const fd = new FormData();
       fd.append("file", blob, "recording.webm");
       const lang = $("pref-language")?.value || "auto";
-      const res = await fetch(`/api/voice/transcribe?language=${encodeURIComponent(lang)}`, { method: "POST", body: fd, signal: transcription.signal }).then(r => r.json());
+      const res = await api(`/api/voice/transcribe?language=${encodeURIComponent(lang)}`, {method:"POST", body:fd, signal:transcription.signal});
       if (voiceCancelled) return;
       $("voice-bar").hidden = true;
       if (res.ok && res.text) {
         if (state.selected !== originalChat || state.loadId !== originalLoad) return;
-        if (voiceChat && !input.value.trim() && !attachment && !state.busy) {
+        if (voiceChat && !input.value.trim() && !attachment && !state.attachedResources.length && !state.busy && state.online && !state.modelLoading && state.chatModels.length) {
           const before = messages.querySelectorAll(".message.assistant").length;
           await runGeneration(res.text.trim(), false);
           if (!state.lastOutcome && !state.busy && originalLoad === state.loadId && messages.querySelectorAll(".message.assistant").length > before) {
-            const spoken = stripWritingArtifactFences([...messages.querySelectorAll(".message.assistant")].pop()?._responseSource || "");
-            if (spoken) {
-              const utterance = new SpeechSynthesisUtterance(spoken.slice(0, 3500));
-              utterance.lang = res.language === "ta" ? "ta-IN" : "en-US";
-              const voice = speechSynthesis.getVoices().find(v => v.localService && v.lang.startsWith(utterance.lang.slice(0, 2)));
-              if (voice) {
-                utterance.voice = voice;
-                speechSynthesis.speak(utterance);
-              } else {
-                messages.querySelector(".message.assistant:last-of-type [title='Read aloud']")?.click();
-              }
+            if (!voiceCancelled && !messages.querySelector(".message.assistant:last-of-type .msg-incomplete-note")) {
+              [...messages.querySelectorAll(".message.assistant")].pop()?._readAloud?.();
             }
           }
           return;
@@ -7897,11 +7947,24 @@ async function startVoiceRecording(voiceChat = false) {
   catch { stopVoiceUi(); status("Recording could not start.", true); }
 }
 
+function cancelAudioSession() {
+  stopPlayback();
+  voiceCancelled = true;
+  transcription?.abort();
+  if (voiceRecorder) {
+    voiceRecorder.onstop = voiceRecorder.ondataavailable = voiceRecorder.onerror = null;
+    if (voiceRecorder.state !== "inactive") voiceRecorder.stop();
+  }
+  voiceChunks = [];
+  stopVoiceUi();
+}
+window.addEventListener("pagehide", cancelAudioSession);
+
 $("mic-btn")?.addEventListener("click", () => startVoiceRecording(false));
 $("voice-entry")?.addEventListener("click", () => startVoiceRecording(true));
-if (navigator.mediaDevices?.getUserMedia && window.MediaRecorder && window.speechSynthesis && window.SpeechSynthesisUtterance) {
+if (navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
   api("/api/voice/status").then(info => {
-    state.voiceAvailable = Boolean(info.stt_available && (info.tts_available || speechSynthesis.getVoices().some(v => v.localService)));
+    state.voiceAvailable = Boolean(info.stt_available && (info.tts_available || window.speechSynthesis?.getVoices().some(v => v.localService)));
     updateControls();
   }).catch(() => {});
 }
