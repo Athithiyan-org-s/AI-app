@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import csv
 import importlib.util
 import json
@@ -47,7 +48,7 @@ from .response_quality import (
     adapt_delivery,
     build_system_prompt,
     is_incomplete_prompt,
-    merge_continuation_text,
+    ContinuationPrefix,
     needs_bounded_continuation,
     postprocess_response,
     validate_response_quality,
@@ -279,6 +280,9 @@ class ChatMessageReq(BaseModel):
 
 
 class RetryReq(BaseModel):
+    branch_id: str | None = None
+    version_index: int | None = None
+    source_generation_id: str | None = None
     chat_id: str
     message_id: int | None = None
     project_id: str | None = None
@@ -446,6 +450,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "version": "3.0.0",
         "generation_contract": 2,
+        "targeted_continuation": True,
         "ollama_required": False,
         "supabase_required": False,
         "docker_required": False,
@@ -1067,7 +1072,6 @@ def chat_stream(req: ChatMessageReq):
         parent_id = active_msgs[-1].id if active_msgs else None
         meta_obj = {"attachments": saved_attachments} if saved_attachments else {}
         if req.idempotency_key:
-            import hashlib
             submission = hashlib.sha256(req.idempotency_key.encode()).hexdigest()
             if any(m.role == "user" and submission in (m.metadata_json or "") for m in chat.messages):
                 raise HTTPException(409, "This message has already been submitted. Refresh to view its response.")
@@ -1129,6 +1133,8 @@ def retry_stream(req: RetryReq):
                     target_idx = i
                     break
 
+        if req.message_id is not None and target_idx is None:
+            raise HTTPException(409, "Response changed. Refresh this conversation.")
         target_msg_id = active_msgs[target_idx].id if target_idx is not None else None
         branch_id = (getattr(active_msgs[target_idx], "branch_id", None) or "main") if target_idx is not None else (getattr(active_msgs[-1], "branch_id", None) or "main")
 
@@ -1163,20 +1169,24 @@ def retry_stream(req: RetryReq):
     )
 
 
+def _continuation_target(active_msgs, req):
+    for idx, msg in enumerate(active_msgs):
+        if msg.id != req.message_id or msg.role != "assistant":
+            continue
+        if (req.branch_id != (msg.branch_id or "main") or
+                req.version_index != (msg.selected_version or 0) or
+                req.source_generation_id != (msg.generation_id or "")):
+            break
+        return idx, msg
+    raise HTTPException(409, "Response changed. Refresh before continuing.")
+
+
 @app.post("/api/continue")
 def continue_stream(req: RetryReq):
     with db.session() as sess:
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
-        target_msg = None
-        target_idx = None
-        for i in range(len(active_msgs) - 1, -1, -1):
-            if active_msgs[i].role == "assistant":
-                target_msg = active_msgs[i]
-                target_idx = i
-                break
-        if not target_msg:
-            raise HTTPException(status_code=400, detail="No assistant response to continue")
+        target_idx, target_msg = _continuation_target(active_msgs, req)
         partial = _serialize_message(target_msg)["content"]
         context_msgs = active_msgs[:target_idx]
         user_prompt = ""
@@ -1242,6 +1252,7 @@ def _build_generation_response(
 
     def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
         enriched_stats = dict(stats_obj or {})
+        enriched_stats["request_id"] = req_id
         if content and "structured_response" not in enriched_stats:
             rid = str(enriched_stats.get("request_id") or uuid.uuid4().hex[:12])
             enriched_stats["structured_response"] = parse_response_blocks(content, response_id=rid).model_dump()
@@ -1252,7 +1263,7 @@ def _build_generation_response(
         if mode == "retry" and target_message_id is not None:
             res_info = _append_message_version(chat_id, target_message_id, content, model_name, enriched_stats)
         elif mode == "continue" and target_message_id is not None:
-            res_info = _update_message_version(chat_id, target_message_id, content, model_name, enriched_stats)
+            res_info = _update_message_version(chat_id, target_message_id, content, model_name, enriched_stats, req, continue_base)
         elif durable_msg_id is not None:
             res_info = _checkpoint_assistant_message(
                 durable_msg_id,
@@ -1636,6 +1647,7 @@ def _build_generation_response(
         try:
             # Streaming helper that emits live deltas while filtering <think> tags
             parts: list[str] = []
+            prefix = ContinuationPrefix(continue_base)
             think_filter = StreamingThinkFilter()
             emitted_generating = False
             last_checkpoint_ts = time.monotonic()
@@ -1668,7 +1680,7 @@ def _build_generation_response(
                 request_id=req_id,
             ):
                 if ev["type"] == "delta":
-                    clean_delta = think_filter.feed(ev["text"])
+                    clean_delta = prefix.feed(think_filter.feed(ev["text"]))
                     if clean_delta:
                         if not emitted_generating and not buffer_strict_json:
                             emitted_generating = True
@@ -1703,7 +1715,7 @@ def _build_generation_response(
                     stream_error = True
                     failure_event = ev
 
-            tail_rem = think_filter.flush()
+            tail_rem = prefix.feed(think_filter.flush(), final=True)
             if tail_rem and not user_cancelled and not stream_error:
                 parts.append(tail_rem)
                 if not buffer_strict_json:
@@ -1732,8 +1744,9 @@ def _build_generation_response(
                         },
                     ]
                     cont_filter = StreamingThinkFilter()
-                    cont_raw_parts: list[str] = []
-                    cont_emitted_len = 0
+                    overlap = ContinuationPrefix(full)
+                    before_step = dict(last_stats)
+                    start_count = len(parts)
                     for ev in engine.stream_chat(
                         cont_messages,
                         max_tokens=min(response_budget, continuation_room),
@@ -1745,16 +1758,11 @@ def _build_generation_response(
                         request_id=req_id,
                     ):
                         if ev["type"] == "delta":
-                            clean_c = cont_filter.feed(ev["text"])
+                            clean_c = overlap.feed(cont_filter.feed(ev["text"]))
                             if clean_c:
-                                cont_raw_parts.append(clean_c)
-                                merged_now, _ = merge_continuation_text(full, "".join(cont_raw_parts))
-                                new_slice = merged_now[len(full) + cont_emitted_len:]
-                                if new_slice:
-                                    parts.append(new_slice)
-                                    cont_emitted_len += len(new_slice)
-                                    if not buffer_strict_json:
-                                        yield emit({"type": "delta", "text": new_slice})
+                                parts.append(clean_c)
+                                if not buffer_strict_json:
+                                    yield emit({"type": "delta", "text": clean_c})
                         elif ev["type"] == "stats":
                             last_stats = ev["stats"]
                         elif ev["type"] == "cancelled":
@@ -1762,14 +1770,15 @@ def _build_generation_response(
                         elif ev["type"] == "error":
                             stream_error = True
                             failure_event = ev
-                    tail_c = cont_filter.flush()
+                    tail_c = overlap.feed(cont_filter.flush(), final=True)
                     if tail_c and not user_cancelled and not stream_error:
-                        cont_raw_parts.append(tail_c)
-                    merged_final, _ = merge_continuation_text(full, "".join(cont_raw_parts))
-                    rem_slice = merged_final[len(full) + cont_emitted_len:]
-                    if rem_slice and not buffer_strict_json and not user_cancelled and not stream_error:
-                        yield emit({"type": "delta", "text": rem_slice})
-                    full = merged_final
+                        parts.append(tail_c)
+                        if not buffer_strict_json:
+                            yield emit({"type": "delta", "text": tail_c})
+                    if len(parts) == start_count:
+                        last_stats = before_step
+                        break
+                    full = "".join(parts)
 
                 # Quality validation with at most 1 corrective retry on clear recoverable failures
                 if not stream_error and not user_cancelled and mode != "continue":
@@ -1781,9 +1790,10 @@ def _build_generation_response(
                         intents=route.intents,
                     )
                     repair_room = 0
-                    if not q_res["ok"] and q_res["retryable"]:
+                    if (buffer_strict_json or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
                     if repair_room >= min(response_budget, max(256, len(full) // 3)):
+                        original_stats = dict(last_stats)
                         retry_count = 1
                         # llm_messages is already role-validated; repair preserves alternation
                         repair_messages = llm_messages + [
@@ -1822,14 +1832,23 @@ def _build_generation_response(
                         candidate = "".join(retry_parts).strip()
                         if candidate and not user_cancelled and not stream_error:
                             quality = validate_response_quality(prompt, candidate, constraints=route.constraints, intents=route.intents, allowed_context_text=allowed_context_text)
-                            if quality["ok"] or len(quality["issues"]) < len(q_res["issues"]):
+                            if last_stats.get("finish_reason") != "length" and (quality["ok"] or len(quality["issues"]) < len(q_res["issues"])):
                                 full = candidate
+                            else:
+                                last_stats = original_stats
+                        else:
+                            last_stats = original_stats
 
                 if not stream_error and not user_cancelled:
-                    pre_post = "".join(parts) if retry_count else full
-                    full = postprocess_response(prompt, full, constraints=route.constraints)
-                    if mode == "continue" and continue_base:
-                        full, _ = merge_continuation_text(continue_base, full)
+                    if continue_base and not full.strip():
+                        yield emit({"type":"error", "message":"No new continuation was generated."})
+                        return
+                    pre_post = continue_base + "".join(parts)
+                    full = continue_base + full
+                    if last_stats.get("finish_reason") != "length":
+                        full = postprocess_response(prompt, full, constraints=route.constraints)
+                    if buffer_strict_json and continue_base:
+                        yield emit({"type": "reset"})
                     if buffer_strict_json and full:
                         yield emit({"type": "delta", "text": full})
                     elif not buffer_strict_json and full != pre_post:
@@ -1913,6 +1932,12 @@ def _build_generation_response(
             failure_event = {"type": "error", "message": friendly, "code": code}
         finally:
             if not completed_cleanly:
+                if mode == "continue" and parts:
+                    added = "".join(parts)
+                    partial = continue_base + added
+                    if added.strip():
+                        reason = "cancelled" if user_cancelled or engine.cancelled(req_id) else "interrupted"
+                        _save_final(partial, engine.telemetry.active_model, {reason: True, "finish_reason": reason})
                 if durable_msg_id is not None and not getattr(req, "temporary", False):
                     try:
                         partial_on_exit = "".join(parts).strip()
@@ -1939,7 +1964,7 @@ def _build_generation_response(
         # durable checkpoint and never submits another inference request.
         import queue
         events = queue.SimpleQueue()
-        if not generation_state.begin(req_id, chat_id):
+        if not generation_state.begin(req_id, chat_id, target_message_id, continue_base, getattr(req, 'idempotency_key', None)):
             yield json.dumps({"type": "error", "code": "busy", "message": "Another response is active."}) + "\n"
             return
 
@@ -1990,8 +2015,12 @@ def _build_generation_response(
                 events.put(terminal)
 
         threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+        sequence = 0
         while True:
             event = events.get()
+            event.update(request_id=req_id, chat_id=chat_id, target_message_id=target_message_id,
+                         branch_id=branch_id, sequence=sequence)
+            sequence += 1
             yield json.dumps(event, ensure_ascii=False) + "\n"
             if event["type"] in ("error", "done", "cancelled"):
                 return
@@ -2164,11 +2193,16 @@ def _update_message_version(
     content: str,
     model: str,
     meta: dict[str, Any],
+    req: RetryReq,
+    base: str,
 ) -> dict[str, Any]:
     with db.session() as sess:
-        m = sess.get(Message, message_id)
-        if not m or m.chat_id != chat_id:
-            return _persist_assistant(chat_id, content, model, meta)
+        m = sess.query(Message).filter_by(id=message_id, chat_id=chat_id).with_for_update().one_or_none()
+        chat = _require_user_chat(sess, chat_id)
+        active, _ = _resolve_active_branch_messages(list(chat.messages))
+        _, target = _continuation_target(active, req)
+        if target is not m or _serialize_message(m)["content"] != base:
+            raise HTTPException(409, "The original response changed during continuation.")
         versions = _parse_versions(m)
         sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1))
         versions[sel]["content"] = content
@@ -2179,6 +2213,8 @@ def _update_message_version(
         m.model = model
         m.metadata_json = json.dumps(meta, ensure_ascii=False)
         _finalize_version(m, meta)
+        if m.finish_reason in ("cancelled", "interrupted"):
+            m.generation_status = m.finish_reason
         vcount = len(versions)
         msg_id = m.id
     _index_saved_answer(msg_id, chat_id, content)
@@ -2202,6 +2238,8 @@ class GenerationState:
         self.request_id = None
         self.chat_id = None
         self._lock = threading.Lock()
+        self._target = None
+        self._recent = {}
         self._preview = []
         self._revision = 0
         self._phase = "preparing"
@@ -2230,11 +2268,21 @@ class GenerationState:
             start = offset if self._revision == revision else 0
             return self._revision, len(self._preview), "".join(self._preview[start:]), self._phase
 
-    def begin(self, request_id: str, chat_id: str) -> bool:
+    def begin(self, request_id: str, chat_id: str, target=None, base='', key=None) -> bool:
         with self._lock:
             if self.request_id or self.state not in ("idle", "completed", "cancelled", "failed"):
                 return False
+            if key:
+                signature = (chat_id, hashlib.sha256(key.encode()).digest())
+                if signature in self._recent:
+                    return False
+                self._recent[signature] = True
+                if len(self._recent) > 512:
+                    self._recent.pop(next(iter(self._recent)))
+            self._target = target
             self._preview.clear()
+            if base:
+                self._preview.append(base)
             self._revision = 0
             self._phase = "preparing"
             self.state = "preparing"
@@ -2275,7 +2323,7 @@ class GenerationState:
         with self._lock:
             if conversation_id and self.chat_id and conversation_id != self.chat_id:
                 return {"state": "idle", "request_id": None, "chat_id": None, "other_active_chat_id": self.chat_id}
-            return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id}
+            return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id, "target_message_id": self._target if self.request_id else None}
 
 
 generation_state = GenerationState()
@@ -2327,11 +2375,8 @@ def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
     req_id = req.request_id if req else None
     conv_id = req.conversation_id if req else None
     st = generation_state.status()
-    if (req_id and req_id != st["request_id"]) or (conv_id and st["chat_id"] != conv_id):
+    if not req_id or not conv_id or req_id != st["request_id"] or st["chat_id"] != conv_id:
         return {"cancelled": False, "state": generation_state.status(conv_id)}
-    if not req_id and conv_id and st.get("chat_id") == conv_id:
-        req_id = st.get("request_id")
-    req_id = req_id or st.get("request_id")
     cancelled = bool(req_id and engine.cancel_active(req_id))
     if cancelled:
         generation_state.request_cancel(req_id)
@@ -2399,6 +2444,7 @@ def list_models() -> dict[str, Any]:
         "models": gguf_names,
         "chat_models": gguf_names,
         "temporary_text": True,
+        "targeted_continuation": True,
         "presentation_export": importlib.util.find_spec("pptx") is not None,
         "generation_contract": 2,
         "efforts": ["auto", *EFFORTS] if hf_manager.find_reasoning_gguf() else ["auto", "instant"],

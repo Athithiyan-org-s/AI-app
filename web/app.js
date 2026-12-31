@@ -111,38 +111,6 @@ function formatModelName(raw) {
   return raw;
 }
 
-function mergeContinuationText(base, addition) {
-  const head = String(base || "");
-  const tail = String(addition || "");
-  if (!head) return tail;
-  if (!tail) return head;
-  if (tail.startsWith(head)) return tail;
-  const maxOverlap = Math.min(head.length, tail.length, 480);
-  let overlapLen = 0;
-  for (let len = maxOverlap; len >= 16; len--) {
-    if (head.slice(-len) === tail.slice(0, len)) {
-      overlapLen = len;
-      break;
-    }
-  }
-  let cleanNext = overlapLen > 0 ? tail.slice(overlapLen) : tail;
-  const baseLines = head.trimEnd().split(/\r?\n/);
-  const lastBaseLine = baseLines[baseLines.length - 1]?.trim();
-  const nextLines = cleanNext.replace(/^\r?\n+/, "").split(/\r?\n/);
-  if (lastBaseLine && lastBaseLine.length >= 8 && nextLines[0]?.trim() === lastBaseLine) {
-    const rem = nextLines.slice(1).join("\n");
-    cleanNext = (rem && !/[\r\n]$/.test(head)) ? ("\n" + rem) : rem;
-  }
-  if (!cleanNext) return head;
-  const baseEndsNewline = /[\r\n]$/.test(head);
-  const baseEndsWordOrPunct = /[A-Za-z0-9\\})*_`|]$/.test(head);
-  const nextStartsSpaceOrNewline = /^[\s\r\n.,;:!?)]/.test(cleanNext);
-  if (!baseEndsNewline && baseEndsWordOrPunct && !nextStartsSpaceOrNewline && /^\s*[|#-]\s/.test(cleanNext)) {
-    return head + "\n" + cleanNext;
-  }
-  return head + cleanNext;
-}
-
 function describeIncompleteStats(stats) {
   if (!stats || typeof stats !== "object") return null;
   const term = String(stats.termination_reason || stats.error_code || "");
@@ -154,6 +122,7 @@ function describeIncompleteStats(stats) {
       label: "Reached the generation token limit before finishing. Click Continue response to complete the rest."
     };
   }
+  if (stats.cancelled) return {isIncomplete:true, canContinue:true, label:"Response stopped."};
   if (stats.interrupted || term === "stream_interrupted" || term === "stream_idle_timeout" || term === "edge_budget_exceeded" || term === "timeout" || term === "cold_start_timeout") {
     return {
       isIncomplete: true,
@@ -1825,7 +1794,7 @@ function playResponse(button, text) {
   void next();
 }
 
-function attachAssistantToolbar(entry, content, { canContinue = false, stats = null, incompleteNote = "", messageId = null, versions = null, selectedVersion = 0, createdAt = "" } = {}) {
+function attachAssistantToolbar(entry, content, { source = null, canContinue = false, stats = null, incompleteNote = "", messageId = null, versions = null, selectedVersion = 0, createdAt = "" } = {}) {
   entry.actions.replaceChildren();
   entry.article._responseSource = content;
   const sourceText = () => stripWritingArtifactFences(String(entry.article._responseSource || ""));
@@ -1841,8 +1810,11 @@ function attachAssistantToolbar(entry, content, { canContinue = false, stats = n
   const nav = buildVersionNav(versions, selectedVersion, messageId, "Response versions");
   if (nav) entry.actions.append(nav);
 
-  if (canContinue && String(content || "").trim()) {
-    entry.actions.append(makeActionBtn("Continue response", "Continue generating", () => runGeneration(null, "continue"), "action-btn retry retry-emphasis"));
+  if (canContinue && source?.id && String(content || "").trim()) {
+    entry.actions.append(makeActionBtn("Continue response", "Continue generating", () => {
+      if (!entry.article.isConnected) return;
+      runGeneration(null, { mode: "continue", targetMessageId: source.id, source });
+    }, "action-btn retry retry-emphasis"));
   }
 
   // 1. Copy (strip outer writing artifact wrapper delimiters while preserving nested code fences)
@@ -2016,8 +1988,11 @@ async function runInlineEditGeneration(messageId, editedContent) {
       handleAutoScroll();
     });
   };
+  let editRequestId, stoppingEdit = false;
   state.cancelCurrentGeneration = () => {
-    fetch("/api/chat/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversation_id: chatId }), keepalive: true }).catch(() => {});
+    stoppingEdit = true;
+    if (!editRequestId) return;
+    fetch("/api/chat/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversation_id: chatId, request_id: editRequestId }), keepalive: true }).catch(() => {});
     controller.abort();
   };
 
@@ -2051,7 +2026,10 @@ async function runInlineEditGeneration(messageId, editedContent) {
       () => { pending = ""; delete answer.text._tfBlockCache; },
       () => {},
       () => {},
-      () => {}
+      event => {
+        if (event.request_id) editRequestId = event.request_id;
+        if (stoppingEdit) state.cancelCurrentGeneration?.();
+      }
     );
     if (!completed) throw new Error("Edited response interrupted.");
     answer.thinking?.complete({ think: false });
@@ -2131,11 +2109,12 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         cancelled: Boolean(savedStats?.cancelled || message.generation_status === "cancelled")
       };
       const incompleteInfo = describeIncompleteStats(effectiveStats);
-      const isIncompleteLast = isLast && (interrupted || Boolean(incompleteInfo?.isIncomplete));
+      const incomplete = Boolean(incompleteInfo?.isIncomplete || (isLast && interrupted));
       attachAssistantToolbar(entry, message.content, {
-        canContinue: Boolean(isLast && isIncompleteLast && String(message.content || "").trim()),
+        source: message,
+        canContinue: incomplete,
         stats: effectiveStats,
-        incompleteNote: isIncompleteLast ? (incompleteInfo?.label || "Response was interrupted before finishing.") : "",
+        incompleteNote: incomplete ? (incompleteInfo?.label || "Response was interrupted before finishing.") : "",
         messageId: message.id,
         versions: message.versions,
         selectedVersion: message.selected_version || 0,
@@ -2539,7 +2518,7 @@ function detachRecovery() {
   recovery = null;
 }
 
-async function followReply(chatId, requestId) {
+async function followReply(chatId, requestId, targetId) {
   const controller = new AbortController();
   recovery = controller;
   const current = () => recovery === controller && state.selected === chatId;
@@ -2549,7 +2528,10 @@ async function followReply(chatId, requestId) {
     const response = await (window.workspaceFetch || fetch)(url, {signal: controller.signal, cache: "no-store"});
     if (!current() || !response.ok) return;
     const last = messages.querySelector("article.message:last-of-type");
-    let article = last?.classList.contains("assistant") ? last : null;
+    let article = targetId != null
+      ? messages.querySelector('.message.assistant[data-message-id="' + CSS.escape(String(targetId)) + '"]')
+      : last?.classList.contains("assistant") ? last : null;
+    if (targetId != null && !article) return;
     if (!article) {
       if (messages.lastElementChild?.classList.contains("msg-actions")) messages.lastElementChild.remove();
       article = addMessage("assistant", "", {render:false}).article;
@@ -2594,7 +2576,7 @@ async function syncBackendGenerationState() {
     if (owned !== state.controller || selected !== state.selected || state.temporaryChat) return;
     const active = st.request_id && st.chat_id && st.chat_id !== "temporary";
     if (owned) {
-      if (active && st.chat_id === selected && !recovery) void followReply(selected, st.request_id);
+      if (active && st.chat_id === selected && !recovery) void followReply(selected, st.request_id, st.target_message_id);
       return;
     }
     let changed = false;
@@ -2867,6 +2849,7 @@ async function loadModels() {
 
     state.presentationExport = data.presentation_export === true;
     state.contract = data.generation_contract || 1;
+    state.targetedContinuation = data.targeted_continuation === true;
     state.efforts = state.contract === 2 ? data.efforts || [] :
       (data.chat_models || data.models || []).some(name => /reasoning/i.test(name)) ? efforts : ["instant"];
     state.temporarySupported = data.temporary_text === true;
@@ -3019,16 +3002,28 @@ async function checkConnection() {
   }
 }
 
-async function readStream(response, onDelta, onStatus, onStats, onReset, onToolStatus, onArtifact, onJob) {
+async function readStream(response, onDelta, onStatus, onStats, onReset, onToolStatus, onArtifact, onJob, owner = {}) {
   if (!response.body) throw new Error("Streaming response is empty.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let done = false;
 
+  let sequence = -1;
+  let requestId = owner.requestId;
   const handle = line => {
     if (done || !line.trim()) return;
     const event = JSON.parse(line);
+    if (event.request_id && requestId && requestId !== event.request_id) throw new Error("Response request changed.");
+    if (event.request_id) requestId = event.request_id;
+    if (Number.isInteger(event.sequence)) {
+      if ((owner.chatId && owner.chatId !== event.chat_id) ||
+          (owner.targetId != null && owner.targetId !== event.target_message_id) ||
+          (owner.branch && owner.branch !== event.branch_id)) throw new Error("Response target changed.");
+      if (event.sequence <= sequence) return;
+      if (event.sequence !== sequence + 1) throw new TypeError("Missing response event.");
+      sequence = event.sequence;
+    }
     if (event.type === "delta") onDelta(event.text);
     else if (event.type === "job" || event.type === "meta") onJob?.(event);
     else if (event.type === "reset") onReset?.();
@@ -3119,9 +3114,13 @@ async function ensureSlotReadyBeforeRetry(maxWaitMs = 6000) {
 
 async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   const retryObj = (modeOrRetry && typeof modeOrRetry === "object") ? modeOrRetry : null;
-  const reqKind = modeOrRetry === "continue" ? "continue" : (retryObj?.mode === "retry" || modeOrRetry) ? "retry" : "chat";
+  const reqKind = retryObj?.mode === "continue" ? "continue" : (retryObj?.mode === "retry" || modeOrRetry) ? "retry" : "chat";
   const targetMessageId = retryObj?.targetMessageId ?? null;
   const retry = reqKind !== "chat";
+  if (reqKind === "continue" && (!targetMessageId || !state.targetedContinuation)) {
+    status("Update the local backend and refresh before continuing this response.", true);
+    return;
+  }
   if (state.controller || isCurrentChatGenerating() || !state.online || !state.chatModels.length || state.modelLoading || (retry && !state.selected)) return;
 
   // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
@@ -3172,7 +3171,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
   let pending = "";
   let continueBaseText = "";
-  let continueNewText = "";
   let stats = {};
   let failure = "";
   let failureCode = "";
@@ -3231,28 +3229,17 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       clearAttachment();
   state.attachedResources = [];
   renderResourceChips();
-    } else if (reqKind === "continue") {
-      const existingAssistantNodes = [...messages.querySelectorAll(".message.assistant")];
-      const lastAssistantNode = existingAssistantNodes[existingAssistantNodes.length - 1];
-      if (lastAssistantNode) {
-        const lastSavedChat = await api("/api/chats/" + state.selected).catch(() => null);
-        const lastSavedMsg = lastSavedChat?.messages?.[lastSavedChat.messages.length - 1];
-        continueBaseText = lastSavedMsg?.role === "assistant"
-          ? String(lastSavedMsg.content || "")
-          : "";
-        if (lastSavedMsg?.stats || lastSavedMsg?.metadata) {
-          stats = { ...(lastSavedMsg.stats || lastSavedMsg.metadata) };
-        }
-        lastAssistantNode.remove();
-        if (messages.lastElementChild?.classList.contains("msg-incomplete-note")) {
-          messages.lastElementChild.remove();
-        }
+    } else if (retry) {
+      if (reqKind === "continue") {
+        continueBaseText = String(retryObj.source.content || "");
+        pending = continueBaseText;
       }
-      pending = continueBaseText;
-    } else if (reqKind === "retry") {
       const targetNode = targetMessageId != null
         ? messages.querySelector(`.message.assistant[data-message-id="${CSS.escape(String(targetMessageId))}"]`)
         : [...messages.querySelectorAll(".message.assistant")].pop();
+      if (targetMessageId != null && (!targetNode || state.selected !== generationChatId || signal.aborted)) {
+        throw new Error("This response changed. Refresh the conversation.");
+      }
       if (targetNode) {
         const textEl = targetNode.querySelector(".message-text");
         const actionsEl = targetNode.querySelector(".msg-actions");
@@ -3270,7 +3257,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         thinkingPanel.element.dataset.active = "true";
         if (textEl) {
           targetNode.insertBefore(thinkingPanel.element, textEl);
-          textEl.replaceChildren();
+          if (reqKind !== "continue") textEl.replaceChildren();
           delete textEl._tfBlockCache;
         }
         if (actionsEl) actionsEl.replaceChildren();
@@ -3361,7 +3348,12 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
         else if (uploadedFile) payload.uploaded_file = uploadedFile;
-      } else if (reqType === "retry" && targetMessageId != null) {
+      } else if (targetMessageId != null) {
+        if (reqType === "continue") {
+          payload.branch_id = retryObj.source.branch_id || "main";
+          payload.version_index = retryObj.source.selected_version || 0;
+          payload.source_generation_id = retryObj.source.generation_id || "";
+        }
         payload.message_id = targetMessageId;
       }
       attempted = true;
@@ -3370,7 +3362,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const response = await (window.workspaceFetch || fetch)(endpoint, json("POST", payload, signal));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
-        const err = new Error(data.error || ("Request failed (" + response.status + ")"));
+        const err = new Error(data.error || data.detail || ("Request failed (" + response.status + ")"));
         err.code = data.code || "";
         throw err;
       }
@@ -3402,12 +3394,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             status("");
 
           }
-          if (reqType === "continue" && continueBaseText) {
-            continueNewText += delta;
-            pending = mergeContinuationText(continueBaseText, continueNewText);
-          } else {
-            pending += delta;
-          }
+          pending += delta;
           scheduleRender();
         },
         (_, phase, ev) => {
@@ -3420,6 +3407,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           stats = value || {};
         },
         () => {
+          continueBaseText = "";
           pending = "";
           delete answer.text._tfBlockCache;
         },
@@ -3456,7 +3444,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           }
           if (typeof jobEv.think === "boolean") currentThink = jobEv.think;
           if (jobEv.skipped_thinking) skippedThinking = true;
-        }
+        }, {chatId:payload.chat_id, targetId:targetMessageId, branch:payload.branch_id}
       );
     };
 
@@ -3481,7 +3469,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             received += delta;
             if (received.trim()) {
               answer.thinking?.update({phase:"streaming"});
-              pending = continueBaseText ? mergeContinuationText(continueBaseText, received) : received;
+              pending = received;
               scheduleRender();
             }
           }, (_, phase) => answer.thinking?.update({phase}), null, () => { received = ""; });
@@ -3612,7 +3600,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
         
         const saved = await api("/api/chats/" + generationChatId);
-        if (state.selected === generationChatId && pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
+        if (!retry && state.selected === generationChatId && pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
           if (stats && Object.keys(stats).length) {
             stats = { ...stats, model: stats.model || $("model").value };
           }
@@ -3626,8 +3614,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             incompleteNote: describeIncompleteStats({ ...(stats || {}), interrupted: true, termination_reason: failureCode || stats?.termination_reason })?.label || "Response was interrupted before finishing."
           });
         } else if (state.selected === generationChatId) {
-          if (saved.messages?.length && saved.messages[saved.messages.length - 1].role === "assistant") {
-            const lastMsg = saved.messages[saved.messages.length - 1];
+          const lastMsg = saved.messages?.find(m => m.role === "assistant" &&
+            (targetMessageId != null ? m.id === targetMessageId : activeRequestId && m.generation_id === activeRequestId));
+          if (lastMsg && lastMsg.generation_id === activeRequestId && activeRequestId) {
             if (streamedArtifacts.length && (!lastMsg.artifacts || !lastMsg.artifacts.length)) {
               lastMsg.artifacts = streamedArtifacts;
             }
@@ -3645,7 +3634,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               state.statsMap.set(key, mergedStats);
             }
             if (failure && activeRequestId && lastMsg.generation_id === activeRequestId &&
-                lastMsg.generation_status === "completed" && !stopRequestedByUser && !deletedDuringRun) {
+                ["completed", "truncated"].includes(lastMsg.generation_status) && !stopRequestedByUser && !deletedDuringRun) {
               // Backend already persisted the complete response; reconcile cleanly without false Retry/Connection interrupted
               failure = "";
               failureCode = "";
@@ -3656,7 +3645,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               state.interruptedReason = "";
             }
           }
-          showChat(saved, shouldPreserveScroll, Boolean(failure), {
+          showChat(saved, shouldPreserveScroll, !retry && Boolean(failure), {
             liveAnswer: answer,
             liveUser: streamCompleted && !retry ? userEntry : null, liveText: pending
           });
@@ -3849,7 +3838,8 @@ $("stop").addEventListener("click", () => {
   const targetChatId = state.selected;
   const activeGen = getSelectedGenState();
   if (activeGen?.state === "cancelling") return;
-  const targetReqId = activeGen?.requestId || state.activeRequestId || null;
+  const targetReqId = activeGen?.requestId || null;
+  if (!activeGen && state.generatingChatId !== targetChatId) return;
   if (activeGen) {
     setChatGenState(targetChatId, { state: "cancelling" });
     updateControls();
@@ -3857,10 +3847,10 @@ $("stop").addEventListener("click", () => {
   status("Stopping generation…", "warning");
   if (activeGen?.cancelFn) {
     activeGen.cancelFn();
-  } else if (state.cancelCurrentGeneration) {
+  } else if (!activeGen?.remote && state.generatingChatId === targetChatId && state.cancelCurrentGeneration) {
     state.cancelCurrentGeneration();
   } else {
-    state.controller?.abort();
+    if (!targetReqId) return;
     const cancelPayload = { request_id: targetReqId, conversation_id: targetChatId || null };
     (window.workspaceFetch || fetch)("/api/chat/cancel", {
       method: "POST",

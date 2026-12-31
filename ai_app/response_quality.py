@@ -300,6 +300,24 @@ def merge_continuation_text(base: str, addition: str) -> tuple[str, str]:
     return head + clean_next, clean_next
 
 
+class ContinuationPrefix:
+    """Hold only a possible echo until the overlap is decidable."""
+    def __init__(self, base: str):
+        self.base = base
+        self.pending = ""
+
+    def feed(self, chunk: str, final: bool = False) -> str:
+        if not self.base:
+            return chunk
+        self.pending += chunk
+        value = self.pending
+        if not final and (self.base.startswith(value) or value in self.base[-480:]):
+            return ""
+        _, suffix = merge_continuation_text(self.base, value)
+        self.base = self.pending = ""
+        return suffix
+
+
 def has_unclosed_code_fence(text: str) -> bool:
     """Return True if markdown triple-backtick fences are unbalanced."""
     return text.count("```") % 2 == 1

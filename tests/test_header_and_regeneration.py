@@ -252,9 +252,27 @@ def test_r21_to_r30_branching_persistence_continue_and_cleanup(client):
     # R28-R30: Continue endpoint & slot-status cleanup check
     with patch.object(api.engine, "is_running", return_value=True), \
          patch.object(api.engine, "stream_chat", side_effect=_fake_stream("continued part")):
-        r_cont = client.post("/api/continue", json={"chat_id": cid, "use_web_search": False})
+        source = restored_a1["messages"][1]
+        payload = {"chat_id": cid, "message_id": a1_id, "branch_id": source["branch_id"],
+                   "version_index": source["selected_version"], "source_generation_id": source["generation_id"],
+                   "use_web_search": False}
+        r_cont = client.post("/api/continue", json=payload)
         assert any(e["type"] == "done" for e in _parse_ndjson(r_cont))
 
+    continued = client.get(f"/api/chats/{cid}").json()["messages"]
+    assert continued[1]["content"].endswith("continued part")
+    assert continued[3]["content"] == "Answer B1"
+    assert client.post("/api/continue", json=payload).status_code == 409
+    payload["source_generation_id"] = continued[1]["generation_id"]
+    with patch.object(api.engine, "is_running", return_value=True), patch.object(
+        api.engine, "stream_chat", side_effect=_fake_stream(" additional text", cancel_after_one=True)
+    ):
+        stopped = _parse_ndjson(client.post("/api/continue", json=payload))
+    assert stopped[-1]["type"] == "cancelled"
+    after = client.get(f"/api/chats/{cid}").json()["messages"]
+    assert after[1]["content"].startswith(continued[1]["content"])
+    assert after[1]["generation_status"] == "cancelled"
+    assert after[3]["content"] == "Answer B1"
     slot = client.get("/api/slot-status").json()
     assert slot["busy"] is False
     assert slot["state"] in ("idle", "stopped", "ready")
@@ -289,3 +307,18 @@ def test_stream_terminal_and_durable_message(client, monkeypatch, terminal, expe
     if terminal == "done":
         assert assistant["id"] == events[-1]["message_id"]
         assert assistant["generation_id"] == events[-1]["request_id"]
+
+
+def test_split_overlap_and_duplicate_generation():
+    from ai_app.response_quality import ContinuationPrefix
+
+    prefix = ContinuationPrefix("Earlier text. This is the repeated part.")
+    assert prefix.feed("This is the") == ""
+    assert prefix.feed(" repeated part. Next") == " Next"
+    state = api.GenerationState()
+    assert state.begin("r1", "chat", 12, "Original", "key")
+    assert state.status()["target_message_id"] == 12
+    state.request_cancel("other")
+    assert state.status()["state"] == "preparing"
+    state.complete("r1")
+    assert not state.begin("r2", "chat", 12, "Original", "key")
