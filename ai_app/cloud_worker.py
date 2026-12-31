@@ -71,16 +71,7 @@ def extract(name,data):
 
 
 def ollama():
-    url=os.getenv("OLLAMA_BASE_URL","http://127.0.0.1:11434").rstrip("/")
-    parsed=parse.urlsplit(url)
-    host=parsed.hostname or ""
-    is_loopback=host=="localhost"
-    if not is_loopback:
-        try: is_loopback=ipaddress.ip_address(host).is_loopback
-        except ValueError: is_loopback=False
-    if parsed.scheme!="https" and not is_loopback:
-        raise ValueError("Ollama must listen on loopback or HTTPS")
-    return OllamaProvider(url,"",130)
+    raise RuntimeError("Legacy worker disabled by the local Hugging Face model policy.")
 
 
 def embedding(provider,text,model):
@@ -183,6 +174,10 @@ def run_job(db,job):
 
 
 def main():
+    raise SystemExit("Legacy hosted worker requires an approved Hugging Face transport.")
+
+
+def _legacy_main():
     db=Cloud()
     last=last_index=0
     while True:

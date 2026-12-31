@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig, CONFIG
+from .gguf_info import inspect_gguf
 
 
 @dataclass
@@ -82,6 +83,7 @@ class HuggingFaceManager:
     def list_inventory(self) -> list[dict[str, Any]]:
         meta = self._load_meta()
         items: list[dict[str, Any]] = []
+        roles = {self.approved(role): role for role in ("instruct", "reasoning", "vision", "diffusion")}
         scan_dirs = [
             ("ministral-instruct", self.category_dir("ministral-instruct")),
             ("ministral-reasoning", self.category_dir("ministral-reasoning")),
@@ -107,6 +109,8 @@ class HuggingFaceManager:
                 items.append({
                     "name": p.name,
                     "category": cat,
+                    "approved_role": roles.get(p),
+                    "gguf": inspect_gguf(p) if roles.get(p) in ("instruct", "reasoning") else None,
                     "path": str(p),
                     "size_bytes": size,
                     "size_mb": round(size / (1024 * 1024), 1),
@@ -119,48 +123,32 @@ class HuggingFaceManager:
                 })
         return sorted(items, key=lambda x: (x["category"], x["name"]))
 
-    def find_primary_instruct_gguf(self) -> Path | None:
-        d = self.category_dir("ministral-instruct")
-        preferred = d / self.config.default_instruct_file
-        if preferred.exists():
-            return preferred
-        ggufs = sorted(d.rglob("*.gguf"))
-        for g in ggufs:
-            if "mmproj" not in g.name.lower():
-                return g
+    def approved(self, role: str) -> Path | None:
+        cfg = self.config
+        folder, filename, repo = {
+            "instruct": ("ministral-instruct", cfg.default_instruct_file, cfg.default_instruct_repo),
+            "reasoning": ("ministral-reasoning", cfg.default_reasoning_file, cfg.default_reasoning_repo),
+            "vision": ("vision", cfg.default_mmproj_file, cfg.default_instruct_repo),
+            "diffusion": ("diffusion", "v1-5-pruned-emaonly.safetensors", cfg.default_sd_repo),
+        }[role]
+        path = self.category_dir(folder) / filename
+        meta = self._load_meta().get(str(path), {})
+        if (path.is_file() and path.resolve().is_relative_to(cfg.hf_root.resolve())
+                and meta.get("verified") is True and meta.get("repo_id") == repo):
+            return path
         return None
 
-    def find_mmproj_gguf(self) -> Path | None:
-        for cat in ("vision", "ministral-instruct"):
-            d = self.category_dir(cat)
-            for g in sorted(d.rglob("*mmproj*.gguf")):
-                return g
-        return None
+    def find_primary_instruct_gguf(self) -> Path | None:
+        return self.approved("instruct")
 
     def find_reasoning_gguf(self) -> Path | None:
-        d = self.category_dir("ministral-reasoning")
-        for g in sorted(d.rglob("*.gguf")):
-            if "mmproj" not in g.name.lower():
-                return g
-        q = self.category_dir("quantized")
-        for g in sorted(q.rglob("*Reasoning*.gguf")):
-            return g
-        return None
+        return self.approved("reasoning")
 
-    def find_merged_gguf(self) -> Path | None:
-        for cat in ("quantized", "merged"):
-            d = self.category_dir(cat)
-            for g in sorted(d.rglob("TFM-3B*.gguf")):
-                return g
-        return None
+    def find_mmproj_gguf(self) -> Path | None:
+        return self.approved("vision")
 
     def find_sd_model(self) -> Path | None:
-        d = self.category_dir("diffusion")
-        for ext in ("*.safetensors", "*.ckpt", "*.gguf"):
-            files = sorted(d.rglob(ext))
-            if files:
-                return files[0]
-        return None
+        return self.approved("diffusion")
 
     @staticmethod
     def compute_sha256(path: Path) -> str:

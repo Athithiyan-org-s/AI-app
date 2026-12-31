@@ -193,7 +193,8 @@ class AppConfig:
     default_instruct_repo: str = "unsloth/Ministral-3-3B-Instruct-2512-GGUF"
     default_instruct_file: str = "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
     default_mmproj_file: str = "mmproj-F16.gguf"
-    default_reasoning_repo: str = "mistralai/Ministral-3-3B-Reasoning-2512"
+    default_reasoning_repo: str = "unsloth/Ministral-3-3B-Reasoning-2512-GGUF"
+    default_reasoning_file: str = "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf"
     default_sd_repo: str = "stable-diffusion-v1-5/stable-diffusion-v1-5"
     default_embed_repo: str = "sentence-transformers/all-MiniLM-L6-v2"
     searxng_url: str = os.getenv("SEARXNG_URL", "")

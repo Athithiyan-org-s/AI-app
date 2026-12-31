@@ -19,12 +19,21 @@ class LocalVoiceEngine:
         self.config = config
         self.model_size = os.getenv("THINKFRAME_WHISPER_MODEL", model_size)
         self.download_root = self.config.hf_root / "voice"
+        if not os.getenv("THINKFRAME_WHISPER_MODEL") and self._cached("tiny") and not self._cached(model_size):
+            self.model_size = "tiny"
         self._model: Any = None
         self._lock = threading.Lock()
 
+    def _cached(self, size: str) -> bool:
+        if size not in {"tiny", "small"}:
+            return False
+        root = self.download_root / f"models--Systran--faster-whisper-{size}"
+        return any(p.is_file() for p in root.glob("snapshots/*/model.bin"))
+
     def is_stt_available(self) -> bool:
         import importlib.util
-        return importlib.util.find_spec("faster_whisper") is not None
+        return (self._cached(self.model_size)
+                and importlib.util.find_spec("faster_whisper") is not None)
 
     def _get_model(self) -> Any:
         if self._model is not None:
@@ -32,6 +41,8 @@ class LocalVoiceEngine:
         with self._lock:
             if self._model is not None:
                 return self._model
+            if not self.is_stt_available():
+                raise RuntimeError("Local speech recognition has not been configured.")
             from faster_whisper import WhisperModel
             self.download_root.mkdir(parents=True, exist_ok=True)
             # Run on CPU int8 so Ministral keeps full 4 GB RTX 3050 VRAM without unloading
@@ -41,6 +52,7 @@ class LocalVoiceEngine:
                 compute_type="int8",
                 cpu_threads=4,
                 download_root=str(self.download_root),
+                local_files_only=True,
             )
             return self._model
 
@@ -63,7 +75,7 @@ class LocalVoiceEngine:
         if not audio_bytes or len(audio_bytes) < 256:
             return {"ok": False, "error": "Empty or too-short audio recording.", "text": ""}
         if not self.is_stt_available():
-            return {"ok": False, "error": "Local faster-whisper engine is not installed.", "text": ""}
+            return {"ok": False, "error": "Local speech model or transcription engine unavailable.", "text": ""}
 
         suffix = Path(filename or "recording.webm").suffix or ".webm"
         tmp_path = None

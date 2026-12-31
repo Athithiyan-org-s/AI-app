@@ -89,7 +89,7 @@ export class Connector {
   private tail: Promise<void> = Promise.resolve();
   constructor(opts: {url?: string; fetcher?: Fetch; maxMs?: number} = {}) {
     this.origin = localOrigin(opts.url ?? 'http://127.0.0.1:11434');
-    this.fetcher = opts.fetcher ?? fetch;
+    this.fetcher = opts.fetcher ?? (async () => { throw new ConnectorError("model_policy", "Legacy worker transport disabled. Approved Hugging Face transport required."); });
     this.maxMs = opts.maxMs ?? 900_000;
     if (!Number.isInteger(this.maxMs) || this.maxMs < 1 || this.maxMs > 1_800_000) throw new Error('Invalid connector deadline.');
   }

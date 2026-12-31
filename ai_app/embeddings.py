@@ -50,7 +50,7 @@ class EmbeddingService:
         local_dir = CONFIG.hf_root / "embeddings" / "sentence-transformers__all-MiniLM-L6-v2"
         if local_dir.exists() and any(local_dir.iterdir()):
             return str(local_dir)
-        return os.getenv("THINKFRAME_EMBED_MODEL", DEFAULT_EMBED_MODEL_ID)
+        return CONFIG.default_embed_repo
 
     def _ensure_model(self) -> Any:
         if self._model is not None:
@@ -62,7 +62,7 @@ class EmbeddingService:
 
             src = self._resolve_model_source()
             # Always force CPU so 4 GB RTX 3050 VRAM stays dedicated to llama.cpp inference
-            model = SentenceTransformer(src, device="cpu", local_files_only=Path(src).exists())
+            model = SentenceTransformer(src, device="cpu", local_files_only=True, trust_remote_code=False)
             dim = model.get_sentence_embedding_dimension()
             if isinstance(dim, int) and dim > 0:
                 self._dim = dim

@@ -72,7 +72,7 @@ class LlamaCppEngine:
         self.telemetry.cpu_threads = max(4, min(hw.physical_cores or 8, 12))
 
     def is_running(self) -> bool:
-        if self.telemetry.status == "starting":
+        if self._proc is None or self._proc.poll() is not None or self.telemetry.status == "starting":
             return False
         try:
             r = httpx.get(f"{self.base_url}/health", timeout=1.5)
@@ -93,6 +93,25 @@ class LlamaCppEngine:
         kv_type: str = "q8_0",
     ) -> dict[str, Any]:
         with self._lock:
+            from .hf_manager import HuggingFaceManager
+            registry = HuggingFaceManager(self.config)
+            instruct = registry.find_primary_instruct_gguf()
+            if model_path not in (instruct, registry.find_reasoning_gguf()):
+                raise ValueError("Model is outside the approved local inventory.")
+            if mmproj_path and (model_path != instruct or mmproj_path != registry.find_mmproj_gguf()):
+                raise ValueError("Incompatible vision projector.")
+            from .gguf_info import inspect_gguf
+            info = inspect_gguf(model_path)
+            limit = info.get("context_limit")
+            if isinstance(limit, int) and limit > 0:
+                ctx_size = min(ctx_size, limit)
+            vocab = info.get("vocabulary_size")
+            for token in ("bos", "eos"):
+                index = info.get(f"tokenizer.ggml.{token}_token_id")
+                if vocab and index is not None and not 0 <= index < vocab:
+                    raise ValueError("Invalid special token metadata.")
+            if self.telemetry.status == "busy":
+                raise RuntimeError("Wait for active inference before switching models.")
             exe = self.config.llama_server_exe()
             if not exe or not exe.exists():
                 self.telemetry.status = "error"
@@ -179,6 +198,8 @@ class LlamaCppEngine:
                 try:
                     r = httpx.get(f"{self.base_url}/health", timeout=1.0)
                     if r.status_code == 200:
+                        from .context_manager import clear_token_cache
+                        clear_token_cache()
                         self.telemetry.status = "ready"
                         self.telemetry.load_time_ms = int((time.perf_counter() - t0) * 1000)
                         self.telemetry.last_error = ""
@@ -242,17 +263,21 @@ class LlamaCppEngine:
         stall_timeout_s: float = 25.0,
     ) -> Iterator[dict[str, Any]]:
         """Stream OpenAI-compatible chat completions with watchdog and real socket cancellation."""
-        self._cancel_event.clear()
         if not self.is_running():
             raise RuntimeError("Inference engine is not running.")
 
         req_id = request_id or f"req_{int(time.time() * 1000)}"
         with self._active_lock:
-            if req_id in self._cancelled_request_ids:
-                yield {"type": "cancelled"}
-                return
-            self._active_request_id = req_id
-            self._active_response = None
+            if self._active_request_id:
+                raise RuntimeError("Inference slot is busy.")
+            cancelled_before_start = req_id in self._cancelled_request_ids
+            if not cancelled_before_start:
+                self._cancel_event.clear()
+                self._active_request_id = req_id
+                self._active_response = None
+        if cancelled_before_start:
+            yield {"type": "cancelled"}
+            return
 
         self.telemetry.status = "busy"
         self.telemetry.active_request_id = req_id

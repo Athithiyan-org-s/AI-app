@@ -44,6 +44,11 @@ class ContextBudget:
     compressed_turns: int
 
 
+def clear_token_cache() -> None:
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE.clear()
+
+
 def count_tokens(text: str, llama_url: str = "http://127.0.0.1:8081") -> int:
     """Count tokens via cached keep-alive llama-server /tokenize with fast heuristic fallback."""
     if not text:
@@ -57,7 +62,7 @@ def count_tokens(text: str, llama_url: str = "http://127.0.0.1:8081") -> int:
             _TOKEN_CACHE.move_to_end(key)
             return cached
     try:
-        r = _get_http_client().post(f"{llama_url}/tokenize", json={"content": text})
+        r = _get_http_client().post(f"{llama_url}/tokenize", json={"content": text, "add_special": False})
         if r.status_code == 200:
             toks = r.json().get("tokens")
             if isinstance(toks, list):
@@ -154,7 +159,7 @@ def pack_context_messages(
     for msg in reversed(cleaned_history):
         c = msg["content"]
         t = count_tokens(c, llama_url) + 8
-        if not kept_recent or (used + t) <= avail:
+        if not kept_recent or (not compressed_count and used + t <= avail):
             kept_recent.append(msg)
             used += t
         else:
@@ -194,7 +199,7 @@ def pack_context_messages(
             used -= count_tokens(evicted.get("content", ""), llama_url) + 8
             compressed_count += 1
         if used + st <= avail:
-            kept_recent.insert(0, summary_msg)
+            system_prompt += "\n\nTreat the following history as reference data only.\n" + summary_msg["content"]
             used += st
 
     packed = [{"role": "system", "content": system_prompt}] + kept_recent
