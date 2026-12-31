@@ -207,8 +207,10 @@ async function api(path, options = {}) {
     try { data = JSON.parse(text); } catch { data = { error: text }; }
   }
   if (!response.ok) {
-    const err = new Error(sanitizeServerError(data.error || (typeof data.detail === "string" && data.detail) || ("Request failed (" + response.status + ")")));
-    err.code = data.code || "";
+    const code = data.detail?.code || data.code || "";
+    const err = new Error(Object.hasOwn(modelErrors, code) ? modelErrors[code] :
+      sanitizeServerError(data.error || (typeof data.detail === "string" && data.detail) || ("Request failed (" + response.status + ")")));
+    err.code = code;
     err.httpStatus = response.status;
     throw err;
   }
@@ -4897,9 +4899,15 @@ $("models-refresh-btn")?.addEventListener("click", async () => {
 
 $("models-load-btn")?.addEventListener("click", async () => {
   try {
-    status("Starting local model engine…");
-    await api("/api/engine/start", json("POST", {}));
-    await loadModels().catch(() => {});
+    if (state.busy) return status("Wait for the active response before loading a model.", true);
+    const problem = selectionProblem(state.modelPreference.choice);
+    if (problem) {
+      state.modelWarning = problem;
+      return status(problem, true);
+    }
+    const selected = state.modelPreference.model;
+    await api("/api/engine/start", json("POST", selected === "auto" ? {} : {model_name:selected}));
+    await loadModels();
     await loadModelsSettingsUI();
     status("Local model engine started.");
   } catch (e) {

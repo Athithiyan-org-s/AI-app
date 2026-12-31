@@ -1036,11 +1036,16 @@ def _selection_error(code, message, status=409):
     raise HTTPException(status, detail={"code": code, "message": message, "action": "select_model"})
 
 
+def _canonical_model(value):
+    raw = " ".join((value or "").replace("·", " ").casefold().split())
+    return next((name for name, aliases in _model_aliases().items()
+                 if raw in {alias.casefold() for alias in [name, *aliases]}), None)
+
+
 def _check_saved_effort(req):
     choice = req.thinking_effort or "auto"
     raw = (req.model or "").strip().casefold()
-    requested = next((name for name, aliases in _model_aliases().items()
-                      if raw in {alias.casefold() for alias in [name, *aliases]}), None)
+    requested = _canonical_model(raw)
     if raw and raw != "auto" and not requested:
         _selection_error("invalid_model", "Unknown saved model. Choose an installed model.", 422)
     if requested and choice == "auto":
@@ -2568,25 +2573,36 @@ def hf_download(req: HFDownloadReq) -> dict[str, Any]:
 
 @app.post("/api/engine/start")
 def engine_start(req: EngineStartReq) -> dict[str, Any]:
-    mpath: Path | None = Path(req.model_path) if req.model_path else None
-    if not mpath and req.model_name:
-        for item in hf_manager.list_inventory():
-            if item.get("name") == req.model_name and item.get("path"):
-                mpath = Path(item["path"])
-                break
-        if not mpath:
-            raise HTTPException(status_code=404, detail=f"Model not found: {req.model_name}")
-    if not mpath:
-        mpath = hf_manager.find_primary_instruct_gguf()
-    if not mpath:
-        raise HTTPException(status_code=404, detail="No GGUF model found.")
-    if mpath not in (hf_manager.find_primary_instruct_gguf(), hf_manager.find_reasoning_gguf()):
+    if generation_state.status().get("request_id"):
+        raise HTTPException(409, "Wait for the active response before loading a model.")
+    installed = {p.name: p for p in (hf_manager.find_primary_instruct_gguf(),
+                                     hf_manager.find_reasoning_gguf()) if p}
+    if req.model_path and Path(req.model_path) not in installed.values():
         raise HTTPException(403, "Select a registered Hugging Face model.")
+    if req.model_name and req.model_name.casefold() != "auto":
+        name = _canonical_model(req.model_name)
+        if not name:
+            _selection_error("invalid_model", "Unknown model. Select an installed model.", 422)
+        if req.model_path and Path(req.model_path).name != name:
+            _selection_error("model_effort_conflict", "Model name and path disagree.", 422)
+    elif req.model_path:
+        name = Path(req.model_path).name
+    elif engine.is_running() and engine.telemetry.active_model in installed:
+        name = engine.telemetry.active_model
+    else:
+        name = CONFIG.default_instruct_file
+    mpath = installed.get(name)
+    if not mpath:
+        _selection_error("model_unavailable", "Selected model is missing or unverified. Refresh models.")
     mmproj = Path(req.mmproj_path) if req.mmproj_path else None
-    if engine.telemetry.active_model == mpath.name and engine.is_running() and not req.mmproj_path and not (
-        req.model_fields_set & {"ctx_size", "n_gpu_layers", "flash_attn"}
-    ):
-        return {"reused": True, "telemetry": engine.telemetry.to_dict()}
+    if not mmproj and not req.model_fields_set.intersection({"ctx_size", "n_gpu_layers", "flash_attn"}):
+        reused = engine.telemetry.model_path == str(mpath) and engine.is_running()
+        try:
+            engine.ensure_resident(mpath, optimizer)
+        except Exception as exc:
+            logging.error("Settings could not load %s (%s)", name, type(exc).__name__)
+            _selection_error("model_initialization_failed", "Unable to start the installed model. Check memory and retry.", 503)
+        return {"reused": reused, "telemetry": engine.telemetry.to_dict()}
     return engine.start(
         mpath,
         mmproj_path=mmproj,

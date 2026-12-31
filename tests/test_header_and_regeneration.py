@@ -410,3 +410,11 @@ def test_saved_model_conflict_and_unknown_id_are_actionable(client):
     automatic = api.RetryReq(chat_id="a", model="auto")
     api._check_saved_effort(automatic)
     assert automatic.model == "auto" and not automatic.thinking_effort
+
+
+def test_settings_initializes_selected_reasoning_model_without_defaults(monkeypatch):
+    target = Path(api.CONFIG.default_reasoning_file)
+    monkeypatch.setattr(api.hf_manager, "find_reasoning_gguf", lambda: target)
+    with patch.object(api.engine, "ensure_resident") as acquire, patch.object(api.engine, "is_running", return_value=False):
+        api.engine_start(api.EngineStartReq(model_name="TFA 1.1 Thinking"))
+        acquire.assert_called_once_with(target, api.optimizer)
