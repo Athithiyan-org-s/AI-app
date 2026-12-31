@@ -28,7 +28,7 @@ from .task_planner import build_decomposition_guidance, decompose_prompt
 from .context_manager import count_tokens, pack_context_messages
 from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, MemoryItem, Message, MessageFeedback, Project, ProjectSource, Setting, utc_now
 from .dev_agent import AutonomousDevAgent
-from .documents import KnowledgeManager
+from .documents import KnowledgeManager, extract_text_from_file
 from .embeddings import EmbeddingService
 from .title_gen import TitleGenerationQueue
 from .github_integration import GitHubClient, disconnect_github, save_github_token_secure
@@ -1053,7 +1053,13 @@ def chat_stream(req: ChatMessageReq):
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
         parent_id = active_msgs[-1].id if active_msgs else None
-        meta_obj = {"attachments": saved_attachments} if saved_attachments else None
+        meta_obj = {"attachments": saved_attachments} if saved_attachments else {}
+        if req.idempotency_key:
+            import hashlib
+            submission = hashlib.sha256(req.idempotency_key.encode()).hexdigest()
+            if any(m.role == "user" and submission in (m.metadata_json or "") for m in chat.messages):
+                raise HTTPException(409, "This message has already been submitted. Refresh to view its response.")
+            meta_obj["submission"] = submission
         user_msg = Message(
             chat_id=req.chat_id,
             parent_id=parent_id,
@@ -2653,6 +2659,37 @@ def get_screenshot_file(filename: str):
 
 
 # --- Documents & Memory ---
+@app.post("/api/documents/extract")
+def extract_attachment(file: UploadFile = File(...)) -> dict[str, str]:
+    """Extract short composer attachments without adding them to project memory."""
+    import tempfile
+    import zipfile
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in (".pdf", ".docx", ".xls", ".xlsx"):
+        raise HTTPException(415, "Unsupported attachment format.")
+    raw = file.file.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(413, "Choose a document smaller than 8 MB.")
+    try:
+        with tempfile.TemporaryDirectory(dir=CONFIG.uploads_dir) as directory:
+            path = Path(directory) / ("document" + suffix)
+            path.write_bytes(raw)
+            if suffix in (".docx", ".xlsx"):
+                with zipfile.ZipFile(path) as archive:
+                    if sum(i.file_size for i in archive.infolist()) > 32 * 1024 * 1024:
+                        raise HTTPException(413, "The expanded document is too large.")
+            content = extract_text_from_file(path).strip()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Could not read this document. Try a text export.") from exc
+    if not content or content.startswith("[XLSX extraction failed:"):
+        raise HTTPException(422, "No readable text found. Try a text or CSV export.")
+    if len(content) > 11500:
+        raise HTTPException(413, "For longer documents, upload to the Library and attach the resource.")
+    return {"text": content}
+
+
 @app.post("/api/documents/upload")
 async def upload_document(file: UploadFile = File(...), project_id: str | None = None) -> dict[str, Any]:
     raw = await file.read()

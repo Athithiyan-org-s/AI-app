@@ -243,7 +243,7 @@
     btn.setAttribute("aria-live", "polite");
     btn.addEventListener("click", async () => {
       const copied = await copy(source);
-      btn.textContent = copied === false ? "Select code to copy" : "Copied";
+      btn.textContent = copied === true ? "Copied" : "Select code to copy";
       setTimeout(() => { btn.textContent = "Copy code"; }, 1800);
     });
     const langLabel = el("span", language || "text");
@@ -526,7 +526,7 @@
           if (!rawBody) continue;
           const firstIdx = code.findIndex(l => l.trim());
           const firstLine = firstIdx >= 0 ? code[firstIdx] : "";
-          let title = lang === "prompt" ? "Development Prompt" : "Writing Artifact";
+          let title = lang === "prompt" ? "Prompt" : "Draft";
           let displayBody = rawBody;
           if (/^#{1,3}\s+/.test(firstLine.trim())) {
             title = firstLine.trim().replace(/^#{1,3}\s+/, "").replace(/\*\*/g, "").trim().slice(0, 80) || title;
@@ -552,14 +552,34 @@
           editBtn.type = "button";
           editBtn.className = "action-btn";
           let lastSavedRaw = rawBody;
-          editBtn.addEventListener("click", () => {
+          const cancelBtn = el("button", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.className = "action-btn";
+          cancelBtn.hidden = true;
+          const closeEditor = () => {
+            editor.hidden = true;
+            bodyView.hidden = false;
+            editBtn.textContent = "Edit";
+            cancelBtn.hidden = true;
+            editBtn.focus();
+          };
+          cancelBtn.addEventListener("click", () => {
+            editor.value = lastSavedRaw;
+            closeEditor();
+          });
+          editor.addEventListener("keydown", event => {
+            if (event.key === "Escape" && !cancelBtn.disabled) cancelBtn.click();
+          });
+          editBtn.addEventListener("click", async () => {
             if (editor.hidden) {
+              cancelBtn.hidden = false;
               editor.hidden = false;
               bodyView.hidden = true;
               editBtn.textContent = "Save";
               editor.focus();
             } else {
-              const updatedRaw = editor.value;
+              const updatedRaw = editor.value.trim();
+              if (!updatedRaw) { editor.focus(); return; }
               const updatedLines = updatedRaw.split(/\r?\n/);
               const uFirstIdx = updatedLines.findIndex(l => l.trim());
               const uFirst = uFirstIdx >= 0 ? updatedLines[uFirstIdx] : "";
@@ -567,28 +587,31 @@
               let nextDisplay = updatedRaw;
               if (/^#{1,3}\s+/.test(uFirst.trim())) {
                 nextTitle = uFirst.trim().replace(/^#{1,3}\s+/, "").replace(/\*\*/g, "").trim().slice(0, 80) || title;
-                titleEl.textContent = nextTitle;
                 nextDisplay = updatedLines.slice(uFirstIdx + 1).join("\n").trim() || updatedRaw;
               }
-              title = nextTitle;
-              renderBlocks(bodyView, nextDisplay, copy);
-              editor.hidden = true;
-              bodyView.hidden = false;
-              editBtn.textContent = "Edit";
-              if (updatedRaw !== lastSavedRaw && typeof window !== "undefined" && typeof window.ThinkFrameArtifactSave === "function") {
-                const prevRaw = lastSavedRaw;
-                lastSavedRaw = updatedRaw;
-                window.ThinkFrameArtifactSave({ card, content: updatedRaw, title: nextTitle, originalContent: prevRaw });
+              if (updatedRaw !== lastSavedRaw) {
+                editBtn.disabled = cancelBtn.disabled = editor.readOnly = true;
+                try {
+                  const saved = await window.ThinkFrameArtifactSave?.({
+                    card, content: updatedRaw, title: nextTitle, originalContent: lastSavedRaw
+                  });
+                  if (!saved) return;
+                } finally {
+                  editBtn.disabled = cancelBtn.disabled = editor.readOnly = false;
+                }
               }
+              editor.value = lastSavedRaw = updatedRaw;
+              titleEl.textContent = title = nextTitle;
+              renderBlocks(bodyView, nextDisplay, copy);
+              closeEditor();
             }
           });
           const copyBtn = el("button", "Copy");
           copyBtn.type = "button";
           copyBtn.className = "action-btn";
-          copyBtn.addEventListener("click", () => {
-            const current = editor.value;
-            copy(current);
-            copyBtn.textContent = "Copied";
+          copyBtn.addEventListener("click", async () => {
+            const copied = await copy(editor.value);
+            copyBtn.textContent = copied === true ? "Copied" : "Select text to copy";
             setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
           });
           const dlBtn = el("button", "Download .md");
@@ -655,7 +678,7 @@
               setTimeout(() => { pdfBtn.textContent = "PDF"; }, 1500);
             }
           });
-          actions.append(editBtn, copyBtn, dlBtn, docxBtn, pdfBtn);
+          actions.append(editBtn, cancelBtn, copyBtn, dlBtn, docxBtn, pdfBtn);
           header.append(titleEl, actions);
           card.append(header, bodyView, editor);
           container.append(card);
@@ -797,6 +820,19 @@
     const stableCount = Math.max(0, blocks.length - 1);
     while (prefixMatch < stableCount && prefixMatch < cache.length && cache[prefixMatch].raw === blocks[prefixMatch] && cache[prefixMatch].stable) {
       prefixMatch++;
+    }
+    // Append simple paragraph tails in place, preserving selection and stable siblings.
+    if (prefixMatch === blocks.length - 1 && cache.length === blocks.length) {
+      const old = cache[prefixMatch].raw, next = blocks[prefixMatch];
+      const wrap = container.lastElementChild;
+      const p = wrap?.firstChild;
+      if (next.startsWith(old) && wrap?.childNodes.length === 1 && p?.tagName === "P" &&
+          p.childNodes.length === 1 && p.firstChild.nodeType === Node.TEXT_NODE &&
+          p.textContent === old && !/[\n\r*_`~<>#$|\[\]\\:&]/.test(next)) {
+        p.firstChild.appendData(next.slice(old.length));
+        cache[prefixMatch].raw = next;
+        return;
+      }
     }
     while (container.children.length > prefixMatch) {
       container.lastElementChild.remove();

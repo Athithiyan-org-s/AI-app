@@ -6692,3 +6692,27 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   .main.is-welcome { padding-bottom: 0; }
   #sidebar .side-primary-nav { overflow-y: auto; max-height: 42dvh; }
 }
+
+.response-wait {
+  display: flex; align-items: center; gap: 9px; min-height: 1.6em;
+  font-size: .92rem; line-height: 1.6; color: var(--muted);
+}
+.response-wait::before {
+  content: ""; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--text); animation: tf-wait 1.5s ease-in-out infinite;
+}
+@keyframes tf-wait { 50% { opacity: .45; transform: scale(.85); } }
+@media (prefers-reduced-motion: reduce) { .response-wait::before { animation: none; } }
+.message.assistant .message-text.is-streaming::after { content: none; }
+.message.assistant .msg-actions:empty { display: none; }
+.response-wait ~ .message-text:empty { display: none; }
+
+.tf-writing-actions, .tf-writing-header, .code-header { user-select: none; }
+
+.message-text.is-streaming .tf-writing-actions { display:none; }
+.tf-writing-header, .tf-writing-actions { flex-wrap: wrap; }
+.tf-writing-title { overflow-wrap: anywhere; min-width: 0; }
+.tf-writing-editor { width:100%; resize:vertical; min-height:12rem; }
+.tf-writing-actions button[hidden], .tf-writing-editor[hidden], .tf-writing-body[hidden] { display:none; }
+
+.message.assistant .response-wait::before { background-color: currentColor; }
