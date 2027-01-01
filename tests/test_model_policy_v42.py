@@ -45,11 +45,11 @@ def test_no_phantom_vram(tmp_path):
 def test_effort_and_coding_routes():
     hello=classify_request("hello")
     assert policy.choose(hello,"hello","auto")[0]==policy.INSTANT
-    for level,role in [("instant",policy.INSTANT),("medium",policy.GENERAL),
-                       ("high",policy.REASON),("extra_high",policy.DEEP)]:
+    for level,role in [("instant",policy.INSTANT),("medium",policy.REASON),
+                       ("high",policy.REASON),("extra_high",policy.REASON)]:
         assert policy.choose(hello,"hello",level)[0]==role
     prompt="Design a software architecture for this service with a worker queue."
-    assert policy.choose(classify_request(prompt),prompt,"auto")[0]==policy.CODER
+    assert policy.choose(classify_request(prompt),prompt,"auto")[0]==policy.REASON
 
 
 class Worker:
@@ -84,7 +84,7 @@ def test_never_join_attempts(tmp_path,monkeypatch,partial):
     worker=Worker(partial)
     manager=SimpleNamespace(config=configuration(tmp_path),
                             language_models=lambda:{k:k for k in policy.FALLBACKS})
-    run=policy.Execution(manager,worker,None,"r",policy.GENERAL,"structured",1024)
+    run=policy.Execution(manager,worker,None,"r",policy.INSTANT,"structured",1024)
     run.acquire()
     events=list(run.stream([{"role":"user","content":"request"}],max_tokens=100))
     assert [e["text"] for e in events if e["type"]=="delta"]==(["partial"] if partial else ["second"])
@@ -118,11 +118,11 @@ def test_inferred_entities_without_roster():
 
 def test_cancelled_load_never_selects_another_model(tmp_path,monkeypatch):
     monkeypatch.setattr(policy,"diagnostics",lambda cfg:None)
-    manager=SimpleNamespace(config=configuration(tmp_path),language_models=lambda:{policy.GENERAL:"model"})
+    manager=SimpleNamespace(config=configuration(tmp_path),language_models=lambda:{policy.INSTANT:"model"})
     engine=Worker()
     engine.stopped=True
     with pytest.raises(InterruptedError):
-        policy.Execution(manager,engine,None,"r",policy.GENERAL,"structured",1024).acquire()
+        policy.Execution(manager,engine,None,"r",policy.INSTANT,"structured",1024).acquire()
     assert not engine.calls
 
 
@@ -157,7 +157,7 @@ def test_hidden_section_recovery(tmp_path, monkeypatch):
     worker = Worker(True)
     manager = SimpleNamespace(config=configuration(tmp_path),
                               language_models=lambda: {k:k for k in policy.FALLBACKS})
-    run = policy.Execution(manager, worker, None, "r", policy.GENERAL, "structured", 1024)
+    run = policy.Execution(manager, worker, None, "r", policy.INSTANT, "structured", 1024)
     run.acquire()
     section = ""
     for event in run.stream([], section_buffered=True, max_tokens=100):
@@ -189,3 +189,10 @@ def test_small_gpu_profile_preserves_reserve(tmp_path):
         policy.admission(spec, resources(3100, 0), 9000)
     with pytest.raises(MemoryError):
         policy.admission(spec, resources(2600, 0), 3200)
+
+
+def test_only_ministral_can_be_admitted(monkeypatch):
+    assert set(policy.FALLBACKS) == {policy.INSTANT, policy.REASON}
+    assert all(set(v) <= set(policy.ACTIVE_FILES) for v in policy.FALLBACKS.values())
+    monkeypatch.setenv("THINKFRAME_ROUTE_GREETING", policy.CODER)
+    assert policy.choose(classify_request("hello"), "hello", "auto")[0] == policy.INSTANT

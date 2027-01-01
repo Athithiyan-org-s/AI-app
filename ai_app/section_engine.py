@@ -215,11 +215,7 @@ def section_preference(plan,requested):
         route=classify_request(body)
         preferred,_=policy.choose(route,body,"auto")
         choices.append(preferred)
-    if choices and all(x==policy.CODER for x in choices):
-        return policy.CODER
-    if choices and all(x in (policy.REASON,policy.DEEP) for x in choices):
-        return policy.DEEP if policy.DEEP in choices else policy.REASON
-    return policy.GENERAL
+    return policy.REASON if policy.REASON in choices else policy.INSTANT
 
 
 def run_sections(plan, engine, route, request_id, resources="", stats=None, execution=None, automatic=True):
@@ -307,7 +303,7 @@ def run_sections(plan, engine, route, request_id, resources="", stats=None, exec
             if execution and not execution.role:
                 yield progress("loading")
                 if languages and automatic:
-                    preferred = policy.GENERAL
+                    preferred = policy.INSTANT
                 try:
                     execution.acquire(preferred)
                 except RuntimeError:

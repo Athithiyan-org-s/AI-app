@@ -112,7 +112,16 @@ def stamp(path):
     return [stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino]
 
 
+# Retain legacy metadata for persisted preferences and offline inventory only.
+ACTIVE_FILES = {
+    INSTANT: "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    REASON: "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf",
+}
+
+
 def discovered(cfg,spec):
+    if spec.role in manifest(cfg) and ACTIVE_FILES.get(spec.role) != spec.filename:
+        return False
     path=spec.path(cfg)
     try:
         if not path.is_file() or path.resolve()!=cfg.hf_root.resolve()/"models"/spec.role/spec.filename:
@@ -242,8 +251,7 @@ def choose(route,prompt,requested,history=(),current=None):
     advanced=coding and (design or complexity>=3 or
         (complexity>=1 and re.search(r"(?i)\b(?:refactor|debug|race condition|multi.file|deadlock|architecture)\b",prompt)))
     if requested!="auto":
-        primary={"instant":INSTANT,"low":REASON,"medium":GENERAL,"high":REASON,"extra_high":DEEP}.get(requested,GENERAL)
-        reason="preference"
+        return (INSTANT if requested == "instant" else REASON), "preference"
     elif route.context_strategy=="greeting":
         primary,reason=INSTANT,"greeting"
     elif constraints.get("sectioned"):
@@ -258,16 +266,13 @@ def choose(route,prompt,requested,history=(),current=None):
         primary,reason=(DEEP if complexity>=2 else REASON),"analysis"
     else:
         primary,reason=(current if current in (GENERAL,INSTANT) and turns else INSTANT),"conversation"
-    override=os.getenv("THINKFRAME_ROUTE_"+reason.upper())
-    if override in (INSTANT,REASON,GENERAL,DEEP) or (override==CODER and advanced):
-        primary=override
-    return primary,reason
+    override = os.getenv("THINKFRAME_ROUTE_" + reason.upper())
+    if override in ACTIVE_FILES:
+        return override, reason
+    return (REASON if primary in (REASON, DEEP, CODER) else INSTANT), reason
 
 
-# Never promote a small request to the 30B worker as a recovery action.
-FALLBACKS={INSTANT:(GENERAL,REASON,DEEP),GENERAL:(INSTANT,REASON,DEEP),
-           DEEP:(REASON,GENERAL,INSTANT),REASON:(DEEP,GENERAL,INSTANT),
-           CODER:(GENERAL,REASON,INSTANT,DEEP)}
+FALLBACKS = {INSTANT: (REASON,), REASON: (INSTANT,)}
 
 
 def bounded(name,default,upper):
@@ -298,6 +303,8 @@ class Execution:
 
     def acquire(self,preferred=None):
         primary=preferred or self.primary
+        if primary not in ACTIVE_FILES:
+            raise RuntimeError("Unavailable model")
         inventory=self.manager.language_models()
         for role in (primary,*FALLBACKS[primary]):
             if self.engine.cancelled(self.request_id):
