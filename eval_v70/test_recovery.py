@@ -6,7 +6,7 @@ import pytest
 MODES = ("auto", "instant", "low", "medium", "high", "extra_high")
 
 
-@pytest.mark.parametrize("fault", ["stream_interrupted", "stalled", "length", "disconnect", "echo", "context"])
+@pytest.mark.parametrize("fault", ["stream_interrupted", "stalled", "length", "disconnect", "echo", "context", "cancel", "memory", "offline", "database"])
 @pytest.mark.parametrize("effort", MODES)
 def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     if os.getenv("THINKFRAME_TEST_MODE") != "1" or os.getenv("THINKFRAME_LLAMA_PORT", "8081") == "8081":
@@ -18,7 +18,27 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     monkeypatch.setattr(api.policy, "health", {})
     monkeypatch.setattr(api.policy, "failures", api.policy.deque())
     monkeypatch.setattr(api.policy, "diagnostics", lambda cfg: None)
-    monkeypatch.setattr(api.engine, "is_running", lambda: True)
+    resident = [True]
+    admissions = []
+    stops = []
+    def stop():
+        stops.append(True)
+        resident[0] = False
+
+    monkeypatch.setattr(api.engine, "_proc", object())
+    monkeypatch.setattr(api.engine, "stop", stop)
+    monkeypatch.setattr(api.engine, "is_running", lambda: resident[0])
+    if fault == "database":
+        from sqlalchemy.exc import InterfaceError
+        checkpoint = api._checkpoint_assistant_message
+        writes = []
+        def uncertain_commit(*args, **kwargs):
+            result = checkpoint(*args, **kwargs)
+            writes.append(args[0])
+            if len(writes)==1:
+                raise InterfaceError(None, None, Exception())
+            return result
+        monkeypatch.setattr(api, "_checkpoint_assistant_message", uncertain_commit)
     monkeypatch.setattr(api.engine.telemetry, "context_length", 4096)
     monkeypatch.setattr(api.engine.telemetry, "active_model", "test")
     monkeypatch.setattr(context_manager, "count_tokens", lambda text,*a,**kw: len(str(text))//3+1)
@@ -26,6 +46,8 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     monkeypatch.setattr(api, "_approved_choices", lambda: dict.fromkeys(MODES, api.CONFIG.default_reasoning_file))
 
     def acquire(run, preferred=None):
+        admissions.append(preferred or run.primary)
+        resident[0] = True
         run.role = run.primary
         return run.role
 
@@ -41,18 +63,27 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
             return
         yield {"type":"delta", "text":prefix if len(calls)==1 else prefix + ("" if fault=="echo" else suffix)}
         if len(calls)==1:
+            if fault == "cancel":
+                api.engine.cancel_active(opts["request_id"])
+                yield {"type":"cancelled"}
+                return
+            if fault == "memory":
+                raise MemoryError()
+            if fault == "offline":
+                resident[0] = False
+                raise ConnectionResetError()
             if fault == "disconnect":
                 raise ConnectionResetError("private fault")
             if fault == "length":
                 yield {"type":"stats", "stats":{"finish_reason":"length"}}
             else:
-                yield {"type":"error", "code":"stream_interrupted" if fault=="echo" else fault, "message":"private fault"}
+                yield {"type":"error", "code":"stream_interrupted" if fault in ("echo", "database") else fault, "message":"private fault"}
         else:
             yield {"type":"stats", "stats":{"finish_reason":"stop"}}
 
     monkeypatch.setattr(api.engine, "stream_chat", stream)
     chat = api.create_chat(api.ChatCreateReq(title="Recovery"))
-    prompt = "Explain how water evaporates in one sentence."
+    prompt = "Explain how water evaporates."
     req = api.ChatMessageReq(chat_id=chat["id"], message=prompt, thinking_effort=effort,
                              use_memory=False, use_web_search=False)
     response = api.chat_stream(req)
@@ -61,6 +92,17 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
         return [str(item) async for item in response.body_iterator]
 
     events = "".join(asyncio.run(collect()))
+    if fault == "cancel":
+        assert len(calls)==1
+        with db.session() as session:
+            row = session.query(api.Message).filter_by(chat_id=chat["id"],role="assistant").one()
+            assert row.generation_status=="cancelled", events
+        return
+    if fault in ("memory", "offline"):
+        assert len(admissions)==2 and admissions[0]==admissions[1]
+        assert len(stops)==int(fault=="memory")
+    if fault == "database":
+        assert len(writes)>=2 and len(set(writes))==1
     assert len(calls)==2, events
     assert calls[0][1] == calls[1][1]
     if fault == "context":
@@ -71,7 +113,7 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     with db.session() as session:
         rows = session.query(api.Message).filter_by(chat_id=chat["id"]).order_by(api.Message.id).all()
         if fault == "echo":
-            assert len(rows)==2 and rows[-1].generation_status != "completed", events
+            assert len(rows)==2 and rows[-1].generation_status == "interrupted" and rows[-1].content==prefix, events
             return
         assert [(m.role,m.content) for m in rows] == [("user",prompt),("assistant",prefix+suffix)], events
         assert rows[-1].generation_status == "completed"
