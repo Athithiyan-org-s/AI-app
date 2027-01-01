@@ -1,0 +1,39 @@
+{
+  "mission": "ThinkFrame AI V4.9 Autonomous Quality Improvement",
+  "app_url": "http://127.0.0.1:8000",
+  "browser_mode": "headed (headless=False)",
+  "approved_models": [
+    "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf",
+    "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "Qwen3-4B-Thinking-2507-Q4_K_M.gguf",
+    "Qwen3-Coder-30B-A3B-Instruct-UD-Q2_K_XL.gguf"
+  ],
+  "acceptance_gates": {
+    "critical_correctness_pct": 100.0,
+    "security_privacy_pct": 100.0,
+    "core_regression_pct": 100.0,
+    "instruction_following_pct": 98.0,
+    "context_understanding_pct": 95.0,
+    "realtime_grounding_pct": 95.0,
+    "professional_quality_pct": 90.0,
+    "general_quality_pct": 90.0,
+    "overall_quality_pct": 95.0,
+    "min_consecutive_unseen_rounds": 3
+  },
+  "rules": [
+    "No fixed question count, batch count, or time target.",
+    "Never emit GOAL_COMPLETE while any acceptance gate or failure_queue item remains unresolved.",
+    "Preserve approved Hugging Face models, llama.cpp CUDA inference, PostgreSQL/pgvector, and user data.",
+    "Maintain visible browser testing (headless=False) and automatic git commit/push for verified fixes."
+  ],
+  "deferred_final_optimization_phase": [
+    "ChatGPT-style thinking interface",
+    "Genuine processing and web search indicators",
+    "Faster asynchronous chat title generation",
+    "GPU-aware context and token allocation",
+    "Adaptive reasoning budgets",
+    "KV-cache and VRAM optimization",
+    "Streaming and overall UI responsiveness"
+  ]
+}

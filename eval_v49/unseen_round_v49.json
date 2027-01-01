@@ -1,0 +1,57 @@
+[
+  {
+    "id": "V49-01-dual-stock-amd-qcom",
+    "category": "realtime_finance_comparison",
+    "effort": "Auto",
+    "turns": [
+      {
+        "prompt": "What are the current stock prices of AMD and Qualcomm? Compare them in a short table with no code.",
+        "checks": {"require_table": true, "no_code": true, "stock_entities": ["AMD", "Qualcomm"], "must_contain_any": [["AMD"], ["Qualcomm", "QCOM"]]}
+      }
+    ]
+  },
+  {
+    "id": "V49-02-weather-madrid",
+    "category": "realtime_weather_time",
+    "effort": "Auto",
+    "turns": [
+      {
+        "prompt": "What's the current weather and local time in Madrid?",
+        "checks": {"weather_city": "Madrid", "must_contain_any": [["Madrid"]]}
+      }
+    ]
+  },
+  {
+    "id": "V49-03-math-work-rate",
+    "category": "logical_reasoning",
+    "effort": "Extra High",
+    "turns": [
+      {
+        "prompt": "If 4 servers process 1,200 requests in 6 minutes, how many requests can 6 servers process in 10 minutes at the same rate?",
+        "checks": {"must_contain_any": [["3,000", "3000"]]}
+      }
+    ]
+  },
+  {
+    "id": "V49-04-strict-json-dns",
+    "category": "strict_json",
+    "effort": "Auto",
+    "turns": [
+      {
+        "prompt": "Return ONLY valid JSON with keys 'protocol', 'default_port', and 'purpose' for DNS.",
+        "checks": {"only_json": true, "must_contain_any": [["DNS"], ["53"]]}
+      }
+    ]
+  },
+  {
+    "id": "V49-05-tamil-email",
+    "category": "multilingual_tamil",
+    "effort": "Auto",
+    "turns": [
+      {
+        "prompt": "குழு கூட்டத்தை நாளை காலை 10 மணிக்கு ஒத்திவைக்கிறோம் என்பதை தமிழில் 2 வாக்கியங்களில் எழுதுங்கள்.",
+        "checks": {"tamil_script": true, "must_contain_any": [["10"]]}
+      }
+    ]
+  }
+]
