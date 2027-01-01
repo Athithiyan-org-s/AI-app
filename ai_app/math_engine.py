@@ -105,6 +105,27 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
             out_str = str(int(pct)) if pct == int(pct) else f"{pct:.4f}".rstrip("0").rstrip(".")
             return {"ok": True, "result": f"{out_str}%", "exact": f"{out_str}%", "kind": "percentage_change"}
 
+    # 4. Reverse percentage: original price before a single discount/markup/tax/increase/decrease
+    pcts = re.findall(r"(\d+(?:\.\d+)?)\s*%", low)
+    if len(pcts) == 1 and re.search(r"\b(?:original\s+price|before\s+(?:the\s+)?(?:discount|tax|markup|increase|decrease|price\s+hike|raise))\b", low):
+        m_amt = re.search(r"(?:\$|rs\.?|inr|€|£)\s*(\d+(?:,\d{3})*(?:\.\d+)?)", low) or re.search(
+            r"\b(?:costs?|paid|for|is|to)\s+(\d+(?:,\d{3})*(?:\.\d+)?)\b", low
+        )
+        if m_amt:
+            r = Decimal(pcts[0]) / 100
+            amt = Decimal(m_amt.group(1).replace(",", ""))
+            is_discount = bool(re.search(r"\b(?:discount|off|reduction|markdown|decrease|decreased)\b", low))
+            factor = (1 - r) if is_discount else (1 + r)
+            if factor > 0:
+                orig = amt / factor
+                out_str = str(int(orig)) if orig == int(orig) else f"{orig:.2f}"
+                return {
+                    "ok": True,
+                    "result": out_str,
+                    "exact": f"original_price = {amt} / {factor} = {out_str}",
+                    "kind": "reverse_percentage",
+                }
+
     return None
 
 

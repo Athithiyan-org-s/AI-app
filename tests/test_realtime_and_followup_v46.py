@@ -59,6 +59,12 @@ def test_router_detects_stock_and_time_internet_needs():
     m3 = evaluate_math(p_disc)
     assert m3["ok"] is True and m3["result"] == "400"
 
+    p_inc = "A jacket's price increased by 25% to $150. What was the price before the increase?"
+    r4 = classify_request(p_inc)
+    assert r4.needs_math is True
+    m4 = evaluate_math(p_inc)
+    assert m4["ok"] is True and m4["result"] == "120"
+
 
 def test_citation_trailing_slash_normalized():
     res = validate_response_quality(

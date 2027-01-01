@@ -44,7 +44,8 @@ from .media_intent import media_intent
 
 _INTERNET_RE = re.compile(
     r"\b(?:latest|current|today|news|recent|2025|2026|2027|release\s+notes|official\s+docs|documentation\s+for|"
-    r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|temperature|forecast|price|"
+    r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|temperature|forecast|"
+    r"(?<!original\s)(?<!sale\s)(?<!selling\s)price|"
     r"stock(?:\s+price)?|share\s+price|market\s+cap|ticker|nasdaq|nyse|crypto|bitcoin|exchange\s+rate|"
     r"what\s+time\s+is\s+it|current\s+time|time\s+in|right\s+now|as\s+of\s+now|version\s+of)\b",
     re.IGNORECASE,
@@ -52,6 +53,8 @@ _INTERNET_RE = re.compile(
 _MATH_RE = re.compile(
     r"\b(?:calculate|compute|solve|equation|integral|derivative|matrix|eigen|probability|statistics|"
     r"standard\s+deviation|variance|factorial|square\s+root|prime|algebra|trigonometry|compound\s+interest|"
+    r"discount|markup|original\s+price|sale\s+price|percentage(?:\s+(?:increase|decrease|change|growth|off))?|"
+    r"increased\s+by|decreased\s+by|before\s+the\s+(?:increase|decrease)|"
     r"average\s+speed|area\s+of|perimeter\s+of|volume\s+of)\b"
     r"|\d+(?:\.\d+)?\s*(?:\*\*|[+\-*/^×÷]|%\s+of)\s*\d+|\b\d+!",
     re.IGNORECASE,
@@ -129,7 +132,7 @@ _DETAILED_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCISE_RE = re.compile(
-    r"\b(?:brief|briefly|short|concise|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number|surukkamaga|simple\s+ah)\b"
+    r"\b(?:brief|briefly|short|concise|quick|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number|surukkamaga|simple\s+ah)\b"
     r"|(?:சுருக்கமாக)",
     re.IGNORECASE,
 )
