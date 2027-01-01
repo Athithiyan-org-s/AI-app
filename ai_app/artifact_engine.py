@@ -883,6 +883,26 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
                 widths[c_idx - 1] = min(45, max(widths[c_idx - 1], len(str(val)) + 4))
         for c_idx, w in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(c_idx)].width = w
+        # Ensure spreadsheets with numeric columns always include live =SUM() formulas if the model emitted static totals
+        has_any_formula = any(
+            isinstance(ws.cell(r_i, c_i).value, str) and str(ws.cell(r_i, c_i).value).startswith("=")
+            for r_i in range(2, len(all_rows) + 1)
+            for c_i in range(1, len(headers) + 1)
+        )
+        if not has_any_formula and len(rows) >= 2:
+            last_data_row = len(all_rows)
+            first_col_val = str(ws.cell(last_data_row, 1).value or "").strip().lower()
+            target_row = last_data_row if first_col_val in ("total", "totals", "sum", "grand total") else last_data_row + 1
+            sum_end_row = target_row - 1
+            if sum_end_row >= 2:
+                ws.cell(target_row, 1).value = "Total"
+                ws.cell(target_row, 1).font = Font(name="Calibri", bold=True)
+                for c_idx in range(2, len(headers) + 1):
+                    if any(isinstance(ws.cell(r_i, c_idx).value, (int, float)) for r_i in range(2, sum_end_row + 1)):
+                        col_ltr = get_column_letter(c_idx)
+                        c_cell = ws.cell(target_row, c_idx)
+                        c_cell.value = f"=SUM({col_ltr}2:{col_ltr}{sum_end_row})"
+                        c_cell.font = Font(name="Calibri", bold=True)
         if sh.get("chart") and len(rows) >= 2 and len(headers) >= 2:
             chart = BarChart()
             chart.title = strip_markdown_syntax(str(spec.get("title") or ws.title))

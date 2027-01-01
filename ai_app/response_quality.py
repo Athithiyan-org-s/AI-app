@@ -1014,6 +1014,14 @@ def postprocess_response(
     out = _LOADING_ARTIFACT_RE.sub("", out).strip()
     if (constraints or {}).get("exact_words") and not constraints.get("required_headings"):
         out = counted_prose(out)
+    elif (constraints or {}).get("max_words") and not constraints.get("required_headings"):
+        mw = int(constraints["max_words"])
+        words = out.split()
+        if len(words) > mw > 0:
+            trimmed = " ".join(words[:mw]).rstrip(",;:-")
+            if trimmed and trimmed[-1] not in ".!?":
+                trimmed += "."
+            out = trimmed
     if not out:
         return out
 
