@@ -484,9 +484,4 @@ def make_server(config):
 
 
 if __name__ == "__main__":
-    with make_server(Config.from_env()) as app:
-        print(f"ThinkFrame AI: http://127.0.0.1:{app.server_port} ({app.config.provider})", flush=True)
-        try:
-            app.serve_forever()
-        except KeyboardInterrupt:
-            pass
+    raise SystemExit("Launch ThinkFrame with Start-Local.ps1 to use the approved local backend.")

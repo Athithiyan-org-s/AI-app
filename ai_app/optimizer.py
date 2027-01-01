@@ -36,7 +36,9 @@ class HybridOptimizer:
         if has_gpu:
             # With flash attention + q8_0 KV cache, 2.15GB Q4_K_M + 8192 ctx fits comfortably under 3.1GB VRAM
             ngl = 99 if model_size_mb <= max(2400, hw.gpu_vram_total_mb - 900) else 20
-            free_mb = hw.gpu_vram_free_mb or hw.gpu_vram_total_mb
+            free_mb = max(0, hw.gpu_vram_free_mb or 0)
+            if free_mb < model_size_mb + 450:
+                ngl = min(ngl, max(0, int(20 * (free_mb - 450) / max(1, model_size_mb))))
             ctx = 8192 if (hw.gpu_vram_total_mb >= 3800 and free_mb >= 2400) else 4096
             return {
                 "n_gpu_layers": ngl,

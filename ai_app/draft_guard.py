@@ -15,7 +15,7 @@ _CLAIM = re.compile(
     r"(?:achieved|increased|improved|decreased|reduced|generated|delivered|led|managed|grew|saved|earned|won|"
     r"graduated|worked|oversaw|spearheaded|implemented|boosted|hold|specialize|served|founded|completed)\b|"
     r"(?:my|our) (?:previous |prior |current )?(?:role|position|employer|experience) (?:at|with|as)\b|"
-    r"(?:years? of (?:professional )?experience|bachelor['’]?s|master['’]?s|ph\.?d|mba|certified|"
+    r"(?:years? of (?:professional )?experience|bachelor['’]?s|master['’]?s|ph\.?d|mba|certified|proficient in|skilled in|expertise in|certification in|licensed as|promoted to|"
     r"degree (?:in|from)|worked (?:at|for)|graduated from|employed (?:at|by)|my tenure at|experience at|former employer)\b)", re.I)
 
 
@@ -31,6 +31,7 @@ class DraftGuard:
     """Check complete sentences before sending or checkpointing any part of a claim."""
     def __init__(self, evidence):
         self.evidence = " ".join(evidence.casefold().split())
+        self.words = set(re.findall(r"[a-z]+",self.evidence))
         self.facts = {self.key(m[0]) for pattern in (_NUMBER, _DATE) for m in pattern.finditer(evidence)}
         self.pending = ""
         self.seen = set()
@@ -48,7 +49,7 @@ class DraftGuard:
         self.seen.add(line)
         if _CLAIM.search(sentence) and not re.search(r"\[(?:your |verified |insert |add )", sentence, re.I):
             terms = set(re.findall(r"[a-z]{4,}", line)) - {"have", "also", "successfully", "during", "which", "that", "with"}
-            if not terms or any(word not in self.evidence for word in terms):
+            if not terms or any(word not in self.words for word in terms):
                 return "[Add a verified achievement or qualification here.]"
         def replace(match):
             value = match[0]

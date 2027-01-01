@@ -19,3 +19,5 @@ python-multipart>=0.0.9
 sse-starlette>=2.1.0
 gitpython>=3.1.43
 ddgs>=6.0.0
+
+tzdata>=2024.1

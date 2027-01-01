@@ -82,7 +82,7 @@ class HardwareProfile:
         return asdict(self)
 
 
-def detect_hardware() -> HardwareProfile:
+def detect_hardware(*, memory_only=False) -> HardwareProfile:
     prof = HardwareProfile(
         os_name=platform.system(),
         os_version=platform.version(),
@@ -98,7 +98,8 @@ def detect_hardware() -> HardwareProfile:
         vm = psutil.virtual_memory()
         prof.ram_total_bytes = vm.total
         prof.ram_available_bytes = vm.available
-        prof.cpu_utilization_pct = psutil.cpu_percent(interval=0.05)
+        if not memory_only:
+            prof.cpu_utilization_pct = psutil.cpu_percent(interval=0.05)
     except ImportError:
         pass
 
@@ -108,11 +109,11 @@ def detect_hardware() -> HardwareProfile:
     except OSError:
         pass
 
-    if os.name == "nt":
+    if os.name == "nt" and not memory_only:
         try:
             out = subprocess.check_output(
                 ["wmic", "cpu", "get", "name"],
-                text=True, timeout=3, stderr=subprocess.DEVNULL,
+                text=True, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0), timeout=3, stderr=subprocess.DEVNULL,
             )
             lines = [ln.strip() for ln in out.splitlines() if ln.strip() and ln.strip().lower() != "name"]
             if lines:
@@ -127,7 +128,7 @@ def detect_hardware() -> HardwareProfile:
                 "--query-gpu=name,memory.total,memory.free,driver_version,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
-            text=True, timeout=3, stderr=subprocess.DEVNULL,
+            text=True, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0), timeout=3, stderr=subprocess.DEVNULL,
         )
         first = smi.strip().splitlines()[0] if smi.strip() else ""
         if first:
@@ -141,8 +142,11 @@ def detect_hardware() -> HardwareProfile:
     except Exception:
         pass
 
+    if memory_only:
+        return prof
+
     try:
-        smi_full = subprocess.check_output(["nvidia-smi"], text=True, timeout=3, stderr=subprocess.DEVNULL)
+        smi_full = subprocess.check_output(["nvidia-smi"], text=True, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0), timeout=3, stderr=subprocess.DEVNULL)
         for token in smi_full.split():
             if token == "CUDA" or token.startswith("12.") or token.startswith("13."):
                 pass
@@ -154,7 +158,7 @@ def detect_hardware() -> HardwareProfile:
         pass
 
     try:
-        node_out = subprocess.check_output(["node", "--version"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+        node_out = subprocess.check_output(["node", "--version"], text=True, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0), timeout=2, stderr=subprocess.DEVNULL)
         prof.node_version = node_out.strip()
     except Exception:
         pass

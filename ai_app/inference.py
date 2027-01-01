@@ -1,6 +1,8 @@
 """Native llama.cpp CUDA persistent inference engine with recovery & telemetry."""
 from __future__ import annotations
 
+from . import model_policy as policy
+
 import json
 from contextlib import nullcontext
 import os
@@ -67,7 +69,8 @@ class LlamaCppEngine:
         self._client = httpx.Client(timeout=httpx.Timeout(self.config.inference_timeout, connect=5),
                                     trust_env=False, limits=httpx.Limits(max_keepalive_connections=4))
         self._healthy_until = 0.0
-        self._failed_loads = {}
+        self._resident_stamp = None
+        self._resident_role = None
         self._active_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._cancelled_request_ids: set[str] = set()
@@ -94,43 +97,39 @@ class LlamaCppEngine:
         with self._active_lock:
             return request_id in self._cancelled_request_ids
 
-    def ensure_resident(self, path: Path, optimizer, request_id: str = "", projector=None):
-        """Serialize acquisition with warm-up. Reuse the actual allocation, including OOM fallback."""
+    def ensure_resident(self,path,optimizer,request_id="",projector=None,minimum=1024):
         with self.workload:
             if request_id and self.cancelled(request_id):
                 raise InterruptedError
-            compatible = self.telemetry.model_path == str(path) and (
-                not projector or self.telemetry.mmproj_path == str(projector))
-            if compatible:
-                # A busy health endpoint can time out while the process remains healthy.
-                for attempt in range(3):
-                    if request_id and self.cancelled(request_id):
-                        raise InterruptedError
+            same = self.telemetry.model_path==str(path) and (
+                not projector or self.telemetry.mmproj_path==str(projector))
+            if same and self._resident_stamp==policy.stamp(path) and self.telemetry.context_length>=minimum:
+                for _ in range(2):
                     if self.is_running():
                         return
-                    if self._proc is None or self._proc.poll() is not None:
+                    if self.cancelled(request_id):
+                        raise InterruptedError
+                    if not self._proc or self._proc.poll() is not None:
                         break
-                    if attempt < 2:
-                        time.sleep(0.15)
-            key = (path, projector)
-            if self._failed_loads.get(key, 0) > time.monotonic():
-                raise RuntimeError("Model cooling down after failed initialization")
-            previous = self.telemetry.to_dict() if self.is_running() else None
-            defaults = optimizer.recommend_defaults(model_size_mb=path.stat().st_size // (1024 * 1024))
+                    time.sleep(.15)
+            spec=next((s for s in policy.manifest(self.config).values() if path==s.path(self.config)),None)
+            if spec is None or policy.cooling(spec.role):
+                raise RuntimeError("Unavailable model")
+            while policy.failures and policy.failures[0]<time.monotonic()-300:
+                policy.failures.popleft()
+            if len(policy.failures)>=3:
+                raise RuntimeError("Inference recovery paused")
             try:
-                self.start(path, mmproj_path=projector, request_id=request_id,
-                           **{k: defaults[k] for k in ("ctx_size", "n_gpu_layers", "threads",
-                               "batch_size", "flash_attn", "kv_type") if k in defaults})
-                self._failed_loads.pop(key, None)
+                self.start(path,mmproj_path=projector,request_id=request_id,minimum=minimum)
             except InterruptedError:
                 raise
-            except Exception:
-                self._failed_loads[key] = time.monotonic() + 30
-                if previous and previous["model_path"] and not self.is_running():
-                    self.start(Path(previous["model_path"]), request_id=request_id,
-                               mmproj_path=Path(previous["mmproj_path"]) if previous["mmproj_path"] else None,
-                               ctx_size=previous["context_length"], n_gpu_layers=previous["gpu_layers_loaded"],
-                               flash_attn=previous["flash_attention"], kv_type=previous["kv_type"])
+            except Exception as exc:
+                if not isinstance(exc,MemoryError):
+                    policy.record(spec.role,"failed")
+                else:
+                    policy.record(spec.role,"discovered")
+                if self._proc and self.telemetry.status=="starting":
+                    self.stop()
                 raise
 
     def start(
@@ -146,6 +145,8 @@ class LlamaCppEngine:
         kv_type: str = "q8_0",
         request_id: str = "",
         deadline: float | None = None,
+        minimum: int = 1024,
+        cpu_retry: bool = False,
     ) -> dict[str, Any]:
         with self.workload, self._lock:
             if request_id and self.cancelled(request_id):
@@ -153,12 +154,16 @@ class LlamaCppEngine:
             from .hf_manager import HuggingFaceManager
             registry = HuggingFaceManager(self.config)
             instruct = registry.find_primary_instruct_gguf()
-            if model_path not in (instruct, registry.find_reasoning_gguf()):
+            approved=registry.language_models()
+            role=next((role for role,path in approved.items() if path==model_path),None)
+            if not role:
                 raise ValueError("Model is outside the approved local inventory.")
             if mmproj_path and (model_path != instruct or mmproj_path != registry.find_mmproj_gguf()):
                 raise ValueError("Incompatible vision projector.")
-            from .gguf_info import inspect_gguf
-            info = inspect_gguf(model_path)
+            spec=policy.manifest(self.config)[role]
+            if minimum>spec.context:
+                raise MemoryError("Request exceeds the practical context")
+            info=policy.verify(self.config,spec,lambda:self.cancelled(request_id))
             limit = info.get("context_limit")
             if isinstance(limit, int) and limit > 0:
                 ctx_size = min(ctx_size, limit)
@@ -187,12 +192,33 @@ class LlamaCppEngine:
                 and self.telemetry.mmproj_path == (str(mmproj_path) if mmproj_path else "")
                 and self.telemetry.context_length == ctx_size
                 and self.telemetry.kv_type == kv_type
+                and self._resident_stamp == policy.stamp(model_path)
+                and ctx_size>=minimum and not cpu_retry
             ):
                 return {"reused": True, "telemetry": self.telemetry.to_dict()}
 
             if request_id and self.cancelled(request_id):
                 raise InterruptedError
             self.stop()
+            hw=detect_hardware(memory_only=True)
+            commit=policy.commit_free()
+            cfg=policy.admission(spec,hw,commit,minimum,
+                  (mmproj_path.stat().st_size//policy.MIB+256) if mmproj_path else 0,cpu_retry)
+            ctx_size=min(ctx_size,cfg["ctx_size"])
+            if ctx_size<minimum:
+                raise MemoryError("Insufficient context")
+            n_gpu_layers=min(n_gpu_layers,cfg["n_gpu_layers"])
+            batch_size=min(batch_size,cfg["batch_size"])
+            threads=threads or cfg["threads"]
+            flash_attn=flash_attn and cfg["flash_attn"] and n_gpu_layers>0
+            kv_type=cfg["kv_type"] if flash_attn else "f16"
+            policy.log.info("request=%s role=%s ram=%d commit=%s gpu=%d ctx=%d layers=%d batch=%d",
+                request_id,role,hw.ram_available_bytes//policy.MIB,commit,hw.gpu_vram_free_mb,ctx_size,n_gpu_layers,batch_size)
+            self._resident_role=role
+            self._resident_stamp=policy.stamp(model_path)
+            policy.record(role,"loading")
+            if request_id and self.cancelled(request_id):
+                raise InterruptedError
 
             t0 = time.perf_counter()
             self.telemetry.status = "starting"
@@ -217,8 +243,22 @@ class LlamaCppEngine:
                 "--parallel", "1",
                 "--cache-prompt",
             ]
-            if flash_attn:
+            flags=policy.runtime_flags(exe,exe.stat().st_mtime_ns)
+            if "--ubatch-size" in flags:
+                cmd.extend(["--ubatch-size",str(min(128,batch_size))])
+            if "--mmap" in flags:
+                cmd.append("--mmap")
+            if flash_attn and (not flags or "--flash-attn" in flags):
                 cmd.extend(["-fa", "on"])
+            elif flash_attn:
+                kv_type="f16"
+                self.telemetry.kv_type=kv_type
+                self.telemetry.flash_attention=False
+            if flags and "--cache-prompt" not in flags:
+                cmd.remove("--cache-prompt")
+            if flags and not {"--cache-type-k","--cache-type-v"}<=flags:
+                kv_type="f16"
+                self.telemetry.kv_type=kv_type
             if kv_type and kv_type != "f16":
                 cmd.extend(["-ctk", kv_type, "-ctv", kv_type])
             if mmproj_path and mmproj_path.exists():
@@ -229,15 +269,19 @@ class LlamaCppEngine:
             log_file = open(log_dir / "llama_server.log", "w", encoding="utf-8")
 
             creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                creationflags=creation_flags,
-            )
-
-            log_file.close()
-            deadline = deadline or time.monotonic() + 60
+            try:
+                if request_id and self.cancelled(request_id):
+                    raise InterruptedError
+                import socket
+                with socket.socket() as probe:
+                    probe.settimeout(.3)
+                    if probe.connect_ex(("127.0.0.1",self.config.llama_port))==0:
+                        raise RuntimeError("Inference port is already occupied")
+                self._proc=subprocess.Popen(cmd,stdout=log_file,stderr=subprocess.STDOUT,
+                                            creationflags=creation_flags)
+            finally:
+                log_file.close()
+            deadline = deadline or time.monotonic() + (160 if role==policy.CODER else 75)
             while time.monotonic() < deadline:
                 if request_id and self.cancelled(request_id):
                     self.stop()
@@ -247,14 +291,14 @@ class LlamaCppEngine:
                     err_tail = (log_dir / "llama_server.log").read_text(encoding="utf-8", errors="ignore")[-1200:]
                     self.telemetry.last_error = f"llama-server exited prematurely: {err_tail}"
                     # Auto-recovery fallback if CUDA OOM or flash-attn issue
-                    if ("out of memory" in err_tail.lower() or "cuda" in err_tail.lower()) and n_gpu_layers > 20:
+                    if ("out of memory" in err_tail.lower() or "cuda" in err_tail.lower()) and n_gpu_layers > 0 and not cpu_retry:
                         return self.start(
                             model_path,
                             mmproj_path=mmproj_path,
-                            n_gpu_layers=20, request_id=request_id, deadline=deadline, kv_type=kv_type,
-                            ctx_size=min(ctx_size, 2048),
+                            n_gpu_layers=0, request_id=request_id, deadline=deadline, kv_type="f16",
+                            ctx_size=max(minimum,2048),minimum=minimum,cpu_retry=True,
                             threads=threads,
-                            batch_size=256,
+                            batch_size=64,
                             flash_attn=False,
                         )
                     raise RuntimeError(self.telemetry.last_error)
@@ -263,6 +307,7 @@ class LlamaCppEngine:
                     if r.status_code == 200:
                         from .context_manager import clear_token_cache
                         clear_token_cache()
+                        policy.record(role,"loaded")
                         self.telemetry.status = "ready"
                         self._healthy_until = time.monotonic() + 0.75
                         self.telemetry.load_time_ms = int((time.perf_counter() - t0) * 1000)
@@ -281,6 +326,8 @@ class LlamaCppEngine:
         with self.workload, self._lock:
             self._healthy_until = 0.0
             if self._proc is not None:
+                if self._resident_role and not policy.cooling(self._resident_role):
+                    policy.record(self._resident_role,"unloading")
                 try:
                     self._proc.terminate()
                     self._proc.wait(timeout=5)
@@ -289,7 +336,13 @@ class LlamaCppEngine:
                         self._proc.kill()
                     except Exception:
                         pass
+                if self._proc.poll() is None:
+                    self._proc.wait(timeout=5)
                 self._proc = None
+            if self._resident_role and not policy.cooling(self._resident_role):
+                policy.record(self._resident_role,"discovered")
+            self._resident_role=None
+            self._resident_stamp=None
             self.telemetry.status = "stopped"
 
     def cancel_active(self, request_id: str | None = None) -> bool:
@@ -396,7 +449,9 @@ class LlamaCppEngine:
             payload["tool_choice"] = tool_choice
 
         tool_buffers: dict[int, dict[str, str]] = {}
-        max_dur_s = float(max(30, self.config.inference_timeout))
+        slow = self._resident_role==policy.CODER or self.telemetry.gpu_layers_loaded==0
+        stall_timeout_s=max(stall_timeout_s,120 if slow else 60 if self._resident_role==policy.DEEP else 30)
+        max_dur_s=float(max(480 if slow else 240 if self._resident_role==policy.DEEP else 30,self.config.inference_timeout))
 
         def _watchdog() -> None:
             nonlocal stall_reason
@@ -454,8 +509,8 @@ class LlamaCppEngine:
                                 break
                             try:
                                 chunk = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
+                            except json.JSONDecodeError as exc:
+                                raise RuntimeError("Invalid inference stream frame") from exc
 
                             now = time.time()
                             last_raw_ts = now
@@ -466,8 +521,9 @@ class LlamaCppEngine:
                                 if choices[0].get("finish_reason"):
                                     finish_reason = str(choices[0]["finish_reason"])
                                 delta = choices[0].get("delta") or {}
-                                # Private tokens prove liveness but must never enter events or history.
-                                if delta.get("reasoning_content") or delta.get("reasoning"):
+                                # Private tokens prove liveness and feed safe server-side summaries; never forward raw traces.
+                                r_text = delta.get("reasoning_content") or delta.get("reasoning")
+                                if r_text:
                                     last_progress_ts = now
                                     if not reasoning_started and first_token_time is None:
                                         reasoning_started = True

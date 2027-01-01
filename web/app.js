@@ -107,9 +107,16 @@ function displayChatTitle(title) {
 
 function formatModelName(raw) {
   if (!raw) return "Auto";
+  if (/^Qwen3.*\.gguf$/i.test(raw)) return "TFA 1.1";
   if (raw === instantId) return "TFA 1.1 Instant";
   if (raw === thinkingId) return "TFA 1.1 Thinking";
   return raw;
+}
+
+function clearPreviousOutcome(article) {
+  article.querySelector(".msg-actions")?.replaceChildren();
+  article.querySelector(".msg-incomplete-note")?.remove();
+  article.querySelector(".msg-inline-error")?.remove();
 }
 
 function describeIncompleteStats(stats) {
@@ -951,10 +958,20 @@ if (transcript) {
   transcript.addEventListener("wheel", event => {
     if (event.deltaY < 0 && Math.abs(event.deltaY) > Math.abs(event.deltaX)) userScrolledUp = true;
   }, {passive:true});
+  let touchY;
+  transcript.addEventListener("touchstart", e => {touchY=e.touches[0]?.clientY;}, {passive:true});
+  transcript.addEventListener("touchmove", e => {
+    const y=e.touches[0]?.clientY;
+    if (y>touchY+1) userScrolledUp=true;
+    touchY=y;
+  }, {passive:true});
   transcript.addEventListener("scroll", () => {
+    const previous=lastTranscriptTop;
+    lastTranscriptTop=transcript.scrollTop;
+    const distance=getMaxScrollTop()-lastTranscriptTop;
+    if(distance<=2 || (lastTranscriptTop>previous && distance<=24)) userScrolledUp=false;
+    else if(lastTranscriptTop<previous-1) userScrolledUp=true;
     updateJumpButton();
-    lastTranscriptTop = transcript.scrollTop;
-    userScrolledUp = getMaxScrollTop() - lastTranscriptTop > 2;
   }, {passive:true});
 
   if (typeof ResizeObserver !== "undefined") {
@@ -1272,53 +1289,183 @@ function clearAllThinkingTimers() {
   activeThinkingTimers.clear();
 }
 
-function createThinkingPanel() {
+function createThinkingPanel(initial = null) {
   const element = document.createElement("div");
-  element.className = "response-wait";
-  element.setAttribute("role", "status");
-  element.setAttribute("aria-label", "Waiting for response");
-  const tools = {
-    searching: "Searching the web", processing_document: "Reading document",
-    analyzing_image: "Analyzing image", calculating: "Calculating",
-    creating_file: "Creating file", creating_image: "Creating image"
-  };
-  let phase = "submitted";
-  let delayed = false;
-  const timer = setTimeout(() => {
-    activeThinkingTimers.delete(timer);
-    delayed = true;
-    if (!element.textContent && !element.hidden) {
-      element.textContent = "Getting ready…";
-      element.setAttribute("aria-label", element.textContent);
-    }
-  }, 4500);
-  activeThinkingTimers.add(timer);
-  const finish = next => {
-    if (["completed", "cancelled", "failed", "streaming"].includes(phase)) return;
-    activeThinkingTimers.delete(timer);
-    clearTimeout(timer);
-    phase = next;
-    element.remove();
-  };
-  return {
-    element,
-    update(event = {}) {
-      if (!event.phase || ["completed", "cancelled", "failed", "streaming"].includes(phase)) return;
-      if (event.phase === "generating" || event.phase === "streaming") return finish("streaming");
-      const tool = tools[event.phase];
-      const reasoning = event.phase === "reasoning" && event.reasoning_active === true;
-      phase = tool ? "tool" : reasoning ? "reasoning" :
-        event.phase === "loading" ? "model_loading" : event.phase === "queued" ? "queued" : "preparing";
-      element.dataset.state = phase;
-      element.textContent = tool || (reasoning ? "Thinking" : delayed ? "Getting ready…" : "");
-      element.setAttribute("aria-label", element.textContent || "Waiting for response");
-    },
-    complete: () => finish("completed"),
-    fail: (_, code) => finish(code === "cancelled" ? "cancelled" : "failed"),
-    destroy: () => finish("cancelled")
-  };
-}
+  element.className = "thinking-panel";
+  element.dataset.state = initial?.completed ? "completed" : "preparing";
+  element.dataset.expanded = "false";
 
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "thinking-toggle";
+  toggle.setAttribute("aria-expanded", "false");
+
+  const dot = document.createElement("span");
+  dot.className = "thinking-dot";
+  dot.setAttribute("aria-hidden", "true");
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "thinking-label";
+  labelEl.setAttribute("role","status");
+  toggle.setAttribute("aria-label","Preparing response");
+  toggle.disabled = true;
+
+  const chevron = makeSvgIcon(["M6 3.5L10.5 8L6 12.5"], "0 0 16 16", 14);
+  chevron.classList.add("thinking-chevron");
+
+  toggle.append(dot, labelEl, chevron);
+
+  const body = document.createElement("div");
+  body.className = "thinking-body";
+  createThinkingPanel.serial = (createThinkingPanel.serial || 0) + 1;
+  body.id = "progress-" + createThinkingPanel.serial;
+  toggle.setAttribute("aria-controls", body.id);
+  body.hidden = true;
+
+  const stepsEl = document.createElement("div");
+  stepsEl.className = "thinking-steps";
+  body.append(stepsEl);
+
+  element.append(toggle, body);
+
+  const tools = {
+    searching: "Searching the web",
+    processing_document: "Reading document",
+    analyzing_image: "Analyzing image",
+    calculating: "Calculating",
+    creating_file: "Creating file",
+    creating_image: "Creating image"
+  };
+
+  let phase = initial?.completed ? "completed" : "submitted";
+  const safeTitles = new Set(["Reasoning model active","Searching the web","Reviewing documents"]);
+  let userPinnedState = null;
+  let disclosureKey = "";
+  function bindRequest(requestId) {
+    if (!requestId || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId)) return;
+    disclosureKey = "tfa.activity." + requestId;
+    try { userPinnedState = sessionStorage.getItem(disclosureKey); } catch {}
+  }
+  bindRequest(initial?.requestId);
+  let steps = [];
+
+  const renderSteps = nextSteps => {
+    if (!Array.isArray(nextSteps)) return;
+    // Tool activity is transient. Reserve the disclosure for genuine reasoning.
+    if (!nextSteps.some(s => s?.title === "Reasoning model active")) return;
+    const normalized = nextSteps
+      .filter(s => safeTitles.has(s?.title) && !/^0 /.test(s.detail || ""))
+      .map(s => ({title:s.title, detail:/^\d{1,3} (web results|document excerpts)$/.test(s.detail) ? s.detail : ""}));
+    if (normalized.length === 0) return;
+    const same = normalized.length === steps.length &&
+      normalized.every((s, i) => s.title === steps[i].title && s.detail === steps[i].detail);
+    if (same) return;
+    steps = normalized;
+    toggle.disabled = false;
+    stepsEl.replaceChildren();
+    for (const s of steps) {
+      const item = document.createElement("div");
+      item.className = "thinking-step";
+      if (s.title) {
+        const t = document.createElement("div");
+        t.className = "thinking-step-title";
+        t.textContent = s.title;
+        item.append(t);
+      }
+      if (s.detail) {
+        const d = document.createElement("div");
+        d.className = "thinking-step-detail";
+        d.textContent = s.detail;
+        item.append(d);
+      }
+      stepsEl.append(item);
+    }
+    element.classList.toggle("has-steps", steps.length > 0);
+    if (userPinnedState === "open") setExpanded(true);
+  };
+
+  const setExpanded = (next, byUser = false) => {
+    const isExpanded = Boolean(next);
+    if (byUser) {
+      userPinnedState = isExpanded ? "open" : "closed";
+      try { if(disclosureKey)sessionStorage.setItem(disclosureKey,userPinnedState); } catch {}
+      if (isExpanded && transcript && getMaxScrollTop() - transcript.scrollTop > 2) userScrolledUp = true;
+    }
+    if (body.hidden === !isExpanded) return;
+    const prevTop = transcript ? toggle.getBoundingClientRect().top : 0;
+    body.hidden = !isExpanded;
+    toggle.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+    element.dataset.expanded = isExpanded ? "true" : "false";
+    if (transcript) {
+      const delta = toggle.getBoundingClientRect().top - prevTop;
+      if (Math.abs(delta) > 0.5) {
+        transcript.scrollTop += delta;
+        lastTranscriptTop = transcript.scrollTop;
+      }
+    }
+  };
+
+  toggle.addEventListener("click", () => {
+    setExpanded(body.hidden, true);
+  });
+
+  function describe(label) {
+    labelEl.textContent = label;
+    toggle.setAttribute("aria-label", label || "Preparing response");
+  }
+  let prolonged = false;
+  const slow = setTimeout(() => {
+    activeThinkingTimers.delete(slow);
+    prolonged = true;
+    if (!labelEl.textContent && !element.hidden) describe("Still waiting for a response…");
+  }, 30000);
+  activeThinkingTimers.add(slow);
+  const stopWait = () => { clearTimeout(slow); activeThinkingTimers.delete(slow); };
+  const panel = {
+    element,
+    bindRequest,
+    update(event = {}) {
+      if (["completed","failed","cancelled"].includes(phase)) return;
+      renderSteps(event.thinking_summary);
+      if (["streaming","generating"].includes(event.phase)) {
+        stopWait();
+        phase = element.dataset.state = "streaming";
+        element.hidden = !steps.length;
+        describe(steps.length ? "Reasoning activity" : "");
+        return;
+      }
+      if (phase === "streaming") return;
+      phase = element.dataset.state = event.phase || phase;
+      if (phase === "reasoning" && (event.reasoning_active === true || !event.phase)) describe("Thinking…");
+      else if (phase === "reconnecting") describe("Reconnecting…");
+      else if (phase === "validating" && steps.length) describe("Reasoning activity");
+      else if (tools[phase]) describe(tools[phase] + "…");
+      else describe(prolonged ? "Still waiting for a response…" : "");
+    },
+    complete(opts = {}) {
+      stopWait();
+      if (["failed","cancelled"].includes(phase)) return;
+      renderSteps(opts.thinkingSummary);
+      phase = element.dataset.state = "completed";
+      element.hidden = !steps.length;
+      const secs = opts.measured && Math.round(Number(opts.thoughtDurationS));
+      describe(secs > 0 ? "Thought for " + secs + (secs === 1 ? " second" : " seconds") : (steps.length ? "Reasoning activity" : ""));
+      if (userPinnedState !== "open") setExpanded(false);
+    },
+    fail(_, code) {
+      stopWait();
+      if (phase === "completed") return;
+      phase = code === "cancelled" ? "cancelled" : "failed";
+      element.remove();
+    },
+    destroy() {
+      stopWait();
+      if (phase !== "completed") element.remove();
+    }
+  };
+  if (initial?.completed) panel.complete(initial);
+  return panel;
+}
 
 function syncWelcomeState() {
   const mainEl = document.querySelector(".main");
@@ -1566,7 +1713,7 @@ function openResponseMoreMenu(anchor, { messageId, content, createdAt, versionId
   });
 }
 
-function openFeedbackMenu(anchor, messageId, onSaved) {
+function openFeedbackMenu(anchor, messageId, onSaved, source_version_id) {
   const chatId = state.selected;
   closeRespMenus();
   const menu = document.createElement("div");
@@ -1585,7 +1732,7 @@ function openFeedbackMenu(anchor, messageId, onSaved) {
     b.onclick = async () => {
       closeRespMenus();
       try {
-        await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:cat}));
+        await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:cat, source_version_id}));
       } catch (e) { status(e.message, true); return; }
       onSaved?.();
       status("Feedback recorded.");
@@ -1598,7 +1745,7 @@ function openFeedbackMenu(anchor, messageId, onSaved) {
     if (!comment) return;
     if (comment.length > 1000) { status("Shorten the correction to 1,000 characters.", true); return; }
     try {
-      await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:"Reviewed correction", comment}));
+      await api(`/api/chats/${chatId}/messages/${messageId}/feedback`, json("POST", {rating:"down", category:"Reviewed correction", comment, source_version_id}));
       status("Correction saved with this response.");
       if (!$("pref-memory")?.checked || state.temporaryChat) return;
       const chat = await api("/api/chats/" + encodeURIComponent(chatId));
@@ -1784,18 +1931,20 @@ function attachAssistantToolbar(entry, content, { source = null, canContinue = f
   });
 
   // 2. Thumbs up & 3. Thumbs down
+  const feedbackChat = state.selected;
+  const feedbackRevision = versions?.[selectedVersion]?.version_id;
   const currentFeedback = stats?.feedback?.rating || null;
   let activeRating = currentFeedback;
   const rate = async rating => {
-    if (!state.selected || messageId == null || upBtn.disabled) return;
+    if (!state.selected || feedbackChat !== state.selected || !upBtn.isConnected || messageId == null || upBtn.disabled) return;
     const next = activeRating === rating ? null : rating;
     upBtn.disabled = downBtn.disabled = true;
     try {
-      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", {rating:next}));
+      await api(`/api/chats/${state.selected}/messages/${messageId}/feedback`, json("POST", {rating:next, source_version_id:feedbackRevision}));
       activeRating = next;
       upBtn.classList.toggle("is-active", next === "up");
       downBtn.classList.toggle("is-active", next === "down");
-      if (next === "down" && downBtn.isConnected) openFeedbackMenu(downBtn, messageId);
+      if (next === "down" && downBtn.isConnected) openFeedbackMenu(downBtn, messageId, null, feedbackRevision);
     } catch (e) { status(e.message, true); }
     finally { upBtn.disabled = downBtn.disabled = false; }
   };
@@ -1830,7 +1979,9 @@ function attachAssistantToolbar(entry, content, { source = null, canContinue = f
   moreBtn.setAttribute("aria-haspopup", "menu");
   moreBtn.setAttribute("aria-expanded", "false");
 
-  entry.actions.append(copyBtn, upBtn, downBtn, speakBtn);
+  entry.actions.append(copyBtn);
+  if (messageId != null) entry.actions.append(upBtn, downBtn);
+  entry.actions.append(speakBtn);
   if (messageId != null) {
     entry.actions.append(makeIconActionBtn(ICONS.retry, "Regenerate", () =>
       runGeneration(null, { mode: "retry", targetMessageId: messageId, source })));
@@ -1938,7 +2089,7 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
     rafId = requestAnimationFrame(() => {
       rafId = 0;
       if (!answer.article.isConnected || !editGenerating) return;
-      answer.thinking?.complete();
+      answer.thinking?.update({phase:"streaming"});
       answer.text.classList.add("is-streaming");
       if (window.renderMarkdownIncremental) window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
       else answer.text.textContent = pending;
@@ -1971,6 +2122,7 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
       const data = await resp.json().catch(() => ({}));
       throw new Error(rejectEffort(editSelection, data.detail?.code) || "Failed to edit message.");
     }
+    let editStats;
     const completed = await readStream(
       resp,
       d => {
@@ -1980,15 +2132,16 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
         scheduleRender();
       },
       (_, phase, event) => {
-        if (!stoppingEdit && !editGenerating && phase !== "generating" && phase !== "streaming") answer.thinking?.update({phase, reasoning_active:event?.reasoning_active});
+        if (!stoppingEdit && !editGenerating && phase !== "generating" && phase !== "streaming") answer.thinking?.update({...event, phase});
       },
-      () => {},
+      value => { editStats = value; },
       () => { pending = ""; delete answer.text._tfBlockCache; },
       () => {},
       () => {},
       event => {
         if (event.request_id) {
           editRequestId = event.request_id;
+          answer.thinking?.bindRequest(editRequestId);
           answer.article.dataset.generationId = editRequestId;
           setChatGenState(chatId, {requestId:editRequestId});
         }
@@ -1996,7 +2149,7 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
       }
     );
     if (!completed) throw new Error("Edited response interrupted.");
-    answer.thinking?.complete({ think: false });
+    answer.thinking?.complete({ measured:editStats?.reasoning_measured, thoughtDurationS:editStats?.thought_duration_s, thinkingSummary:editStats?.thinking_summary });
   } catch (e) {
     answer.thinking?.fail(controller.signal.aborted ? "Response cancelled." : "Edit failed.", controller.signal.aborted ? "cancelled" : "error");
     if (!controller.signal.aborted) status(e.message || "Edit failed.", true);
@@ -2068,6 +2221,26 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
           entry.addArtifactCard(artifact);
         }
       }
+      if (!reuse && !entry.article.querySelector(".thinking-panel")) {
+        const hasThinkingHistory = Boolean(
+          savedStats &&
+          (Number(savedStats.thought_duration_s) > 0 ||
+            Number(savedStats.thinking_ms) > 0 ||
+            (Array.isArray(savedStats.thinking_summary) && savedStats.thinking_summary.length > 0))
+        );
+        if (hasThinkingHistory) {
+          const histPanel = createThinkingPanel({
+            completed: true,
+            requestId: message.generation_id || savedStats.request_id,
+            measured: savedStats.reasoning_measured,
+            thoughtDurationS: savedStats.thought_duration_s,
+            thinkingMs: savedStats.thinking_ms,
+            thinkingSummary: savedStats.thinking_summary,
+            think: savedStats.think
+          });
+          entry.article.insertBefore(histPanel.element, entry.text);
+        }
+      }
       if (message.generation_id) entry.article.dataset.generationId = message.generation_id;
       const effectiveStats = {
         ...(savedStats || {}),
@@ -2076,6 +2249,17 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         cancelled: Boolean(savedStats?.cancelled || message.generation_status === "cancelled")
       };
       if (!message.content?.trim() && message.generation_status === "failed") {
+        const note = document.createElement("div");
+        note.className = "msg-incomplete-note response-failure";
+        note.setAttribute("role","status");
+        const reason = savedStats?.failure_code;
+        note.textContent = reason === "invalid_json" || reason === "format_mismatch"
+          ? "The answer didn’t match the requested format. Try generating it again."
+          : reason === "stalled" || reason === "timeout"
+          ? "Generation timed out before an answer could be saved."
+          : "Generation stopped before an answer was saved.";
+        entry.article.querySelector(".msg-incomplete-note")?.remove();
+        entry.article.insertBefore(note, entry.actions);
         entry.actions.replaceChildren(makeActionBtn("Retry response", "Retry this response", () =>
           runGeneration(null, {mode:"retry", targetMessageId:message.id, source:message}), "action-btn retry"));
         const versions = buildVersionNav(message.versions, message.selected_version || 0, message.id, "Response versions");
@@ -2101,7 +2285,10 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     const retryWrap = document.createElement("div");
     retryWrap.className = "msg-actions";
     const pendingUser = list.at(-1);
-    retryWrap.append(makeActionBtn("Retry response", "Retry response generation", () =>
+    const note = document.createElement("span");
+    note.className = "response-failure";
+    note.textContent = "No reply was saved for this message.";
+    retryWrap.append(note,makeActionBtn("Retry response", "Retry response generation", () =>
       runGeneration(null, {mode:"retry", pendingUser}), "action-btn retry retry-emphasis"));
     messages.append(retryWrap);
   }
@@ -2116,9 +2303,25 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
   updateControls();
 }
 
+function rememberChatView() {
+  if (!state.selected || state.temporaryChat || state.selected !== getChatIdFromUrl()) return;
+  try {
+    sessionStorage.setItem("tfa:resume:" + state.selected, JSON.stringify({
+      draft: input.value, top: transcript.scrollTop, follow: getMaxScrollTop() - transcript.scrollTop < 48
+    }));
+  } catch {}
+}
+window.addEventListener("pagehide", rememberChatView);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) rememberChatView();
+  else void syncBackendGenerationState();
+});
+window.addEventListener("online", () => void syncBackendGenerationState());
+
 function saveCurrentDraft() {
   if (state.temporaryChat) return;
   const key = state.selected || "__new__";
+  rememberChatView();
   if (input.value) state.drafts.set(key, input.value);
   else state.drafts.delete(key);
 }
@@ -2158,10 +2361,25 @@ async function selectChat(id, opts = {}) {
     clearAttachment();
     state.attachedResources = [];
     renderResourceChips();
+    let resumeView = null;
+    try {
+      resumeView = JSON.parse(sessionStorage.getItem("tfa:resume:" + id));
+      sessionStorage.removeItem("tfa:resume:" + id);
+    } catch {}
+    if (!state.drafts.has(id) && typeof resumeView?.draft === "string") state.drafts.set(id,resumeView.draft);
     restoreDraft(id);
     if (!skipPush) updateUrlForChat(id, replaceUrl);
     renderHistory();
     showChat(chat);
+    if (resumeView && !resumeView.follow && Number.isFinite(resumeView.top)) {
+      requestAnimationFrame(() => {
+        if (loadId !== state.loadId || state.selected !== id) return;
+        transcript.scrollTop = resumeView.top;
+        lastTranscriptTop = transcript.scrollTop;
+        userScrolledUp = getMaxScrollTop() - transcript.scrollTop > 48;
+        updateJumpButton();
+      });
+    }
     void syncBackendGenerationState();
     status("");
     if (window.matchMedia("(max-width: 900px)").matches) setSidebar(false);
@@ -2360,6 +2578,7 @@ async function executeDeleteChatConfirm() {
 
     state.deletedChatIds.add(chat.id);
     state.drafts.delete(chat.id);
+    try { sessionStorage.removeItem("tfa:resume:" + chat.id); } catch {}
     if (pinned.has(chat.id)) {
       pinned.delete(chat.id);
       if (!window.workspaceFetch) {
@@ -2483,6 +2702,7 @@ function setBusy(value, chatId = state.selected, requestId = null) {
 
 // Sync frontend generation state with backend for the currently selected conversation only
 let recovery = null;
+let replayCheckpoint = null;
 let checkingGeneration = false;
 
 function detachRecovery() {
@@ -2493,10 +2713,17 @@ function detachRecovery() {
 async function followReply(chatId, requestId, targetId) {
   const controller = new AbortController();
   recovery = controller;
-  const current = () => recovery === controller && state.selected === chatId && !controller.signal.aborted;
+  const current = () => {
+    const active = getChatGenState(chatId);
+    return recovery === controller && state.selected === chatId && !controller.signal.aborted &&
+      active?.requestId === requestId && active.state !== "cancelling";
+  };
   let waiting, frame = 0;
   try {
-    const url = "/api/chats/" + encodeURIComponent(chatId) + "/generation/" + encodeURIComponent(requestId);
+    const resume = replayCheckpoint?.requestId === requestId && replayCheckpoint.chatId === chatId &&
+      replayCheckpoint.targetId === targetId ? replayCheckpoint : null;
+    const url = "/api/chats/" + encodeURIComponent(chatId) + "/generation/" + encodeURIComponent(requestId)
+      + (resume ? "?since=" + resume.revision + "&cursor=" + resume.cursor : "");
     const response = await (window.workspaceFetch || fetch)(url, {signal: controller.signal, cache: "no-store"});
     if (!current() || !response.ok) return;
     const last = messages.querySelector("article.message:last-of-type");
@@ -2510,28 +2737,32 @@ async function followReply(chatId, requestId, targetId) {
     }
     article.dataset.generationId = requestId;
     const text = article.querySelector(".message-text");
-    article.querySelector(".msg-actions")?.replaceChildren();
-    article.querySelector(".response-wait")?.remove();
+    clearPreviousOutcome(article);
+    article.querySelector(".response-wait, .thinking-panel")?.remove();
     if (!text.textContent.trim()) {
-      waiting = createThinkingPanel();
+      waiting = createThinkingPanel({requestId});
+      waiting.update({ phase: "reconnecting" });
       article.prepend(waiting.element);
     }
-    let content = "";
+    let content = resume?.content || "";
     const paint = () => {
       frame = 0;
       if (!current() || !article.isConnected || article.dataset.generationId !== requestId || !content.trim()) return;
-      waiting?.destroy();
+      waiting?.update({ phase: "generating" });
       text.classList.add("is-streaming");
       window.renderMarkdownIncremental(text, content, txt => copyText(txt));
       handleAutoScroll();
     };
-    await readStream(response, delta => {
+    if (content) paint();
+    await readStream(response, (delta,event) => {
       if (!current()) return;
       content += delta;
+      if (Number.isInteger(event.cursor) && Number.isInteger(event.revision))
+        replayCheckpoint = {chatId,requestId,targetId,content,cursor:event.cursor,revision:event.revision};
       if (!frame) frame = requestAnimationFrame(paint);
     }, (_, phase, event) => {
-      if (phase !== "generating" && phase !== "streaming") waiting?.update(event);
-    }, null, () => { content = ""; });
+      waiting?.update(event);
+    }, null, () => { if (current()) {content = ""; replayCheckpoint = null;} }, null, null, null, {requestId,chatId,targetId});
     if (frame) {
       cancelAnimationFrame(frame);
       paint();
@@ -2555,6 +2786,7 @@ async function syncBackendGenerationState() {
     const st = await api("/api/generation-state");
     if (owned !== state.controller || selected !== state.selected || state.temporaryChat) return;
     const active = st.request_id && st.chat_id && st.chat_id !== "temporary";
+    if (replayCheckpoint && replayCheckpoint.requestId !== st.request_id) replayCheckpoint = null;
     if (owned) {
       if (active && st.chat_id === selected && !recovery && st.request_id === getChatGenState(selected)?.requestId &&
           getChatGenState(selected)?.state !== "cancelling") void followReply(selected, st.request_id, st.target_message_id);
@@ -2697,6 +2929,9 @@ function normalizeSelection(saved, aliases = {}) {
     const level = efforts.includes(saved?.effort) ? saved.effort : "auto";
     return {model:"auto", choice:level, previous:efforts.indexOf(level) > 0 ? level : previous};
   }
+  else if (/^qwen3-(?:4b-(?:instruct|thinking)-2507-q4_k_m|coder-30b-a3b-instruct-ud-q2_k_xl)\.gguf$/i.test(raw)) {
+    choice = efforts.includes(saved?.effort) ? saved.effort : raw.includes("thinking") ? "extra_high" : "medium";
+  }
   else if (match(instantId) || ["instant","instruct","ministral-instruct","tfa 1.1 instant"].includes(raw)) choice = "instant";
   else if (match(thinkingId) || ["thinking","reasoning","ministral-reasoning","tfa 1.1 thinking","tfa 1.1 reasoning","deep reasoning"].includes(raw)) {
     const level = saved?.effort ?? saved?.choice;
@@ -2737,7 +2972,7 @@ function selectionCapabilities(data) {
   const models = {};
   if (compatible) for (const key of efforts) {
     const id = modelForEffort(key);
-    if (data.efforts.includes(key) && names.has(id) &&
+    if (data.efforts.includes(key) && (names.has(id) || data.automatic_routing === true) &&
         (!data.effort_models || data.effort_models[key] === id)) models[key] = id;
   }
   return {compatible, models};
@@ -2750,7 +2985,7 @@ function selectionProblem(choice) {
   if (!state.chatModels.length) return "No approved chat models found. Refresh models in Settings.";
   if (choice === "auto") return "";
   if (!state.manualSelection) return "This backend cannot apply manual model choices. Update the backend or choose Auto.";
-  if (!state.chatModels.includes(modelForEffort(choice))) return "Saved model missing or unverified. Refresh models or choose another model.";
+  if (!state.effortModels?.[choice] && !state.chatModels.includes(modelForEffort(choice))) return "Saved model missing or unverified. Refresh models or choose another model.";
   if (!state.efforts.includes(choice)) return "This backend does not support the selected effort. Choose a supported level.";
   return "";
 }
@@ -2758,7 +2993,7 @@ const modelErrors = {
   invalid_model:"Unknown saved model. Choose an installed model.",
   model_effort_conflict:"The current model cannot apply this effort. Choose a supported level.",
   model_unavailable:"Selected model missing or unverified. Refresh models or choose another model.",
-  model_initialization_failed:"The installed model could not start. Check available memory and retry."
+  model_initialization_failed:"Local resources are unavailable. Please retry shortly."
 };
 function clearModelWarning() {
   const text = $("toast-text")?.textContent;
@@ -2772,7 +3007,7 @@ function clearModelWarning() {
 // Saving a preference is safe there. snapshotEffort still gates every request.
 function canChooseEffort(choice) {
   if (choice === "auto") return true;
-  return state.chatModels.includes(modelForEffort(choice)) &&
+  return (state.effortModels?.[choice] || state.chatModels.includes(modelForEffort(choice))) &&
     (!state.manualSelection || state.efforts.includes(choice));
 }
 let effortDrag = null;
@@ -3050,6 +3285,9 @@ async function loadModels() {
     const data = await api("/api/models", {cache:"no-store", signal:AbortSignal.timeout?.(10000)});
     if (state.busy) return;
 
+    if (data.response_engine !== 4 || data.backend_current === false) {
+      console.warn("ThinkFrame response engine is older than the installed sources. Restart after generation completes.");
+    }
     state.presentationExport = data.presentation_export === true;
     state.contract = data.generation_contract || 1;
     state.targetedContinuation = data.targeted_continuation === true;
@@ -3240,7 +3478,7 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
       if (event.sequence !== sequence + 1) throw new TypeError("Missing response event.");
       sequence = event.sequence;
     }
-    if (event.type === "delta") onDelta(event.text);
+    if (event.type === "delta") onDelta(event.text, event);
     else if (event.type === "job" || event.type === "meta") onJob?.(event);
     else if (event.type === "reset") onReset?.();
     else if (event.type === "status") onStatus(event.text, event.phase, event);
@@ -3388,7 +3626,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     const elapsedSec = Math.floor((performance.now() - start) / 1000);
     if (elapsedSec >= 30 && !longNoticeShown && !receivingDeltas) {
       longNoticeShown = true;
-      answer?.thinking?.update({ label: "This is taking longer than expected." });
       announceSr("This is taking longer than expected.");
     }
   };
@@ -3429,6 +3666,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       else cancelTimeout = setTimeout(() => controller.abort(), 3500);
       return;
     }
+    clearTimeout(cancelTimeout);
     const cancelPayload = { request_id: activeRequestId, conversation_id: temporary ? "temporary" : generationChatId };
     cancelTimeout = setTimeout(() => controller.abort(), 3500);
     (window.workspaceFetch || fetch)("/api/chat/cancel", {
@@ -3448,6 +3686,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         ({kind: "image", name: f.name, url: "data:image/jpeg;base64," + f.base64}));
       userEntry = addMessage("user", message, { attachments: liveAtts });
       state.drafts.delete(state.selected);
+      try { sessionStorage.removeItem("tfa:resume:" + state.selected); } catch {}
       state.drafts.delete("__new__");
       input.value = "";
       resizeInput();
@@ -3476,8 +3715,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           nodes: textEl ? [...textEl.childNodes] : [],
           actionsNodes: actionsEl ? [...actionsEl.childNodes] : [],
         };
-        targetNode.querySelector(".msg-inline-error")?.remove();
-        targetNode.querySelector(".msg-incomplete-note")?.remove();
+        clearPreviousOutcome(targetNode);
         if (prevThinking) prevThinking.remove();
         const thinkingPanel = createThinkingPanel();
         thinkingPanel.element.dataset.active = "true";
@@ -3486,7 +3724,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           if (reqKind !== "continue") textEl.replaceChildren();
           delete textEl._tfBlockCache;
         }
-        if (actionsEl) actionsEl.replaceChildren();
         answer = {
           article: targetNode,
           text: textEl,
@@ -3539,6 +3776,18 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     state.generationPhase = reqKind === "continue" ? "generating" : "preparing";
     syncIndicators();
 
+    let cursor = pending ? 1 : 0, revision = 0;
+    let paintScheduled = false;
+    const notePaint = () => {
+      if (paintScheduled || !answer?.text.textContent.trim() || !answer.article.isConnected) return;
+      paintScheduled = true;
+      const node = answer.text;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!node.isConnected || document.hidden || !node.textContent.trim()) return;
+        performance.clearMeasures("tfa-first-visible");
+        performance.measure("tfa-first-visible", {start, end:performance.now()});
+      }));
+    };
     const scheduleRender = () => {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
@@ -3551,6 +3800,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         } else {
           answer.text.textContent = pending;
         }
+        notePaint();
         handleAutoScroll();
       });
     };
@@ -3578,6 +3828,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         if (retryObj?.source) {
           payload.branch_id = retryObj.source.branch_id || "main";
           payload.version_index = retryObj.source.selected_version || 0;
+          payload.source_version_id = retryObj.source.versions?.[payload.version_index]?.version_id;
           payload.source_generation_id = retryObj.source.generation_id || "";
         }
         payload.message_id = targetMessageId;
@@ -3616,18 +3867,23 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             state.generationPhase = "generating";
             state.generationState = "generating";
             setChatGenState(generationChatId, {state:"generating", phase:"streaming"});
+            answer.thinking?.update({phase: "generating"});
             syncIndicators();
             status("");
 
           }
           pending += delta;
+          cursor++;
           scheduleRender();
         },
         (_, phase, ev) => {
+          if (ev?.thinking_summary || ev?.thinking_started_at) {
+            answer.thinking?.update(ev);
+          }
           if (receivingDeltas || generationTerminal || phase === "generating" || phase === "streaming") return;
           state.generationPhase = phase || "preparing";
           setChatGenState(generationChatId, {phase:state.generationPhase});
-          answer.thinking?.update({phase: state.generationPhase, reasoning_active: ev?.reasoning_active});
+          answer.thinking?.update({...(ev || {}), phase: state.generationPhase, reasoning_active: ev?.reasoning_active});
           syncIndicators();
         },
         value => {
@@ -3636,6 +3892,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         () => {
           if (stopRequestedByUser) return;
           continueBaseText = "";
+          cursor = 0;
+          revision++;
           pending = "";
         },
         toolEv => {
@@ -3663,6 +3921,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           if (!jobEv) return;
           if (jobEv.request_id) {
             activeRequestId = jobEv.request_id;
+            answer?.thinking?.bindRequest(activeRequestId);
             state.activeRequestId = jobEv.request_id;
             setChatGenState(generationChatId, { requestId: activeRequestId, cancelFn: state.cancelCurrentGeneration });
             if (answer?.article) answer.article.dataset.generationId = activeRequestId;
@@ -3689,22 +3948,28 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     if (!streamCompleted && !temporary && activeRequestId && !signal.aborted &&
         !stopRequestedByUser && (!attemptError || attemptError instanceof TypeError)) {
       try {
+        state.generationState = "reconnecting";
+        answer.thinking?.update({ phase: "reconnecting" });
         const path = "/api/chats/" + encodeURIComponent(generationChatId);
         const replay = await (window.workspaceFetch || fetch)(
-          path + "/generation/" + encodeURIComponent(activeRequestId), {signal, cache:"no-store"});
+          path + "/generation/" + encodeURIComponent(activeRequestId) + "?since=" + revision + "&cursor=" + cursor, {signal, cache:"no-store"});
         if (replay.ok) {
-          let received = "";
+          let received = pending;
           await readStream(replay, delta => {
             if (stopRequestedByUser || signal.aborted) return;
             received += delta;
             if (received.trim()) {
-              receivingDeltas = true;
+              if (!receivingDeltas) {
+                receivingDeltas = true;
+                state.generationState = "generating";
+                answer.thinking?.update({ phase: "generating" });
+              }
               pending = received;
               scheduleRender();
             }
           }, (_, phase, event) => {
-            if (!receivingDeltas && !stopRequestedByUser && phase !== "generating" && phase !== "streaming") answer.thinking?.update(event);
-          }, null, () => { received = ""; });
+            if (!stopRequestedByUser) answer.thinking?.update(event);
+          }, null, () => { received = ""; }, null, null, null, {requestId:activeRequestId,chatId:generationChatId,targetId:targetMessageId});
         }
         const saved = await api(path, {signal});
         const final = saved.messages?.find(m => m.generation_id === activeRequestId && m.role === "assistant");
@@ -3734,6 +3999,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const render = (reading || answer.text._tfBlockCache) && window.renderMarkdownIncremental
         ? window.renderMarkdownIncremental : window.renderMarkdown;
       render(answer.text, pending, txt => copyText(txt));
+      notePaint();
       if (!reading) answer.text.querySelectorAll(".code-card").forEach(card => card.finishHighlight?.());
       window.ThinkFrameWidgets?.enhanceContainer(answer.text);
     }
@@ -3756,7 +4022,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       state.generationState = "completed";
       answer.thinking?.complete({
         thinkingMs: stats?.thinking_ms,
-        skippedThinking: Boolean(skippedThinking || stats?.skipped_thinking),
+        measured: stats?.reasoning_measured,
+        thoughtDurationS: stats?.thought_duration_s,
+        thinkingSummary: stats?.thinking_summary,
         think: currentThink || stats?.think === true,
         finalActivities: stats?.activities
       });
@@ -3821,7 +4089,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     clearInterval(timer);
     clearTimeout(cancelTimeout);
     const deletedDuringRun = state.cancelReason === "deleted";
-    const clientThinkingMs = answer?.thinking?.getMeasuredThinkingMs?.() || 0;
+
     state.cancelReason = "";
     state.cancelCurrentGeneration = null;
     answer?.thinking?.destroy();
@@ -3837,6 +4105,17 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
         
         const saved = await api("/api/chats/" + generationChatId);
+        // Never replace visible output with an empty checkpoint from this same generation.
+        if (activeRequestId && pending.trim() && state.selected === generationChatId) {
+          const checkpoint = saved.messages?.find(m => m.role === "assistant" &&
+            m.generation_id === activeRequestId && (targetMessageId == null || m.id === targetMessageId));
+          if (checkpoint && ["failed","interrupted","cancelled"].includes(checkpoint.generation_status) &&
+              !checkpoint.content?.trim()) {
+            checkpoint.content = pending;
+            checkpoint.generation_status = stopRequestedByUser ? "cancelled" : "interrupted";
+            historyWarning = "This partial answer is visible only here. Copy it before refreshing.";
+          }
+        }
         if (!retry && state.selected === generationChatId && pending && (!saved.messages?.length || saved.messages[saved.messages.length - 1].role !== "assistant")) {
           if (stats && Object.keys(stats).length) {
             stats = { ...stats, model: stats.model || generationModel };
@@ -3862,7 +4141,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
               ...stats,
               model: stats.model || lastMsg.stats?.model || generationModel,
               think: stats.think ?? lastMsg.stats?.think ?? currentThink,
-              thinking_ms: stats.thinking_ms || lastMsg.stats?.thinking_ms || (currentThink && clientThinkingMs > 0 ? clientThinkingMs : undefined),
+              thinking_ms: stats.thinking_ms ?? lastMsg.stats?.thinking_ms,
               skipped_thinking: Boolean(skippedThinking || stats.skipped_thinking || lastMsg.stats?.skipped_thinking)
             };
             const key = state.selected + ":" + (lastMsg.id || (saved.messages.length - 1));
@@ -3903,19 +4182,17 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         }
       }
 
-      try {
-        await refresh();
-      } catch (error) {
-        if (!historyWarning) historyWarning = error.message;
-      }
-
-      if (state.selected && !state.deletedChatIds.has(state.selected)) {
+      // Sidebar I/O must not hold the composer in the generating state.
+      void refresh().then(() => {
+        if (state.selected !== generationChatId || state.deletedChatIds.has(generationChatId)) return;
         const curEntry = state.chats.find(c => c.id === state.selected);
         const curTitle = String(curEntry?.title || "").trim();
         if (!curTitle || curTitle === "New chat" || curTitle === "Untitled") {
           _pollAutoTitle(state.selected);
         }
-      }
+      }).catch(error => {
+        if (!historyWarning && !failure && !state.busy && state.selected === generationChatId) status(error.message, true);
+      });
     } else if (!sent && retry && retryPrevSnapshot && generationChatId === state.selected) {
       if (answer?.text) answer.text.replaceChildren(...retryPrevSnapshot.nodes);
       answer?.actions?.replaceChildren(...retryPrevSnapshot.actionsNodes);
@@ -4683,16 +4960,31 @@ try {
 
 function resizeInput() {
   if (!input) return;
+  const composer = $("composer");
   const val = input.value || "";
-  input.style.height = "auto";
-  const sh = input.scrollHeight;
-  const isMultiline = val.includes("\n") || sh > 34;
   const minH = 24;
   const maxH = 200;
-  const nextHeight = val ? Math.max(minH, Math.min(maxH, sh)) : minH;
+  const wasMultiline = Boolean(composer?.classList.contains("is-multiline"));
+  input.style.height = "auto";
+  const sh = input.scrollHeight;
+  let isMultiline = val.includes("\n") || sh > 34;
+  // Prevent single-row <-> multiline oscillation when text wraps only at the narrower single-row width.
+  if (!isMultiline && wasMultiline && val) {
+    const row = composer?.querySelector(".composer-row");
+    const plusEl = composer?.querySelector(".plus-menu-anchor");
+    const controlsEl = composer?.querySelector(".composer-controls");
+    const narrowWidth = (row?.clientWidth || 0) - (plusEl ? plusEl.offsetWidth + 8 : 0) - (controlsEl ? controlsEl.offsetWidth + 8 : 0);
+    if (narrowWidth > 0 && narrowWidth < input.clientWidth) {
+      input.style.width = narrowWidth + "px";
+      isMultiline = input.scrollHeight > 34;
+      input.style.width = "";
+    }
+  }
+  composer?.classList.toggle("is-multiline", isMultiline);
+  const finalSh = isMultiline !== wasMultiline ? input.scrollHeight : sh;
+  const nextHeight = val ? Math.max(minH, Math.min(maxH, finalSh)) : minH;
   input.style.height = nextHeight + "px";
-  input.style.overflowY = sh > maxH ? "auto" : "hidden";
-  $("composer")?.classList.toggle("is-multiline", isMultiline);
+  input.style.overflowY = finalSh > maxH ? "auto" : "hidden";
 }
 input.addEventListener("input", resizeInput);
 window.addEventListener("resize", resizeInput, {passive:true});

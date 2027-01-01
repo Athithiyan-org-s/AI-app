@@ -287,6 +287,8 @@ class DatabaseManager:
                 max_overflow=int(os.getenv("THINKFRAME_PG_MAX_OVERFLOW", "5")),
                 pool_timeout=15,
                 pool_pre_ping=True,
+                pool_recycle=900,
+                pool_use_lifo=True,
                 connect_args={"connect_timeout": 10},
                 future=True,
             )
@@ -424,6 +426,20 @@ class DatabaseManager:
                 raise
             finally:
                 sess.close()
+
+    def check_connection(self):
+        """Retry only a read-only probe. Never replay a transaction with an unknown outcome."""
+        import time
+        import random
+        from sqlalchemy.exc import OperationalError, InterfaceError, TimeoutError as PoolTimeout
+        for attempt in range(3):
+            try:
+                with self.engine.connect() as conn:
+                    return conn.exec_driver_sql("SELECT 1").scalar_one()==1
+            except (OperationalError,InterfaceError,PoolTimeout):
+                if attempt<2:
+                    time.sleep(.2*2**attempt+random.random()*.1)
+        return False
 
     def migrate_legacy_sqlite(self, legacy_path: Path) -> dict[str, Any]:
         """Reversibly import chats and messages from legacy data/chat.sqlite3."""

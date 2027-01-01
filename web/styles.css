@@ -6545,7 +6545,90 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 @media (prefers-reduced-motion: reduce) { .response-wait::before { animation: none; } }
 .message.assistant .message-text.is-streaming::after { content: none; }
 .message.assistant .msg-actions:empty { display: none; }
-.response-wait ~ .message-text:empty { display: none; }
+.response-wait ~ .message-text:empty,
+.thinking-panel ~ .message-text:empty { display: none; }
+
+/* ChatGPT-style expandable thinking indicator & inline summary */
+.thinking-panel {
+  margin: 0 0 8px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.thinking-panel[hidden] { display: none; }
+.thinking-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 400;
+  line-height: 1.5;
+  cursor: pointer;
+  user-select: none;
+}
+.thinking-toggle:hover { color: var(--text); }
+.thinking-toggle:focus-visible {
+  outline: 2px solid var(--border);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+.thinking-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #929292;
+  flex: 0 0 auto;
+  animation: tf-wait 1.5s ease-in-out infinite;
+}
+.thinking-panel[data-state="completed"] .thinking-dot,
+.thinking-panel[data-state="cancelled"] .thinking-dot,
+.thinking-panel[data-state="failed"] .thinking-dot,
+.thinking-panel[data-state="streaming"] .thinking-dot {
+  display: none;
+}
+.thinking-chevron {
+  flex: 0 0 auto;
+  opacity: 0.75;
+  transition: transform 150ms ease;
+}
+.thinking-panel[data-expanded="true"] .thinking-chevron {
+  transform: rotate(90deg);
+}
+.thinking-body {
+  margin: 6px 0 6px;
+  padding-left: 17px;
+  background: transparent;
+  border: 0;
+}
+.thinking-body[hidden] { display: none; }
+.thinking-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.thinking-step-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.thinking-step-detail {
+  margin-top: 2px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--muted);
+  opacity: 0.82;
+}
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dot { animation: none; }
+  .thinking-chevron { transition: none; }
+}
 
 .tf-writing-actions, .tf-writing-header, .code-header { user-select: none; }
 
@@ -6590,3 +6673,80 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 
 .table-scroll > .artifact-export { margin: 6px; position: sticky; left: 6px; }
 .tf-writing-body .artifact-export { display: none; }
+
+/* Inline progress and response controls inherit the active conversation theme. */
+.thinking-panel .thinking-toggle:disabled { cursor: default; color: var(--muted); opacity: 1; }
+.thinking-toggle:disabled .thinking-chevron, .thinking-label:empty { display: none; }
+.thinking-panel, .thinking-panel .thinking-toggle { background: transparent; min-width: 0; }
+.thinking-body[hidden] { display: none; }
+.thinking-panel .thinking-step-title { overflow-wrap: anywhere; color: var(--muted); }
+.message.assistant .rich, .rich .md-block, .rich .code-card { min-width: 0; max-width: 100%; }
+.message.assistant .rich { line-height: 1.62; overflow-wrap: anywhere; }
+.rich .md-block > :first-child { margin-top: 0; }
+.rich .md-block + .md-block { margin-top: .8em; }
+.rich .code-head { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; row-gap: .4rem; }
+.rich .code-head :is(button,select) { flex-shrink: 0; white-space: nowrap; }
+.rich .code-head .artifact-export { max-width: 100%; width: auto; }
+.rich pre code { overflow-wrap: normal; white-space: pre; }
+/* The rounded composer owns text focus. Keep individual button focus rings. */
+#composer:has(#message:focus-visible) {
+  border-color: color-mix(in srgb, var(--text) 46%, var(--composer-border-focus));
+}
+@media (forced-colors: active) {
+  #composer:has(#message:focus-visible) { outline: 2px solid Highlight; }
+}
+:is(.msg-actions,.code-head,.thinking-panel,.composer-region) :focus-visible:where(:not(#message)) {
+  outline: 2px solid currentColor; outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .thinking-toggle:enabled, .msg-actions button, .code-head :is(button,select) { min-height: 44px; }
+  .msg-actions { flex-wrap: wrap; }
+  .msg-actions button { min-width: 40px; }
+}
+@media (max-width: 640px) {
+  .composer-region { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .rich table { font-size: .94em; }
+  .rich .code-head { gap: .4rem; }
+}
+
+/* Keep response scrolling local to wide content, including nested lists. */
+.rich :is(.table-scroll,.code-body) {
+  max-inline-size: 100%;
+  overflow-x:auto;
+  overscroll-behavior-x:contain;
+  scrollbar-color:var(--muted) transparent;
+  scroll-padding-inline:.75rem;
+}
+.rich :is(.table-scroll,.code-body):focus-visible {
+  outline:2px solid currentColor;
+  outline-offset:-2px;
+}
+.rich .table-scroll :is(th,td) { vertical-align:top; overflow-wrap:break-word; }
+.rich .code-card .code-body { max-height:none; }
+.rich .code-body pre { min-inline-size:max-content; max-height:none; overflow:visible; }
+.rich .code-head > :first-child { min-width:0; overflow-wrap:anywhere; }
+.rich .code-head :is(select,button) { color:var(--text); background-color:var(--bg); line-height:1.4; }
+.rich :is(h1,h2,h3,h4) { line-height:1.3; text-wrap:pretty; }
+.rich :is(ul,ol) { padding-inline-start:1.55em; }
+.rich blockquote { margin-inline:0; padding-inline-start:1em; }
+.rich .code-gutter { user-select:none; }
+.thinking-panel .thinking-toggle { text-align:start; }
+@media (max-width:480px) {
+  .rich .code-head { display:flex; flex-wrap:wrap; }
+  .rich .code-head :first-child { flex:1 1 48px; }
+  .rich .code-head select.artifact-export { width:auto; max-width:100%; }
+  .rich .table-scroll :is(td,th) { min-width:7em; }
+  .message.assistant .msg-actions { gap:2px; flex-wrap:wrap; }
+  #composer textarea { font-size:16px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .thinking-panel *, .message-text.is-streaming, .tf-scroll-to-bottom {
+    animation:none !important; transition:none !important;
+  }
+}
+
+.msg-incomplete-note.response-failure, .msg-actions .response-failure {
+  color:var(--muted); font-size:.9rem; font-weight:400; line-height:1.5;
+  background:none; border:0; padding:0; border-radius:0; overflow-wrap:anywhere;
+}
+.msg-actions:has(.response-failure) { flex-wrap:wrap; }

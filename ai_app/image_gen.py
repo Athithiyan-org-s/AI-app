@@ -57,15 +57,18 @@ class ImageGenerator:
         was_running = self.engine.is_running()
         prev_model = Path(self.engine.telemetry.model_path) if self.engine.telemetry.model_path else None
         prev_mmproj = Path(self.engine.telemetry.mmproj_path) if self.engine.telemetry.mmproj_path else None
-        prev_ngl = self.engine.telemetry.gpu_layers_loaded or 99
+        prev_ngl = self.engine.telemetry.gpu_layers_loaded
         prev_ctx = self.engine.telemetry.context_length or 4096
 
         hw = detect_hardware()
         unloaded_llm = False
-        if was_running and hw.gpu_vram_free_mb < 2400:
+        if was_running:
             self.engine.stop()
             unloaded_llm = True
             time.sleep(0.5)
+            hw=detect_hardware(memory_only=True)
+        if hw.ram_available_bytes < 3072*1048576 or (hw.gpu_vram_total_mb and hw.gpu_vram_free_mb<2400):
+            return {"ok":False,"error":"Insufficient memory for image generation."}
 
         cmd = [
             str(sd_exe),
@@ -123,7 +126,7 @@ class ImageGenerator:
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "Image generation timed out."}
         finally:
-            if unloaded_llm and prev_model and prev_model.exists():
+            if unloaded_llm and prev_model and prev_model.exists() and prev_model.stat().st_size<4*(1<<30):
                 try:
                     self.engine.start(
                         prev_model,

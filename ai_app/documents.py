@@ -449,6 +449,7 @@ class KnowledgeManager:
         exclude_chat_id: str = "",
         project_id: str | None = None,
         limit: int = 2,
+        active_messages=None,
     ) -> list[dict[str, Any]]:
         """Retrieve relevant historical user conversation snippets via pgvector (strictly user-scoped)."""
         if not getattr(self.db, "is_postgres", False) or self.embedder is None:
@@ -461,28 +462,43 @@ class KnowledgeManager:
             with self.db.engine.connect() as conn:
                 rows = conn.execute(
                     text(
-                        "SELECT m.chat_id, c.title, m.role, m.content, "
+                        "SELECT m.chat_id, c.title, m.role, m.content, m.id, "
                         "1 - (m.embedding <=> CAST(:v AS vector)) AS sim "
                         "FROM messages m JOIN chats c ON c.id = m.chat_id "
                         "WHERE m.embedding IS NOT NULL "
                         "AND COALESCE(c.classification, 'user') = 'user' "
                         "AND COALESCE(c.archived, false) = false "
                         "AND m.chat_id != :ex_cid "
+                        "AND m.generation_status = 'completed' "
                         "AND c.project_id IS NOT DISTINCT FROM CAST(:pid AS varchar) "
                         "AND 1 - (m.embedding <=> CAST(:v AS vector)) >= 0.42 "
                         "ORDER BY m.embedding <=> CAST(:v AS vector) LIMIT :lim"
                     ),
                     {"v": vstr, "ex_cid": exclude_chat_id or "", "pid": project_id, "lim": limit},
                 ).fetchall()
+            if not active_messages:
+                return []
+            from .database import Chat
+            eligible = set()
+            with self.db.session() as session:
+                for cid in {row[0] for row in rows}:
+                    chat = session.get(Chat, cid)
+                    if not chat:
+                        continue
+                    active, _ = active_messages(list(chat.messages))
+                    for question, reply in zip(active,active[1:]):
+                        if (question.role=="user" and reply.role=="assistant" and reply.content.strip()
+                                and reply.generation_status=="completed"):
+                            eligible.update((question.id,reply.id))
             return [
                 {
                     "chat_id": r[0],
                     "title": r[1],
                     "role": r[2],
                     "content": (r[3] or "")[:350],
-                    "similarity": round(float(r[4]), 3),
+                    "similarity": round(float(r[5]), 3),
                 }
-                for r in rows
+                for r in rows if r[4] in eligible
             ]
         except Exception:
             return []

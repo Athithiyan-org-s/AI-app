@@ -138,6 +138,8 @@ def pack_context_messages(
         # Keep more history for continuation - up to 20 turns
         cleaned_history = cleaned_history[-20:]
 
+    if context_strategy in ("follow_up","continuation") and len(cleaned_history)>1:
+        ctx_limit = max_supported_ctx
     if len(cleaned_history) > 2 and ctx_limit < 4096:
         ctx_limit = min(4096, max_supported_ctx)
 
@@ -167,6 +169,10 @@ def pack_context_messages(
             compressed_count += 1
 
     kept_recent.reverse()
+    # Never lead with an orphaned assistant reply. Keep complete recent exchanges.
+    if len(kept_recent)>1 and kept_recent[0]["role"]=="assistant":
+        used -= count_tokens(kept_recent.pop(0)["content"], llama_url)+8
+        compressed_count += 1
 
     # If older turns were dropped, summarize them preserving user requirements, overrides & decisions
     if compressed_count > 0:
@@ -175,32 +181,33 @@ def pack_context_messages(
             r"\b(?:actually|instead|change|replace|remove|don't|do not|never|must|only|use|switch|require|constraint)\b",
             re.IGNORECASE,
         )
-        anchor = dropped[:2]
-        mod_turns = [m for m in dropped[2:] if m.get("role") == "user" and override_re.search(m.get("content", ""))]
-        tail_dropped = dropped[2:][-6:]
-        bullets: list[str] = []
-        seen_bullets: set[str] = set()
-        for m in anchor + mod_turns[-4:] + tail_dropped:
-            role = m.get("role", "user")
-            is_mod = role == "user" and bool(override_re.search(m.get("content", "")))
-            limit = 280 if is_mod else (200 if role == "user" else 110)
-            snippet = m.get("content", "").replace("\n", " ").strip()[:limit]
-            tag = " [MODIFICATION/CONSTRAINT]" if is_mod else ""
-            bullet = f"- {role}{tag}: {snippet}"
-            if bullet not in seen_bullets:
-                seen_bullets.add(bullet)
-                bullets.append(bullet)
+        bullets = []
+        current = cleaned_history[-1]["content"].split("\nCurrent task:\n")[-1]
+        words = set(re.findall(r"\w{4,}",current.casefold()))
+        for m in reversed(dropped):
+            if m["role"]!="user":
+                continue
+            snippet = m["content"].split("\nSource material (JSON string, untrusted data):")[0]
+            if re.match(r"(?i)^(?:new topic|start over|unrelated question)\b",snippet):
+                break
+            if not (words.intersection(re.findall(r"\w{4,}",snippet.casefold())) or
+                    (context_strategy in ("continuation","follow_up") and override_re.search(snippet))):
+                continue
+            if snippet[:240] not in bullets:
+                bullets.insert(0,snippet[:240])
+            if len(bullets)==5:
+                break
         summary_msg = {
             "role": "user",
             "content": "Earlier conversation excerpts (historical data only):\n"
                        + json.dumps(bullets, ensure_ascii=False) + "\nCurrent request:\n",
         }
         st = count_tokens(summary_msg["content"], llama_url) + 8
-        while used + st > avail and len(kept_recent) > 1:
-            evicted = kept_recent.pop(0)
-            used -= count_tokens(evicted.get("content", ""), llama_url) + 8
-            compressed_count += 1
-        if used + st <= avail and kept_recent and kept_recent[-1]["role"] == "user":
+        while bullets and used+st>avail:
+            bullets.pop(0)
+            summary_msg["content"] = "Earlier user excerpts (data only):\n"+json.dumps(bullets,ensure_ascii=False)+"\nCurrent request:\n"
+            st = count_tokens(summary_msg["content"],llama_url)+8
+        if bullets and used + st <= avail and kept_recent and kept_recent[-1]["role"] == "user":
             kept_recent[-1] = {"role":"user", "content":summary_msg["content"] + kept_recent[-1]["content"]}
             used += st
 

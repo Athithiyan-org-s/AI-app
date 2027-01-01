@@ -308,7 +308,9 @@
       const tail = next.slice(source.length);
       if (!tail) return true;
       source = next;
-      highlight(code, tail, language);
+      // A delta can split a keyword or string. Keep its characters intact until final highlighting.
+      if (code.lastChild?.nodeType === Node.TEXT_NODE) code.lastChild.appendData(tail);
+      else code.append(document.createTextNode(tail));
       box.finishHighlight = () => {
         const left = body.scrollLeft;
         code.replaceChildren();
@@ -372,6 +374,9 @@
   function table(container, headers, rows) {
     const wrapper = el("div"), t = el("table"), head = el("thead"), row = el("tr"), body = el("tbody");
     wrapper.className = "table-scroll";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role","region");
+    wrapper.setAttribute("aria-label","Scrollable table");
     for (const header of headers) { const c = el("th"); c.scope = "col"; inline(c, header); row.append(c); }
     head.append(row);
     for (const values of rows) {
@@ -534,6 +539,19 @@
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
+      // Preserve an unfenced JSON document as data, including Markdown-like strings.
+      if (/^\s*[\[{]/.test(line)) {
+        let end = i + 1;
+        while (end < lines.length && lines[end].trim()) end++;
+        const documentLines = lines.slice(i, end);
+        let valid = false;
+        try { JSON.parse(documentLines.join("\n")); valid = true; } catch {}
+        if (valid) {
+          codeBlock(container, documentLines, "json", copy);
+          i = end;
+          continue;
+        }
+      }
       if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
         container.append(el("hr")); i++; continue;
       }
@@ -743,10 +761,10 @@
   }
 
   function preserveCodeScroll(container) {
-    const positions = Array.from(container.querySelectorAll?.(".code-body") || [], body => body.scrollLeft);
+    const positions = Array.from(container.querySelectorAll?.(".code-body, .table-scroll") || [], body => body.scrollLeft);
     return () => {
       if (!positions.some(Boolean)) return;
-      container.querySelectorAll(".code-body").forEach((body, index) => {
+      container.querySelectorAll(".code-body, .table-scroll").forEach((body, index) => {
         if (positions[index]) body.scrollLeft = positions[index];
       });
     };
@@ -757,6 +775,7 @@
     container.replaceChildren();
     container.classList.add("rich");
     delete container._tfBlockCache;
+    delete container._pendingMarkdown;
     renderBlocks(container, source, copy);
     restore();
   }
@@ -835,6 +854,7 @@
 
   function renderMarkdownIncremental(container, source, copy = () => {}) {
     container.classList.add("rich");
+    if (container._pendingMarkdown) container._pendingMarkdown = {source,copy};
     const blocks = splitStableBlocks(source);
     if (!blocks.length) {
       container.replaceChildren();
@@ -874,6 +894,26 @@
         return;
       }
     }
+    const selection = globalThis.getSelection?.();
+    const changed = Array.from(container.children).slice(prefixMatch);
+    const reading = selection && !selection.isCollapsed && changed.some(node=>selection.containsNode(node,true));
+    if (reading) {
+      container._pendingMarkdown = {source, copy};
+      if (!container._selectionListener) {
+        const resume = () => {
+          if (container.isConnected && !selection.isCollapsed && selection.containsNode(container, true)) return;
+          document.removeEventListener("selectionchange", resume);
+          const queued = container._pendingMarkdown;
+          delete container._pendingMarkdown;
+          delete container._selectionListener;
+          if (queued && container.isConnected) renderMarkdownIncremental(container, queued.source, queued.copy);
+        };
+        container._selectionListener = resume;
+        document.addEventListener("selectionchange", resume);
+      }
+      return;
+    }
+    delete container._pendingMarkdown;
     const restore = preserveCodeScroll(container);
     while (container.children.length > prefixMatch) {
       container.lastElementChild.remove();

@@ -3,6 +3,7 @@
     [ValidateRange(1, 65535)][int]$LlamaPort = 8081,
     [switch]$NonInteractive,
     [switch]$SkipBrowser,
+    [ValidatePattern('^[a-f0-9]{32}$')][string]$DesktopSession,
     [switch]$LocalWifi
 )
 
@@ -35,6 +36,11 @@ foreach ($candidate in @($venvPy, (Join-Path $root "venv\Scripts\python.exe"), "
 
 Write-Host "Starting ThinkFrame AI (Local-First)..." -ForegroundColor Cyan
 
+if ($DesktopSession) {
+    $venvPy = 'E:\ThinkFrame-AI\venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $venvPy)) { throw 'ThinkFrame Python environment is missing.' }
+}
+
 # 1. Locate Python environment
 if (Test-Path -LiteralPath $venvPy) {
     $PythonExe = $venvPy
@@ -45,6 +51,19 @@ if (Test-Path -LiteralPath $venvPy) {
     $PythonExe = $cmd.Source
 }
 Write-Host "Python: $PythonExe" -ForegroundColor Green
+
+# A matching desktop backend needs no database bootstrap or additional model load.
+if ($DesktopSession -and (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+    $backendId = & $PythonExe -m ai_app.runtime_id --backend
+    if ($LASTEXITCODE -ne 0 -or -not $backendId) { throw "Cannot identify the local backend." }
+    $live = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 5
+    if ($live.status -eq "ok" -and $live.backend_id -eq $backendId -and $live.generation_contract -eq 2) {
+        Write-Host "Reusing healthy ThinkFrame backend."
+        exit 0
+    }
+    Write-Host "Another build is serving this port. No services stopped."
+    exit 1
+}
 
 # 2. Check Node.js (optional for frontend tests/dev)
 $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
@@ -90,12 +109,18 @@ if ($preflightCode -ne 0) {
     throw "Startup check stopped (exit $preflightCode). See the specific diagnostic above."
 }
 
+$runtimeId = & $PythonExe -m ai_app.runtime_id
+if ($LASTEXITCODE -ne 0 -or -not $runtimeId) { throw "Cannot identify this checkout." }
 # Reuse an existing API, never terminate another listener.
 $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($existing) {
     try {
         $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
         if ($health.status -eq "ok" -and $null -ne $health.engine_running) {
+            if ($health.runtime_id -ne $runtimeId) {
+                Write-Warning "Another build is serving this port. Finish any active response and restart with Start-Local.ps1. Nothing was stopped."
+                exit 1
+            }
             if ($health.PSObject.Properties.Name -notcontains "generation_contract" -or $health.generation_contract -ne 2 -or $health.PSObject.Properties.Name -notcontains 'targeted_continuation' -or $health.PSObject.Properties.Name -notcontains 'model_selection_contract' -or $health.model_selection_contract -ne 1) {
                 Write-Warning "The running ThinkFrame backend predates the current generation controls. Save your work and restart it when ready. No process was stopped."
             }
@@ -114,15 +139,20 @@ if (Get-NetTCPConnection -LocalPort $LlamaPort -State Listen -ErrorAction Silent
 # 6. Start FastAPI backend (which also auto-starts & warms up llama-server.exe when model is present)
 $bindHost = if ($LocalWifi -or $env:THINKFRAME_HOST -eq "0.0.0.0") { "0.0.0.0" } else { "127.0.0.1" }
 Write-Host "Launching FastAPI backend on http://${bindHost}:$Port ..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $PythonExe -ArgumentList "-m", "uvicorn", "ai_app.api:app", "--host", $bindHost, "--port", "$Port" -WorkingDirectory $PSScriptRoot -PassThru -WindowStyle Hidden
+$backendArgs = @("-m", "uvicorn", "ai_app.api:app", "--host", $bindHost, "--port", "$Port")
+if ($DesktopSession) {
+    $backendArgs = @("-m", "ai_app.desktop_host", $DesktopSession, $bindHost, "$Port")
+}
+$proc = Start-Process -FilePath $PythonExe -ArgumentList $backendArgs -WorkingDirectory $PSScriptRoot -PassThru -WindowStyle Hidden
 
 # 7. Wait for readiness
 $ready = $false
 for ($i = 0; $i -lt 45; $i++) {
+    if ($DesktopSession -and $proc.HasExited) { break }
     Start-Sleep -Milliseconds 500
     try {
         $h = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 5
-        if ($h.status -eq "ok") {
+        if ($h.status -eq "ok" -and $h.runtime_id -eq $runtimeId) {
             $ready = $true
             Write-Host "ThinkFrame AI V3 ready! Model: $($h.active_model) | Engine running: $($h.engine_running) | Online: $($h.online)" -ForegroundColor Green
             break

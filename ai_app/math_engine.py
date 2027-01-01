@@ -5,8 +5,9 @@ import json
 import re
 import subprocess
 import sys
-import tempfile
-from pathlib import Path
+import ast
+import time
+from decimal import Decimal
 from typing import Any
 
 _PREFIX_RE = re.compile(
@@ -47,7 +48,7 @@ def _try_unit_conversion(raw: str) -> dict[str, Any] | None:
     )
     if not m:
         return None
-    val = float(m.group(1))
+    val = Decimal(m.group(1))
     src = m.group(2).lower()
     dst = m.group(3).lower()
     if src in _UNIT_FACTORS and dst in _UNIT_FACTORS:
@@ -55,7 +56,7 @@ def _try_unit_conversion(raw: str) -> dict[str, Any] | None:
         dim_d, fac_d = _UNIT_FACTORS[dst]
         if dim_s != dim_d:
             return {"ok": False, "error": f"Incompatible units: {src} ({dim_s}) vs {dst} ({dim_d})."}
-        out = round(val * fac_s / fac_d, 10)
+        out = round(val * Decimal(str(fac_s)) / Decimal(str(fac_d)), 10)
         out_str = str(int(out)) if out == int(out) else f"{out:.6f}".rstrip("0").rstrip(".")
         return {"ok": True, "result": out_str, "exact": f"{out_str} {dst}", "unit": dst, "kind": "unit_conversion"}
     return None
@@ -71,11 +72,13 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
         mr = re.search(r"(\d+(?:\.\d+)?)\s*%", low)
         mt = re.search(r"(\d+(?:\.\d+)?)\s*years?", low)
         if mp and mr and mt:
-            p = float(mp.group(1).replace(",", ""))
-            r = float(mr.group(1)) / 100.0
-            t = float(mt.group(1))
-            n = 12.0 if "monthly" in low else (4.0 if "quarterly" in low else (2.0 if "semi-annual" in low or "half-yearly" in low else 1.0))
-            amount = p * ((1.0 + r / n) ** (n * t))
+            p = Decimal(mp.group(1).replace(",", ""))
+            r = Decimal(mr.group(1)) / 100
+            t = Decimal(mt.group(1))
+            n = 12 if "monthly" in low else 4 if "quarterly" in low else 2 if "semi-annual" in low or "half-yearly" in low else 1
+            if n*t > 1200 or r > 100:
+                return None
+            amount = p * (1 + r/n)**(n*t)
             ci = amount - p
             return {
                 "ok": True,
@@ -87,7 +90,7 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
     # 2. Average / mean of a list of numbers
     m_avg = re.search(r"\b(?:average|mean)\s+of\s+([-\d.,\s]+(?:and\s+[-\d.]+)?)", low)
     if m_avg:
-        nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m_avg.group(1))]
+        nums = [Decimal(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m_avg.group(1))]
         if len(nums) >= 2:
             avg = sum(nums) / len(nums)
             out_str = str(int(avg)) if avg == int(avg) else f"{avg:.6f}".rstrip("0").rstrip(".")
@@ -96,9 +99,9 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
     # 3. Percentage change: from A to B
     m_pct = re.search(r"percentage\s+(?:increase|decrease|change)\s+from\s+(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)", low)
     if m_pct:
-        a, b = float(m_pct.group(1)), float(m_pct.group(2))
+        a, b = Decimal(m_pct.group(1)), Decimal(m_pct.group(2))
         if a != 0:
-            pct = ((b - a) / abs(a)) * 100.0
+            pct = ((b - a) / abs(a)) * 100
             out_str = str(int(pct)) if pct == int(pct) else f"{pct:.4f}".rstrip("0").rstrip(".")
             return {"ok": True, "result": f"{out_str}%", "exact": f"{out_str}%", "kind": "percentage_change"}
 
@@ -135,12 +138,22 @@ def _extract_equation(raw: str) -> str | None:
     return None
 
 
-def evaluate_math(expression_or_code: str, timeout: int = 10) -> dict[str, Any]:
+def expression_answer(raw):
+    """Run a complete numeric list before the single-expression SymPy fallback."""
+    from .calculations import expression_answer as batch
+    return batch(raw)
+
+
+def evaluate_math(expression_or_code: str, timeout: int = 10, *, cancelled=None) -> dict[str, Any]:
     """Execute deterministic Python math/data computation in an isolated subprocess."""
     raw = (expression_or_code or "").strip()
-    if not raw:
-        return {"ok": False, "error": "Empty expression."}
+    if not raw or len(raw)>1000 or re.search(r"\d{40}",raw):
+        return {"ok":False,"error":"Provide a short numeric expression."}
 
+    if __package__ and any(delimiter in raw for delimiter in ("\n",";","|")):
+        batch = expression_answer(raw)
+        if batch and "=" in batch:
+            return {"ok":True, "result":batch, "kind":"batch"}
     unit_res = _try_unit_conversion(raw)
     if unit_res is not None:
         return unit_res
@@ -154,76 +167,91 @@ def evaluate_math(expression_or_code: str, timeout: int = 10) -> dict[str, Any]:
     if not code and not eq_str:
         return {"ok": False, "error": "Empty expression."}
 
-    # Block dangerous imports/builtins in expression/script
-    forbidden = ("os.system", "subprocess", "socket", "shutil", "open(", "__import__", "eval(", "exec(", "urllib", "httpx")
-    lower = (code + " " + (eq_str or "")).lower()
-    for bad in forbidden:
-        if bad in lower:
-            return {"ok": False, "error": f"Disallowed operation in math sandbox: {bad}"}
-
-    runner = f"""
-import json, math, decimal
-from decimal import Decimal
-import sympy as sp
-
-result_obj = {{"ok": True, "result": None, "latex": None, "stdout": ""}}
-try:
-    eq_str = {json.dumps(eq_str)}
-    if eq_str and "=" in eq_str:
-        lhs_s, rhs_s = eq_str.split("=", 1)
-        lhs = sp.sympify(lhs_s)
-        rhs = sp.sympify(rhs_s)
-        syms = sorted(list((lhs - rhs).free_symbols), key=lambda s: s.name)
-        if syms:
-            sols = sp.solve(sp.Eq(lhs, rhs), syms[0])
-            sol_str = ", ".join(str(s) for s in sols) if isinstance(sols, list) else str(sols)
-            result_obj["result"] = sol_str
-            result_obj["exact"] = f"{{syms[0]}} = {{sol_str}}"
-            result_obj["latex"] = sp.latex(sols)
-            print(json.dumps(result_obj))
-            raise SystemExit(0)
-
-    expr = {json.dumps(code)}
     try:
-        parsed = sp.sympify(expr)
-        simplified = sp.simplify(parsed)
-        numeric = None
-        try:
-            if simplified.is_number:
-                numeric = str(sp.N(simplified, 15))
-        except Exception:
-            pass
-        result_obj["result"] = numeric if numeric is not None else str(simplified)
-        result_obj["exact"] = str(simplified)
-        result_obj["latex"] = sp.latex(simplified)
-    except Exception:
-        import numpy as np
-        ns = {{"sp": sp, "np": np, "math": math, "Decimal": Decimal}}
-        val = eval(compile(expr, "<math>", "eval"), {{"__builtins__": {{"abs": abs, "min": min, "max": max, "sum": sum, "len": len, "round": round, "range": range}}}}, ns)
-        result_obj["result"] = str(val)
-except SystemExit:
-    pass
-except Exception as exc:
-    result_obj = {{"ok": False, "error": str(exc)}}
-print(json.dumps(result_obj))
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
-        f.write(runner)
-        tmp_path = Path(f.name)
+        with subprocess.Popen([sys.executable, "-I", __file__], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,
+                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
+            deadline = time.monotonic()+min(10,timeout)
+            data=json.dumps([code,eq_str])
+            try:
+                while time.monotonic()<deadline:
+                    if cancelled and cancelled():
+                        return {"ok":False,"error":"Cancelled"}
+                    try:
+                        output,_=proc.communicate(data, timeout=.1)
+                        if not proc.returncode:
+                            return json.loads(output)
+                        break
+                    except subprocess.TimeoutExpired:
+                        data=None
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        pass
+    return {"ok":False, "error":"Unsupported expression or calculation limit reached."}
 
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(tmp_path)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if proc.returncode != 0:
-            return {"ok": False, "error": proc.stderr.strip() or "Math execution failed."}
-        return json.loads(proc.stdout.strip().splitlines()[-1])
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "Math evaluation timed out."}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    finally:
-        tmp_path.unlink(missing_ok=True)
+
+def calculate(code, equation):
+    import sympy as sp
+    import operator
+    binary = {ast.Add:operator.add,ast.Sub:operator.sub,ast.Mult:operator.mul,
+              ast.Div:operator.truediv,ast.Pow:operator.pow,ast.Mod:operator.mod,ast.FloorDiv:operator.floordiv}
+    funcs = {"sqrt":sp.sqrt,"sin":sp.sin,"cos":sp.cos,"tan":sp.tan,"log":sp.log,
+             "abs":sp.Abs,"factorial":sp.factorial,"isprime":sp.isprime,"exp":sp.exp}
+    def expression(source):
+        source = source.strip()
+        tree = ast.parse(source,mode="eval")
+        if len(list(ast.walk(tree)))>100:
+            raise ValueError
+        def visit(node):
+            if isinstance(node,ast.Constant) and type(node.value) in (int,float):
+                literal = ast.get_source_segment(source,node)
+                if re.fullmatch(r"(?:\d+\.?\d*|\.\d+)",literal):
+                    return sp.Rational(literal)
+            if isinstance(node,ast.Name):
+                if node.id=="pi": return sp.pi
+                if node.id=="E": return sp.E
+                if re.fullmatch("[a-zA-Z]",node.id): return sp.Symbol(node.id)
+            if isinstance(node,ast.UnaryOp) and isinstance(node.op,(ast.UAdd,ast.USub)):
+                return visit(node.operand)*(-1 if isinstance(node.op,ast.USub) else 1)
+            if isinstance(node,ast.BinOp) and type(node.op) in binary:
+                a,b=visit(node.left),visit(node.right)
+                if isinstance(node.op,ast.Pow):
+                    if not b.is_Integer or abs(b)>128 or (a.is_Rational and
+                            max(int(a.p).bit_length(),int(a.q).bit_length())*abs(int(b))>8192):
+                        raise ValueError
+                return binary[type(node.op)](a,b)
+            if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and not node.keywords and len(node.args)==1:
+                name=node.func.id
+                arg=visit(node.args[0])
+                if name in ("factorial","isprime") and (not arg.is_Integer or arg<0 or arg>(500 if name=="factorial" else 10**15)):
+                    raise ValueError
+                return funcs[name](arg)
+            raise ValueError
+        return visit(tree.body)
+
+    if equation:
+        lhs,rhs=map(expression,equation.split("="))
+        delta=lhs-rhs
+        symbols=lhs.free_symbols|rhs.free_symbols
+        if len(symbols)!=1: raise ValueError
+        x,=symbols
+        poly=sp.Poly(delta,x)
+        if poly.degree()>4: raise ValueError
+        if poly.is_zero:
+            return dict(ok=True,result="Identity",exact="All values in the original domain")
+        roots=sp.solve(delta,x)
+        if any(sp.simplify(lhs.subs(x,v)-rhs.subs(x,v))!=0 for v in roots): raise ValueError
+        result=", ".join(map(str,roots)) or "No solution"
+        return dict(ok=True,result=result,exact=str(x)+" = "+result,latex=sp.latex(roots))
+    result=expression(code)
+    if isinstance(result,bool): return dict(ok=True,result=str(result),exact=str(result))
+    if result.has(sp.nan,sp.zoo,sp.oo,-sp.oo): raise ValueError
+    value=sp.N(result,15) if result.is_number and not result.is_Integer else result
+    return dict(ok=True,result=str(value),exact=str(result),latex=sp.latex(result))
+
+
+if __name__=="__main__":
+    print(json.dumps(calculate(*json.load(sys.stdin))))

@@ -62,3 +62,9 @@ node_modules/
 !.env.example
 !.env.*.example
 
+
+# Reproducible Windows desktop packages
+/desktop/sdk/
+/desktop/package/
+/desktop/ThinkFrame-AI-Setup.exe
+/desktop/ThinkFrame.ico

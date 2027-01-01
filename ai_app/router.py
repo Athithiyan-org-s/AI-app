@@ -36,7 +36,7 @@ class TaskRoute:
 
 
 _GREETING_RE = re.compile(
-    r"^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you(?:\s+so\s+much)?|"
+    r"^(?:hi|hello|helo|hlo|hey|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you(?:\s+so\s+much)?|"
     r"ok|okay|cool|bye|goodbye|how\s+are\s+you(?:\s+doing)?|வணக்கம்|நன்றி)[!.,?\s]*$",
     re.IGNORECASE,
 )
@@ -134,7 +134,7 @@ _CONCISE_RE = re.compile(
     re.IGNORECASE,
 )
 _FOLLOWUP_RE = re.compile(
-    r"^(?:improve\s+this(?:\s+prompt)?|refine\s+(?:this|it)|make\s+it\s+\w+|give\s+only\s+[\w\s]+|"
+    r"^(?:could you elaborate|why (?:so|is that)|how about|do the same|explain that|and then|make (?:this|that) shorter|is that right|what about (?:it|this|that)|give me (?:the )?next|explain again|is (?:it|this|that) correct|continue from where|improve\s+this(?:\s+prompt)?|refine\s+(?:this|it)|make\s+it\s+\w+|give\s+only\s+[\w\s]+|"
     r"continue|go\s+on|explain\s+(?:further|more)|why|how|fix\s+(?:this|it)|give\s+tip\s+\d+|"
     r"finish\s+the\s+list|what\s+about\b)",
     re.IGNORECASE,
@@ -149,7 +149,7 @@ _TANGLISH = re.compile(
     r"\b(?:enna(?:nga)?|ep+adi|epdi|edhukku|ethukku|yenna|enakku|ennaku|idhu|ithu|adha|athai|"
     r"sollu(?:nga)?|solunga|sollunga|pannu(?:nga|ngal)?|panunga|puriyala|puriyara|puriyura|"
     r"venum|vendam|vendaam|illama|illaama|irukku|iruku|irukka|konjam|innum|romba|"
-    r"theriyala|naama|neenga|naan|pathi|maadhiri|maari|sariya|vilakkam|kudunga|kodunga)\b", re.I)
+    r"theriyala|purila|puriyala|sollunga|konjam|intha|adhula|aduthu|naama|neenga|naan|pathi|maadhiri|maari|sariya|vilakkam|kudunga|kodunga)\b", re.I)
 
 
 def extract_constraints(prompt: str) -> dict[str, Any]:
@@ -157,6 +157,11 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     text = (prompt or "").strip()
     low = text.lower()
     constraints: dict[str, Any] = {}
+    from .task_planner import section_scope
+    scope = section_scope(text)
+    if scope:
+        intro, headings = scope
+        return {**extract_constraints(intro), "sectioned":True, "subtasks":headings}
 
     if re.search(r"\b(?:only\s+valid\s+json|valid\s+json\s+only|return\s+only\s+json|json\s+only)\b", low):
         constraints["only_json"] = True
@@ -166,11 +171,21 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         r"|\b(python|javascript|typescript|sql|html)\s+code\s+only\b",
         low,
     )
+    if re.search(r"\b(?:code only|only (?:the )?code|return just code)\b",low):
+        constraints["only_code"]=True
     if m_only_code:
         constraints["only_code"] = True
         constraints["code_language"] = (m_only_code.group(1) or m_only_code.group(2) or "").lower()
 
     word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    for count in re.finditer(r"\b(?:in |using )?exactly[ -]+(\d{1,4}|one|two|three|four|five)[ -]+(words?|paragraphs?|sentences?)\b", low):
+        n = int(count[1]) if count[1].isdigit() else word_to_num[count[1]]
+        constraints[{"word":"exact_words","paragraph":"exact_paragraphs","sentence":"sentence_count"}[count[2].rstrip("s")]] = n
+    if re.search(r"\b(?:as a|in a|use a|return a) (?:markdown )?table\b", low):
+        constraints["require_table"] = True
+    headings = re.search(r"(?im)^(?:required )?headings:\s*([^\n]+)", low)
+    if headings:
+        constraints["required_headings"] = [h.strip() for h in headings[1].split(",") if h.strip()]
     m_sent = re.search(r"\b(?:in|using)\s+(?:exactly\s+)?(\d+|one|two|three|four|five)\s+sentences?\b", low)
     if m_sent:
         raw_n = m_sent.group(1)
@@ -180,6 +195,10 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     if m_words:
         constraints["word_count"] = int(m_words.group(1))
 
+    limit = re.search(r"\b(under|at most|no more than|fewer than|up to) (\d{1,4}) words?\b",low)
+    if limit:
+        constraints["max_words"]=int(limit[2])-int(limit[1] in ("under","fewer than"))
+        constraints.pop("word_count",None)
     explicit = list(re.finditer(
         r"\b(?:in|into|use|switch to|reply|answer|speak|respond)\s+(?:simple\s+|plain\s+)?"
         r"(tamil|english|spanish|french|german|hindi|th?anglish)\b|"
@@ -616,7 +635,7 @@ def configure_effort(route: TaskRoute, requested: str, prompt: str, history: lis
             if route.context_strategy == "greeting":
                 route.reasoning_effort = "fast"
             return "instant"
-        level = "high" if score >= 5 and context_limit >= 4096 else "medium" if context_limit >= 3072 else "low"
+        level = "extra_high" if score >= 8 and context_limit >= 6144 else "high" if score >= 5 and context_limit >= 4096 else "medium" if context_limit >= 3072 else "low"
 
     depth, cap, temperature, continuations, review = _PROFILES[level]
     route.model_role = "ministral-instruct" if level == "instant" else "ministral-reasoning"

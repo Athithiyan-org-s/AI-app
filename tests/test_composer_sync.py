@@ -124,3 +124,22 @@ def test_replay_keeps_continuation_target_and_safe_activity():
     gs.publish("run", {"type": "delta", "text": " continued"})
     assert gs.snapshot("chat", "run", 0, 1)[2] == " continued"
     assert gs.snapshot("chat", "unrelated", 0, 0) is None
+
+
+def test_replay_cursor_reset_and_cancel_do_not_cross_streams():
+    gs = GenerationState()
+    assert gs.begin("req1", "chat1", target=5, base="intro")
+    gs.publish("req1", {"type":"delta","text":" tail"})
+    assert gs.snapshot("chat1","req1",0,1)[2]==" tail"
+    gs.publish("req1", {"type":"reset"})
+    gs.publish("req1", {"type":"delta","text":"replacement"})
+    assert gs.snapshot("chat1","req1",0,2)[0:3]==(1,1,"replacement")
+    assert gs.snapshot("chat1","req1",1,1)[2]==""
+    gs.request_cancel("req1")
+    gs.publish("req1", {"type":"delta","text":"late"})
+    assert gs.snapshot("chat1","req1",1,0)[2]=="replacement"
+    gs.cancel("req1")
+    assert gs.snapshot("chat1","req1",1,0) is None
+    assert gs.begin("req2","chat2")
+    gs.publish("req1", {"type":"delta","text":"wrong"})
+    assert not gs.snapshot("chat2","req2",0,0)[2]

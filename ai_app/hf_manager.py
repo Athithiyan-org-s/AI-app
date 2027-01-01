@@ -13,6 +13,7 @@ from typing import Any
 
 from .config import AppConfig, CONFIG
 from .gguf_info import inspect_gguf
+from . import model_policy as policy
 
 
 @dataclass
@@ -49,7 +50,7 @@ def detect_quantization(filename: str) -> str:
 class HuggingFaceManager:
     def __init__(self, config: AppConfig = CONFIG):
         self.config = config
-        self.config.ensure_dirs()
+        # Discovery must also work while removable storage is absent.
         self._lock = threading.Lock()
         self._downloads: dict[str, DownloadState] = {}
         self._meta_path = self.config.hf_root / "configurations" / "inventory.json"
@@ -65,7 +66,6 @@ class HuggingFaceManager:
             "embeddings": self.config.hf_root / "embeddings",
         }
         d = mapping.get(category, self.config.hf_root / "models" / category)
-        d.mkdir(parents=True, exist_ok=True)
         return d
 
     def _load_meta(self) -> dict[str, Any]:
@@ -78,13 +78,41 @@ class HuggingFaceManager:
 
     def _save_meta(self, data: dict[str, Any]) -> None:
         self._meta_path.parent.mkdir(parents=True, exist_ok=True)
-        self._meta_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        policy.atomic_json(self._meta_path,data)
+
+    def register_local_models(self):
+        """Merge approved descriptors once, without claiming unverified weights are ready."""
+        if not self._meta_path.is_file():
+            return
+        with policy.lock:
+            raw=self._meta_path.read_bytes()
+            records=json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(records,dict):
+                return
+            changed=False
+            for role,spec in policy.manifest(self.config).items():
+                if not policy.discovered(self.config,spec):
+                    continue
+                item=records.setdefault(str(spec.path(self.config)),{})
+                if not isinstance(item,dict):
+                    continue
+                identity={"id":role,"size_bytes":spec.size,"sha256":spec.sha or None,
+                          "practical_context":spec.context,"family":role.split("-")[0],
+                          "template":"gguf","vision":role==policy.INSTANT}
+                if item.get("tfa_local")!=identity:
+                    item["tfa_local"]=identity
+                    changed=True
+            if changed and self._meta_path.read_bytes()==raw:
+                self._save_meta(records)
 
     def list_inventory(self) -> list[dict[str, Any]]:
         meta = self._load_meta()
         items: list[dict[str, Any]] = []
         roles = {self.approved(role): role for role in ("instruct", "reasoning", "vision", "diffusion")}
+        languages={p:role for role,p in self.language_models().items()}
+        roles.update(languages)
         scan_dirs = [
+            *((role,self.category_dir(role)) for role in policy.manifest(self.config) if role.startswith("qwen3")),
             ("ministral-instruct", self.category_dir("ministral-instruct")),
             ("ministral-reasoning", self.category_dir("ministral-reasoning")),
             ("merged", self.category_dir("merged")),
@@ -110,8 +138,9 @@ class HuggingFaceManager:
                     "name": p.name,
                     "category": cat,
                     "approved_role": roles.get(p),
-                    "model_id": p.name if roles.get(p) in ("instruct", "reasoning") else None,
-                    "gguf": inspect_gguf(p) if roles.get(p) in ("instruct", "reasoning") else None,
+                    "model_id": p.name if roles.get(p) in policy.manifest(self.config) else None,
+                    "runtime": self.describe(roles[p]) if roles.get(p) in policy.manifest(self.config) else None,
+                    "gguf": inspect_gguf(p) if roles.get(p) in policy.manifest(self.config) else None,
                     "path": str(p),
                     "size_bytes": size,
                     "size_mb": round(size / (1024 * 1024), 1),
@@ -120,9 +149,39 @@ class HuggingFaceManager:
                     "repo_id": info.get("repo_id", ""),
                     "revision": info.get("revision", ""),
                     "sha256": info.get("sha256", ""),
-                    "verified": bool(info.get("verified", False)),
+                    "verified": (policy.verified.get(str(p))==[policy.stamp(p),policy.manifest(self.config)[languages[p]].sha] if p in languages and languages[p].startswith("qwen3")
+                                 else bool(info.get("verified", False))),
                 })
         return sorted(items, key=lambda x: (x["category"], x["name"]))
+
+    def language_models(self):
+        models={}
+        for role,spec in policy.manifest(self.config).items():
+            if not policy.discovered(self.config,spec):
+                continue
+            if role in (policy.INSTANT,policy.REASON) and not self.approved(role.split("-")[1]):
+                continue
+            models[role]=spec.path(self.config)
+        return models
+
+    def describe(self,role):
+        spec=policy.manifest(self.config)[role]
+        path=spec.path(self.config)
+        info=inspect_gguf(path)
+        state=dict(policy.health.get(role,{}))
+        if not policy.discovered(self.config,spec):
+            state["state"]="unavailable"
+        elif policy.cooling(role):
+            state["state"]="cooling_down"
+        else:
+            state.setdefault("state","discovered")
+        return dict(id=role,family=role.split("-")[0],path=str(path),size=spec.size,
+                    quantization="UD-Q2_K_XL" if role==policy.CODER else "Q4_K_M",
+                    resident=state.get("state") in ("loaded","ready","inference"),
+                    checksum=spec.sha or None,architecture=info.get("general.architecture"),
+                    tokenizer=info.get("tokenizer.ggml.model"),template="gguf",context=spec.context,
+                    modalities=["text","vision"] if role==policy.INSTANT else ["text"],
+                    reasoning=role in (policy.REASON,policy.DEEP),cpu=True,gpu_offload=True,**state)
 
     def approved(self, role: str) -> Path | None:
         cfg = self.config
@@ -171,6 +230,7 @@ class HuggingFaceManager:
         from huggingface_hub import hf_hub_download
 
         target_dir = self.category_dir(category)
+        target_dir.mkdir(parents=True,exist_ok=True)
         tid = task_id or f"{repo_id}/{filename}"
         st = DownloadState(
             task_id=tid,

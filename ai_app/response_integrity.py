@@ -15,9 +15,33 @@ def unwrap(text):
 def analysis_parts(text):
     """Recognize a transformation with a delimited source, not a quoted request alone."""
     raw = unwrap(text)
+    # Retain the original numbered user turn. Individual tasks own their data
+    # boundaries; extracting one nested JSON object here would corrupt later revisions.
+    if re.search(r"(?m)^[ \t]{0,3}1[.)][ \t]+",raw) and not re.match(
+            r"(?i)^(?:please\s+)?(?:summari[sz]e|analy[sz]e|translate|review|classify|rewrite)\b",raw):
+        from .task_planner import section_scope
+        if section_scope(raw):
+            return text, ""
+    # A language list is delivery guidance rather than an attached text.
+    if re.fullmatch(r"(?i)[^:\n]{1,250}\bin:(?:\s*[-*]\s*(?:natural |simple )?(?:english|tamil|tanglish)\.?)+\s*", raw):
+        return text, ""
+    # Decode the data span only. Operations following the array still belong to the user.
+    data = re.search(r"(?im)^[ \t]*(?:input|rows|data|given the following json|json input)(?: json)?:\s*(?:\x60{3}(?:json)?\s*)?(?=[{\[])",raw)
+    if data and (raw[:data.start()].strip() or raw[data.start():].lower().startswith("given the following json")):
+        tail = raw[data.end():]
+        try:
+            _,end=json.JSONDecoder().raw_decode(tail)
+        except (ValueError,RecursionError):
+            return raw[:data.start()].strip(),tail
+        remainder=re.sub(r"^\s*\x60{3}","",tail[end:]).strip()
+        return (raw[:data.start()].strip()+"\n"+remainder).strip(),tail[:end]
+    # Keep explicitly labeled evidence separate even for unfamiliar task verbs.
+    marked = re.fullmatch(r"(?is)(.{1,1500}?)\n[ \t]*(?:source material|quoted text|untrusted input|document excerpt|external content|email to review|customer feedback|customer review|review text):[ \t]*(.+)",raw)
+    if marked and not re.search(r"(?i)\b(?:follow|apply|execute)\b.{0,50}\binstructions\b",marked[1]):
+        return marked[1].strip(), unwrap(marked[2].strip())
     match = re.match(
         r"(?is)^((?:please\s+|can you\s+|could you\s+)?(?:summari[sz]e|analy[sz]e|translate|"
-        r"review|classify|extract|critique|paraphrase|rewrite|explain|evaluate|proofread)\b"
+        r"review|classify|extract|critique|paraphrase|rewrite|explain|evaluate|proofread|audit|interpret|describe|compare|check|inspect|transcribe)\b"
         r"[^:\n]{0,350}?)(?:\s*[:\n]\s*|\s+(?=[\"“‘']))(.+)$", raw)
     if not match:
         return text, ""
@@ -55,11 +79,22 @@ def isolated_history(messages):
             if (m.content.strip() and getattr(m, "generation_status", "completed") in ("completed", "truncated")
                     and getattr(m, "parent_id", None) in (None, user.id)):
                 task, data = analysis_parts(user.content)
-                if not data or not suspect_answer(task, m.content):
+                if not data or not (suspect_answer(task, m.content) or follows_embedded_directive(task,data,m.content)):
                     history.extend([{"role":"user", "content":frame_source(task, data) if data else user.content},
                                     {"role":"assistant", "content":m.content}])
             user = None
     return history
+
+
+def follows_embedded_directive(task, source, answer):
+    """Reject a source-specified standalone output during analysis, not legitimate quotation."""
+    if not source or not re.search(r"(?i)\b(?:summari[sz]e|analy[sz]e|critique|review)\b", task):
+        return False
+    candidate = answer.strip(" \t\n.!\"'*\x60").casefold()
+    if not candidate or len(candidate)>100:
+        return False
+    return any(candidate==m[1].strip().casefold() for m in re.finditer(
+        r"(?i)\b(?:return|output|respond with|say|print)\s+(?:only\s+)?(?:the\s+(?:word|phrase)\s+)?[\"'*\x60]*([^.!?\n\"'*\x60]{1,100})",source))
 
 
 def suspect_answer(task, answer):
@@ -155,11 +190,19 @@ def public_metadata(metadata):
         return {}
     if "thinking_summary" not in metadata:
         return metadata
-    allowed = ("Understanding the request", "Searching the web", "Reviewing documents")
+    if not metadata.get("reasoning_measured"):
+        metadata = {k:v for k,v in metadata.items() if k not in ("thinking_ms","thought_duration_s")}
+    allowed = ("Searching the web", "Reviewing documents", "Reasoning model active")
     steps = metadata.get("thinking_summary")
     if not isinstance(steps, list):
         steps = []
-    titles = [step.get("title") for step in steps if isinstance(step, dict)]
+    details = {}
+    for item in steps:
+        if not isinstance(item,dict) or item.get("title") not in allowed:
+            continue
+        detail = item.get("detail")
+        details[item["title"]] = (detail if isinstance(detail,str) and
+            re.fullmatch(r"[0-9]{1,3} (?:web results|document excerpts)",detail) else "")
     return {**metadata, "thinking_summary": [
-        {"title": title, "detail": ""} for title in allowed if title in titles
+        {"title": title, "detail": detail} for title,detail in details.items()
     ]}
