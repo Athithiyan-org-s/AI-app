@@ -5103,10 +5103,9 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
     padding: 0 14px;
   }
   #temp-chat-btn {
-    display: none;
-  }
-  #menu-temp-chat-mobile {
-    display: flex;
+    display: inline-flex;
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 

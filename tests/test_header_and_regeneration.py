@@ -19,10 +19,27 @@ from ai_app.database import DatabaseManager  # noqa: E402
 
 
 @pytest.fixture()
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
     db_path = tmp_path / "regen_suite.sqlite3"
-    api.db = DatabaseManager(db_path)
-    return TestClient(api.app)
+    from ai_app import context_manager
+    count = context_manager.count_tokens
+    def offline_count(text, *args, **kwargs):
+        return count(text,"")
+    monkeypatch.setattr(context_manager,"count_tokens",offline_count)
+    monkeypatch.setattr(api,"count_tokens",offline_count)
+    database = DatabaseManager(db_path)
+    monkeypatch.setattr(api, "db", database)
+    monkeypatch.setattr(api.title_queue, "db", database)
+    monkeypatch.setattr(api.policy,"health",{})
+    monkeypatch.setattr(api.policy,"failures",api.policy.deque())
+    # Fake stream tests must not allocate a real worker or depend on host VRAM.
+    monkeypatch.setattr(api.engine,"ensure_resident",lambda *a,**kw: None)
+    monkeypatch.setattr(api.engine.telemetry,"context_length",4096)
+    monkeypatch.setattr(api.hf_manager,"language_models",lambda: {
+        api.policy.INSTANT:Path(api.CONFIG.default_instruct_file),
+        api.policy.REASON:Path(api.CONFIG.default_reasoning_file)})
+    yield TestClient(api.app)
+    database.close()
 
 
 def _fake_stream(reply_text: str, *, finish_reason: str = "stop", cancel_after_one: bool = False, fail_mid: bool = False):
@@ -65,7 +82,7 @@ def test_h01_to_h20_header_and_ui_structure(client):
     js = Path("web/app.js").read_text(encoding="utf-8")
 
     # H01: ThinkFrame AI branding in header
-    assert '<span class="brand-title">ThinkFrame AI</span>' in html
+    assert '<span class="brand-id-label">ThinkFrame AI</span>' in html
     # H02: Removal of V3 from header
     assert 'model-switcher-ver' not in html
     # H03: Removal of model dropdown from header
@@ -77,23 +94,16 @@ def test_h01_to_h20_header_and_ui_structure(client):
     assert 'id="status"' not in html
     # H06 & H07: Sidebar collapse & expand controls
     assert 'id="close-sidebar"' in html and 'id="open-sidebar"' in html
-    # H08: Temporary chat button & mobile menu item
-    assert 'id="temp-chat-btn"' in html and 'id="menu-temp-chat-mobile"' in html
+    # H08: One shared temporary chat button on desktop and mobile
+    assert 'id="temp-chat-btn"' in html and 'aria-label="Toggle temporary chat"' in html
     # H09: Share conversation button
     assert 'id="share-chat-btn"' in html
-    # H10 - H15: More options menu items (Rename, Pin, Move to project, Branch, Export, Archive, Delete)
-    for mid in (
-        "menu-rename-chat",
-        "menu-pin-chat",
-        "menu-move-project",
-        "menu-branch-chat",
-        "menu-export-chat",
-        "menu-archive-chat",
-        "menu-delete-chat",
-    ):
-        assert mid in html
-    # H16: Automatic model selection active
-    assert "Automatic Model Routing" in html
+    # H10-H15: header actions, per-message branching and conversation export.
+    for mid in ("ctm-rename","ctm-pin","ctm-move","ctm-archive","ctm-delete","share-export-btn"):
+        assert f'id="{mid}"' in html
+    assert "Branch in new chat" in js
+    # H16: Auto is selectable in the TFA model menu.
+    assert 'data-mode="auto"' in html and "TFA 1.1 Auto" in html
     # H17: Developer mode (Models & Diagnostics) hidden by default, accessible when enabled
     assert 'data-stab="developer"' in html and 'id="pref-dev-mode"' in html
     assert 'id="models-refresh-btn"' in html and 'id="models-load-btn"' in html and 'id="models-unload-btn"' in html
@@ -102,16 +112,16 @@ def test_h01_to_h20_header_and_ui_structure(client):
     # H19: Mobile responsive layout rules
     assert "@media (max-width: 768px)" in css and "#temp-chat-btn" in css
     # H20: Keyboard accessibility (Escape, role="menu", aria-label, aria-expanded)
-    assert 'role="menu"' in html and 'aria-label="More options"' in html and 'event.key === "Escape"' in js
+    assert 'role="menu"' in html and 'aria-controls="conv-title-menu"' in html and 'event.key === "Escape"' in js
 
     # Also verify live API endpoints for rename, pin, archive, branch, delete
     c = client.post("/api/chats", json={"title": "Header Test"}).json()
     cid = c["id"]
     assert client.patch(f"/api/chats/{cid}", json={"title": "Renamed Chat", "pinned": True}).json()["pinned"] is True
     assert client.patch(f"/api/chats/{cid}", json={"archived": True}).json()["archived"] is True
-    listed = client.get("/api/chats").json()
+    listed = client.get("/api/chats").json()["chats"]
     assert all(x["id"] != cid for x in listed)
-    assert any(x["id"] == cid for x in client.get("/api/chats?include_archived=true").json())
+    assert any(x["id"] == cid for x in client.get("/api/chats?include_archived=true").json()["chats"])
     assert client.delete(f"/api/chats/{cid}").json()["deleted"] is True
 
 
@@ -132,9 +142,10 @@ def test_h01_to_h20_header_and_ui_structure(client):
     ("R10", "Enakku Python loops simple ah explain pannu."),
 ])
 def test_r01_to_r10_regeneration_categories(client, case_id, prompt):
+    language_sample = "\u0baa\u0b9f\u0bcd\u0b9f\u0bbf\u0baf\u0bb2\u0bc8 \u0bae\u0bbe\u0bb1\u0bcd\u0bb1\u0bb2\u0bbe\u0bae\u0bcd. " if case_id == "R09" else ""
     cid = client.post("/api/chats", json={"title": case_id}).json()["id"]
     with patch.object(api.engine, "is_running", return_value=True), \
-         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(f"Initial {case_id} answer")):
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(language_sample + f"Initial {case_id} answer")):
         r1 = client.post("/api/chat", json={"chat_id": cid, "message": prompt, "use_web_search": False})
         assert r1.status_code == 200
         evs1 = _parse_ndjson(r1)
@@ -145,7 +156,7 @@ def test_r01_to_r10_regeneration_categories(client, case_id, prompt):
     asst_id = chat_before["messages"][1]["id"]
 
     with patch.object(api.engine, "is_running", return_value=True), \
-         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(f"Regenerated {case_id} answer")):
+         patch.object(api.engine, "stream_chat", side_effect=_fake_stream(language_sample + f"Regenerated {case_id} answer")):
         r2 = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
         assert r2.status_code == 200
         evs2 = _parse_ndjson(r2)
@@ -183,6 +194,12 @@ def test_r11_to_r20_consecutive_cancel_fail_and_version_nav(client):
         rc = client.post("/api/retry", json={"chat_id": cid, "message_id": asst_id, "use_web_search": False})
         assert any(e["type"] == "cancelled" for e in _parse_ndjson(rc))
     assert client.get(f"/api/chats/{cid}").json()["messages"][1]["version_count"] == 6
+
+    with api.db.session() as sess:
+        message = sess.get(api.Message, asst_id)
+        assert message.content == "Version 6"
+        drafts = api._parse_versions(message)[5]["retry_drafts"]
+        assert [item["content"] for item in drafts.values()] == ["Partial"]
 
     # R14: Regenerate immediately after cancellation succeeds -> 7 versions
     with patch.object(api.engine, "is_running", return_value=True), \
@@ -244,10 +261,10 @@ def test_r21_to_r30_branching_persistence_continue_and_cleanup(client):
     assert restored_a1["messages"][3]["content"] == "Answer B1"
 
     # R27: Backend / engine unavailable returns clean error without overwriting
-    with patch.object(api.engine, "is_running", return_value=False):
+    with patch.object(api.engine, "is_running", return_value=False), patch.object(api.hf_manager, "language_models", return_value={}):
         r_unavail = client.post("/api/retry", json={"chat_id": cid, "message_id": a1_id, "use_web_search": False})
         evs = _parse_ndjson(r_unavail)
-        assert any(e["type"] == "error" and e.get("code") == "model_not_found" for e in evs)
+        assert any(e["type"] == "error" and e.get("code") == "model_initialization_failed" for e in evs)
 
     # R28-R30: Continue endpoint & slot-status cleanup check
     with patch.object(api.engine, "is_running", return_value=True), \
@@ -325,14 +342,13 @@ def test_split_overlap_and_duplicate_generation():
 
 
 def test_effort_inventory_tracks_removed_and_restored_weights(monkeypatch, tmp_path):
-    path = tmp_path / "approved.gguf"
-    monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: None)
-    monkeypatch.setattr(api.hf_manager, "find_reasoning_gguf", lambda: None)
+    path = tmp_path / api.CONFIG.default_instruct_file
+    monkeypatch.setattr(api.hf_manager, "language_models", lambda: {})
     saved = api.RetryReq(chat_id="a", thinking_effort="instant")
     with pytest.raises(api.HTTPException) as exc:
         api._check_saved_effort(saved)
     assert exc.value.status_code == 409
-    monkeypatch.setattr(api.hf_manager, "find_primary_instruct_gguf", lambda: path)
+    monkeypatch.setattr(api.hf_manager, "language_models", lambda: {api.policy.INSTANT:path})
     api._check_saved_effort(saved)
     assert api._approved_choices() == {"instant": path.name}
 
@@ -414,7 +430,7 @@ def test_saved_model_conflict_and_unknown_id_are_actionable(client):
 
 def test_settings_initializes_selected_reasoning_model_without_defaults(monkeypatch):
     target = Path(api.CONFIG.default_reasoning_file)
-    monkeypatch.setattr(api.hf_manager, "find_reasoning_gguf", lambda: target)
+    monkeypatch.setattr(api.hf_manager, "language_models", lambda: {api.policy.REASON:target})
     with patch.object(api.engine, "ensure_resident") as acquire, patch.object(api.engine, "is_running", return_value=False):
         api.engine_start(api.EngineStartReq(model_name="TFA 1.1 Thinking"))
         acquire.assert_called_once_with(target, api.optimizer)

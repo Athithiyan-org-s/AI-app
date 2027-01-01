@@ -1161,7 +1161,7 @@ def _approved_choices():
     choices={}
     for effort,primary in (("instant",policy.INSTANT),("low",policy.REASON),
                             ("medium",policy.REASON),("high",policy.REASON),("extra_high",policy.REASON)):
-        if any(k in inventory and not policy.cooling(k) for k in (primary,*policy.FALLBACKS[primary])):
+        if primary in inventory and not policy.cooling(primary):
             choices[effort]=CONFIG.default_instruct_file if effort=="instant" else CONFIG.default_reasoning_file
     return choices
 
@@ -1253,10 +1253,13 @@ def chat_stream(req: ChatMessageReq):
     if req.temporary:
         if req.image_paths or req.autonomous or req.attached_resources:
             raise HTTPException(400, "Linked resources require a saved chat.")
-        from .vision import temporary_images
         from PIL import Image
+        uploads = req.uploaded_files + ([req.uploaded_file] if req.uploaded_file else [])
+        images = []
         try:
-            images = temporary_images(req.uploaded_files + ([req.uploaded_file] if req.uploaded_file else []))
+            if uploads:
+                from .vision import temporary_images
+                images = temporary_images(uploads)
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
             raise HTTPException(422,"Choose up to four readable PNG, JPEG or WebP images.") from exc
         if images and not req.message.strip():
@@ -1368,6 +1371,16 @@ def chat_stream(req: ChatMessageReq):
             title_queue.enqueue(req.chat_id, clean_message, "")
         except Exception:
             logging.warning("Immediate title unavailable for chat %s", req.chat_id)
+            from .title_gen import semantic_title, topic_fallback
+            try:
+                fallback = semantic_title(clean_message[:600]) or topic_fallback(clean_message[:600])
+                if fallback == "New chat":
+                    fallback = "Greeting"
+                with db.session() as session:
+                    session.query(Chat).filter_by(id=req.chat_id, title_state="open").update(
+                        {Chat.title:fallback, Chat.title_state:"generic"}, synchronize_session=False)
+            except Exception:
+                logging.warning("Fallback title unavailable")
     if clean_message:
         _index_saved_answer(user_msg_id, req.chat_id, clean_message)
     return _build_generation_response(
@@ -2883,13 +2896,12 @@ def _build_generation_response(
                 user_cancelled = user_cancelled or engine.cancelled(req_id)
                 if defer_display:
                     parts.clear()
-                if mode == "retry" and released and target_message_id is not None and user_cancelled:
+                if mode == "retry" and released and target_message_id is not None:
                     visible = "".join(released).rstrip()
                     if visible.strip():
-                        reason = "cancelled" if user_cancelled else "interrupted"
                         try:
-                            _save_final(visible, engine.telemetry.active_model,
-                                        {reason:True, "finish_reason":reason})
+                            persist(lambda: _checkpoint_retry_draft(
+                                chat_id, target_message_id, req, req_id, visible, user_cancelled))
                         except Exception as exc:
                             logging.error("Retry checkpoint failed for %s (%s)",req_id,type(exc).__name__)
                 if mode == "continue" and parts:
@@ -3191,6 +3203,22 @@ def _finalize_version(m: Message, meta: dict[str, Any]) -> None:
         m.generation_status = "truncated" if m.finish_reason == "length" else "completed"
     m.generation_id = meta.get("request_id") or m.generation_id
     m.updated_at = utc_now()
+
+
+def _checkpoint_retry_draft(chat_id, message_id, owner, request_id, text, cancelled):
+    """Preserve partial text without selecting a broken revision or changing descendants."""
+    with db.session() as sess:
+        chat = _require_user_chat(sess, chat_id)
+        active, _ = _resolve_active_branch_messages(list(chat.messages))
+        _, message = _continuation_target(active, owner)
+        if message.id != message_id:
+            raise HTTPException(409, "The original response changed.")
+        versions = _parse_versions(message)
+        current = versions[message.selected_version or 0]
+        drafts = current.setdefault("retry_drafts", {})
+        drafts.setdefault(request_id, {"content":text, "created_at":utc_now(),
+                                       "status":"cancelled" if cancelled else "interrupted"})
+        message.versions_json = json.dumps(versions, ensure_ascii=False)
 
 
 def _append_message_version(

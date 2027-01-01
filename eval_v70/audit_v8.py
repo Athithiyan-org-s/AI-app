@@ -140,6 +140,24 @@ def main():
                     print(i,round(time.monotonic()-start,1),ascii(page.locator("main").inner_text()[-950:]),flush=True)
                 browser.close()
                 return
+            if os.getenv("V8_MOBILE"):
+                click("new-chat")
+                page.set_viewport_size({"width":360,"height":720})
+                shot("temporary-"+os.environ["V8_MOBILE"])
+                print("temporary control visible",page.is_visible("#temp-chat-btn"),flush=True)
+                if page.is_visible("#temp-chat-btn"):
+                    click("temp-chat-btn")
+                    page.locator("#temp-chat-badge").wait_for()
+                    page.fill("#message","What is 35 + 28?")
+                    click("send")
+                    page.wait_for_timeout(1700)
+                    shot("temporary-response")
+                    page.get_by_text("63",exact=True).wait_for()
+                    print(ascii(page.locator("main").inner_text()[-350:]),flush=True)
+                    click("temp-chat-btn")
+                    assert not page.is_visible("#temp-chat-badge")
+                browser.close()
+                return
             if os.getenv("V8_CHART"):
                 click("new-chat")
                 page.fill("#message","Create a bar chart from this CSV:\\nTeam,Net change\\nNorth,12\\nSouth,-9\\nCentral,6".replace("\\n",chr(10)))
