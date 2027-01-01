@@ -33,6 +33,7 @@ def test_completion_gate_blocks_missing_v5_capabilities():
     modes = {}
     for name in ("Instant","Medium","High","Extra High"):
         mode = modes[name] = copy.deepcopy(full_state)
+        mode["capability_registry"] = {cap:dict(status="verified",revision="synthetic-test",evidence=[name+cap]) for cap in spec["required_capabilities"]}
         for review in mode["reviewed_rounds"]:
             review["reasoning_benefit_evidence"] = "fixture"
             for case in review["cases"]:
@@ -42,6 +43,10 @@ def test_completion_gate_blocks_missing_v5_capabilities():
                     reasoning_allocation="shared", first_token_ms=250, completion_ms=2000)
     full_state["mode_reviews"] = modes
     assert check_completion_gate(full_state,spec)["allowed"]
+    artifact = modes["Instant"]["capability_registry"]["download_xlsx"]
+    artifact["status"]="implemented"
+    assert not check_completion_gate(full_state,spec)["allowed"]
+    artifact["status"]="verified"
     medium = modes["Medium"]["reviewed_rounds"][0]["cases"][0]["runtime"]
     medium["effort"]="instant"
     assert not check_completion_gate(full_state,spec)["allowed"]

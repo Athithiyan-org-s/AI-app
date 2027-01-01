@@ -19,7 +19,7 @@ def run():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=False, args=["--start-maximized"])
         page = browser.new_context(no_viewport=True).new_page()
-        page.set_default_timeout(12000)
+        page.set_default_timeout(45000)
         origin = load_spec()["app_url"]
         page.goto(origin)
         page.bring_to_front()
@@ -39,12 +39,31 @@ def run():
             try:
                 if stop.is_visible():
                     raise RuntimeError("A response is active")
+                if job.get("download"):
+                    fmt = job["download"]
+                    if fmt not in ("csv","xlsx","docx","md","txt","json","pptx","py","pdf"):
+                        raise ValueError("Unsupported format")
+                    card = answers.last
+                    card.hover()
+                    control = card.locator("select.artifact-export").filter(has=page.locator(f'option[value="get:{fmt}"]')).first
+                    with page.expect_download(timeout=30000) as event:
+                        control.select_option("get:"+fmt)
+                    name = "review-"+str(int(job["id"]))+"."+fmt
+                    event.value.save_as(folder / name)
+                    record(dict(id=job["id"],download=name))
+                    continue
                 if job.get("new"):
                     begin_temporary_chat(page)
                 if temporary.get_attribute("aria-pressed")!="true":
                     raise RuntimeError("Refusing non-isolated submission")
                 if job.get("effort"):
                     set_effort(page,job["effort"])
+                if job.get("files"):
+                    paths = [(folder / name).resolve() for name in job["files"]]
+                    if any(p.parent != folder.resolve() or not p.is_file() for p in paths):
+                        raise ValueError("Only isolated evaluation fixtures are allowed")
+                    page.locator("#file").set_input_files(paths)
+                    page.wait_for_function("() => !attachmentReading && Boolean(attachment)",timeout=30000)
                 before = answers.count()
                 box.fill(job["prompt"])
                 t=time.monotonic()

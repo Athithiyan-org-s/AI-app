@@ -55,6 +55,25 @@ def check_health(app_url: str = "http://127.0.0.1:8000", approved_models: list[s
     }
 
 
+def coverage_registry(state, spec):
+    """Separate observed functionality from source availability and missing evidence."""
+    registry = {}
+    for capability in spec["required_capabilities"]:
+        by_mode = {}
+        for mode in ("Instant","Medium","High","Extra High"):
+            review = state.get("mode_reviews",{}).get(mode,{})
+            entry = review.get("capability_registry",{}).get(capability,{})
+            status = entry.get("status","unverified")
+            if status not in {"verified","implemented","defective","missing","blocked","unverified"}:
+                status = "unverified"
+            if status == "verified" and (not entry.get("evidence") or
+                    entry.get("revision") != state.get("evaluated_revision")):
+                status = "unverified"
+            by_mode[mode] = status
+        registry[capability] = by_mode
+    return registry
+
+
 def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Independently audit each mode and the cross-mode evidence."""
     state = load_state() if state is None else state
@@ -62,6 +81,7 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
     result = _quality_gate(state, spec)
     modes = ("Instant", "Medium", "High", "Extra High")
     result["modes"] = {}
+    result["coverage"] = coverage_registry(state,spec)
     evidence = set()
     count = spec["acceptance_gates"]["min_consecutive_unseen_rounds"]
     common = [None] * count
@@ -72,6 +92,9 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
             continue
         checked = _quality_gate(record, spec)
         errors = checked["reasons"]
+        for capability, statuses in result["coverage"].items():
+            if statuses[name] != "verified":
+                errors.append("unverified_capability:"+capability)
         rounds = record.get("reviewed_rounds", [])[-count:]
         if record.get("evaluated_revision") != state.get("evaluated_revision"):
             errors.append("different_revision")
