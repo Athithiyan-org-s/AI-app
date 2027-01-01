@@ -863,6 +863,7 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
                 cell = ws.cell(r_idx, c_idx)
                 if isinstance(val, str) and val.startswith("="):
                     cell.value = val
+                    cell.data_type = "s"
                 elif isinstance(val, (int, float)):
                     cell.value = val
                 else:

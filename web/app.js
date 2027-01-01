@@ -1146,8 +1146,9 @@ function createArtifactCard(initial) {
 
     const sizeText = formatBytesLabel(data.size_bytes);
     sizeSpan.textContent = sizeText ? fmt + " · " + sizeText : fmt;
-    if (Number.isFinite(data.page_count) && data.page_count > 0) {
-      pagesSpan.textContent = data.page_count + (data.page_count === 1 ? " page" : " pages");
+    const unit = { PDF: "page", XLSX: "sheet", PPTX: "slide" }[fmt];
+    if (unit && Number.isFinite(data.page_count) && data.page_count > 0) {
+      pagesSpan.textContent = data.page_count + " " + unit + (data.page_count === 1 ? "" : "s");
       pagesSpan.hidden = false;
     } else {
       pagesSpan.textContent = "";

@@ -462,8 +462,45 @@ def _stream_llm_text(engine: Any, messages: list[dict[str, str]], *, max_tokens:
     yield ("text", "".join(chunks))
 
 
+def csv_export(intent, prompt):
+    """Only direct, complete data conversions. Leave analytical requests to planning."""
+    import csv
+    import io
+    if not intent or intent.action != "create" or intent.target_pages or intent.parent_artifact_id:
+        return None
+    instruction, _, data = prompt.strip().partition("\n")
+    if not re.fullmatch(
+        r"(?i)(?:please )?(?:create|make|generate|export|build) (?:an? )?"
+        r"(?:pdf|word|docx|excel|xlsx|powerpoint|pptx)(?: document| spreadsheet| presentation| file)? "
+        r"from (?:this|the following) csv(?: data)?\s*:?", instruction.strip()
+    ) or intent.format not in {"pdf","docx","xlsx","pptx"}:
+        return None
+    try:
+        grid = list(csv.reader(io.StringIO(data), strict=True))
+    except csv.Error:
+        return None
+    if not 2 <= len(grid) <= 101 or not 2 <= len(grid[0]) <= 8:
+        return None
+    if any(len(row) != len(grid[0]) or any(len(cell)>64 or "\n" in cell for cell in row) for row in grid):
+        return None
+    headers, rows = grid[0], grid[1:]
+    if not all(h.strip() for h in headers):
+        return None
+    title = " / ".join(headers[:3])
+    if intent.format == "pptx":
+        lines = ["   |   ".join(f"{h}: {v}" for h,v in zip(headers,row)) for row in rows]
+        if any(len(line) > 90 for line in lines):
+            return None
+        sections = [{"heading": f"Records {i+1} to {min(i+5,len(rows))}", "bullets": lines[i:i+5]}
+                    for i in range(0,len(rows),5)]
+    else:
+        sections = [{"heading":"Records", "table":{"headers":headers,"rows":rows}}]
+    return {"title":title,"sections":sections}
+
+
 def iter_artifact_pipeline(
     *,
+    supplied_spec: dict | None = None,
     intent: ArtifactIntent,
     chat_id: str,
     user_id: str,
@@ -476,7 +513,11 @@ def iter_artifact_pipeline(
 ) -> Iterator[tuple[str, Any]]:
     """Stream status/heartbeat ticks while executing multi-stage artifact planning, generation, quality review, and persistence."""
     artifact_id = uuid.uuid4().hex
-    safe_name = sanitize_filename(intent.filename, intent.format)
+    filename = intent.filename
+    if supplied_spec and filename.lower().startswith("generated_document."):
+        filename = re.sub(r"[^a-zA-Z0-9]+", "_", supplied_spec["title"]).strip("_")[:60] or "Table"
+        filename += "." + intent.format
+    safe_name = sanitize_filename(filename, intent.format)
     base_data_dir = getattr(config, "data_dir", None) or config.db_path.parent
     storage_dir = base_data_dir / "artifacts" / re.sub(r"[^\w\-]", "_", chat_id)
     storage_dir.mkdir(parents=True, exist_ok=True)
@@ -515,7 +556,9 @@ def iter_artifact_pipeline(
         )
 
         # Stage 1: Generate structured specification (instant deterministic conversion when parent_spec exists)
-        if intent.action == "convert" and parent_spec and (parent_spec.get("sections") or parent_spec.get("sheets") or parent_spec.get("rows")):
+        if supplied_spec is not None:
+            spec = supplied_spec
+        elif intent.action == "convert" and parent_spec and (parent_spec.get("sections") or parent_spec.get("sheets") or parent_spec.get("rows")):
             yield ("status", "Converting document")
             spec = dict(parent_spec)
         else:
@@ -647,7 +690,9 @@ def iter_artifact_pipeline(
             validation_status="valid",
             spec=spec,
         )
-        yield ("done", updated or record)
+        if not updated or updated.get("status") != "ready":
+            raise RuntimeError("File metadata was not committed")
+        yield ("done", updated)
     except InterruptedError:
         db.update_artifact(artifact_id, status="cancelled", validation_status="invalid")
         out_path.unlink(missing_ok=True)

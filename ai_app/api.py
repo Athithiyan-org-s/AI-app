@@ -66,7 +66,7 @@ from .response_quality import (
 )
 from .artifact_formats import MIME, SOURCE, export_bytes
 from .artifact_intent import detect_artifact_intent
-from .artifact_pipeline import iter_artifact_pipeline, run_artifact_pipeline
+from .artifact_pipeline import csv_export, iter_artifact_pipeline, run_artifact_pipeline
 from .draft_guard import DraftGuard
 from .router import EFFORTS, classify_request, configure_effort
 from .structured_response import parse_response_blocks, revise_writing
@@ -1171,7 +1171,7 @@ def _approved_choices():
     inventory=hf_manager.language_models()
     choices={}
     for effort,primary in (("instant",policy.INSTANT),("low",policy.REASON),
-                            ("medium",policy.GENERAL),("high",policy.REASON),("extra_high",policy.DEEP)):
+                            ("medium",policy.REASON),("high",policy.REASON),("extra_high",policy.REASON)):
         if any(k in inventory and not policy.cooling(k) for k in (primary,*policy.FALLBACKS[primary])):
             choices[effort]=CONFIG.default_instruct_file if effort=="instant" else CONFIG.default_reasoning_file
     return choices
@@ -1929,11 +1929,15 @@ def _build_generation_response(
 
         # One resident model. A successful fallback allocation is reusable even
         # when a fresh optimizer recommendation would choose another KV size.
+        supplied_spec = None
         primary, routing_reason=policy.choose(route,prompt,effort_override,previous_turns,engine._resident_role)
         if mode == "chat" and not getattr(req, "autonomous", False):
             _pre_arts = db.list_chat_artifacts(chat_id) if not getattr(req, "temporary", False) else []
-            if detect_artifact_intent(prompt, raw_history, has_uploaded_docs=bool(source_data or getattr(req, "attached_resources", None)), prior_artifacts=_pre_arts) is not None:
-                primary = engine._resident_role if (engine.is_running() and engine._resident_role) else policy.INSTRUCT
+            initial_artifact = detect_artifact_intent(prompt, raw_history, has_uploaded_docs=bool(source_data or getattr(req, "attached_resources", None)), prior_artifacts=_pre_arts)
+            if initial_artifact is not None:
+                if not (section_plan or req.temporary or req.attached_resources or source_data):
+                    supplied_spec = csv_export(initial_artifact, original_input)
+                primary = engine._resident_role if (engine.is_running() and engine._resident_role) else policy.INSTANT
                 routing_reason = "artifact_generation"
         if section_plan:
             primary=section_preference(section_plan,effort_override) or primary
@@ -1942,11 +1946,11 @@ def _build_generation_response(
         minimum=max(1024,min(8192,required_input//3+1024))
         execution=policy.Execution(hf_manager,engine,optimizer,req_id,primary,routing_reason,minimum)
         timing.update(route_reason=routing_reason,preferred=primary)
-        if not section_plan and (not engine.is_running() or engine._resident_role!=primary):
+        if not supplied_spec and not section_plan and (not engine.is_running() or engine._resident_role!=primary):
             yield emit({"type":"status","phase":"loading"})
         load_start=time.perf_counter()
         try:
-            selected_role=primary if section_plan else execution.acquire()
+            selected_role=primary if section_plan or supplied_spec else execution.acquire()
         except InterruptedError:
             raise
         except RuntimeError:
@@ -2209,7 +2213,7 @@ def _build_generation_response(
         # Native downloadable artifact generation / editing / conversion
         if mode == "chat" and not getattr(req, "autonomous", False):
             prior_artifacts = db.list_chat_artifacts(chat_id) if not getattr(req, "temporary", False) else []
-            art_intent = detect_artifact_intent(
+            art_intent = initial_artifact if supplied_spec else detect_artifact_intent(
                 prompt,
                 raw_history,
                 has_uploaded_docs=bool(doc_context or source_data),
@@ -2222,6 +2226,7 @@ def _build_generation_response(
                 try:
                     for kind, payload in iter_artifact_pipeline(
                         intent=art_intent,
+                        supplied_spec=supplied_spec,
                         chat_id=chat_id,
                         user_id="local-user",
                         db=db,
@@ -2250,20 +2255,16 @@ def _build_generation_response(
                     yield emit({"type": "cancelled"})
                     return
                 except Exception as exc:
-                    yield emit({"type": "error", "code": "artifact_failed", "message": f"Failed to generate {art_intent.format.upper()} file: {exc}"})
+                    policy.log.warning("artifact failed: %s",type(exc).__name__)
+                    yield emit({"type": "error", "code": "artifact_failed", "message": f"The {art_intent.format.upper()} file could not be created."})
                     return
 
                 assert artifact is not None
                 _add_thinking_step("artifact", "Creating file", f"{artifact['filename']} ready")
-                page_note = f" ({artifact['page_count']} pages)" if artifact.get("page_count") else ""
-                reply_text = (
-                    f"Generated **{artifact['filename']}**{page_note}."
-                    if art_intent.only_file
-                    else f"I have created **{artifact['filename']}**{page_note}. You can preview or download it below."
-                )
-                saved_info = _save_final(reply_text, engine.telemetry.active_model, {"finish_reason": "stop", "artifact_id": artifact["id"], "ttft_ms": elapsed()})
+                reply_text = f"Created **{artifact['filename']}**."
+                saved_info = _save_final(reply_text, "local-export" if supplied_spec else engine.telemetry.active_model, {"finish_reason": "stop", "artifact_id": artifact["id"], "ttft_ms": elapsed()})
                 if saved_info.get("message_id"):
-                    db.update_artifact(artifact["id"], message_id=saved_info["message_id"])
+                    persist(lambda: db.update_artifact(artifact["id"], message_id=saved_info["message_id"]))
                     artifact["message_id"] = saved_info["message_id"]
                 completed_cleanly = True
                 yield emit({"type": "artifact", "artifact": artifact})
@@ -3685,21 +3686,38 @@ def list_chat_artifacts_endpoint(chat_id: str) -> dict[str, Any]:
 
 
 def _resolve_safe_artifact_path(artifact_id: str) -> tuple[dict[str, Any], Path]:
-    art = db.get_artifact(artifact_id, include_internal=True)
+    art = db.get_artifact(artifact_id, user_id="local-user", include_internal=True)
     if not art or art.get("status") != "ready":
         raise HTTPException(404, "Artifact not found.")
+    with db.session() as session:
+        _require_user_chat(session, art["chat_id"])
     base_dir = (getattr(CONFIG, "data_dir", None) or CONFIG.db_path.parent).resolve()
     file_path = (base_dir / art["storage_ref"]).resolve()
-    if not file_path.is_relative_to(base_dir) or not file_path.is_file():
+    if not file_path.is_relative_to(base_dir / "artifacts" / art["chat_id"]) or not file_path.is_file():
         raise HTTPException(404, "Artifact file is missing.")
     return art, file_path
+
+
+def _artifact_bytes(art, path):
+    for attempt in range(3):
+        try:
+            data = path.read_bytes()
+            if data and (not art.get("size_bytes") or len(data) == art["size_bytes"]):
+                return data
+        except (FileNotFoundError, PermissionError):
+            break
+        except OSError:
+            pass
+        if attempt < 2:
+            time.sleep(.1 * 2**attempt)
+    raise HTTPException(503, "The file could not be read.")
 
 
 @app.get("/api/artifacts/{artifact_id}/download")
 def download_artifact_endpoint(artifact_id: str):
     art, file_path = _resolve_safe_artifact_path(artifact_id)
     return Response(
-        content=file_path.read_bytes(),
+        content=_artifact_bytes(art, file_path),
         media_type=art["mime_type"],
         headers={
             "Content-Disposition": f'attachment; filename="{art["filename"]}"',
@@ -3712,8 +3730,10 @@ def download_artifact_endpoint(artifact_id: str):
 @app.get("/api/artifacts/{artifact_id}/preview")
 def preview_artifact_endpoint(artifact_id: str):
     art, file_path = _resolve_safe_artifact_path(artifact_id)
+    if art["mime_type"] != "application/pdf":
+        return download_artifact_endpoint(artifact_id)
     return Response(
-        content=file_path.read_bytes(),
+        content=_artifact_bytes(art, file_path),
         media_type=art["mime_type"],
         headers={
             "Content-Disposition": f'inline; filename="{art["filename"]}"',
