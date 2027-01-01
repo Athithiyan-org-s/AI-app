@@ -34,7 +34,7 @@ def arithmetic(expression):
     text = expression.translate(str.maketrans("×÷−", "*/-"))
     text = re.sub(MONEY, "", text).strip()
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
-    text = re.sub(r"(?i)\s+of\s+", "*", text)
+    text = re.sub(r"(?i)(?<=%)\s*of\s*|\s+of\s+", "*", text)
     text = re.sub(r"(?i)(?<=\d)\s*x\s*(?=\d)", "*", text)
     text = re.sub(r"(\d*\.?\d+)\s*%", r"(\1/100)", text)
     if not re.fullmatch(r"[\d.()+*/ \t-]+", text):
@@ -213,10 +213,13 @@ def date_answer(text, now=None):
     from .local_answers import local_clock
     from datetime import datetime, date, timedelta
     normalized = " ".join(text.lower().split())
+    normalized = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\s+(\d{4})\b",r"\2 \1 \3",normalized)
     dates = re.findall(r"\b(?:[a-z]+ \d{1,2},? \d{4}|\d{4}-\d\d-\d\d)\b", normalized)
     if len(dates)==2 and ("day" in normalized or re.fullmatch(r".+ to .+[.?]?",normalized)) and not re.search(r"\b24[ -]?hours?|\d:\d",normalized):
         def parse(s):
-            return date.fromisoformat(s) if s[0].isdigit() else datetime.strptime(s.replace(",",""), "%B %d %Y").date()
+            if s[0].isdigit():
+                return date.fromisoformat(s)
+            return datetime.strptime(s.replace(",",""), ("%b" if len(s.split()[0])==3 else "%B")+" %d %Y").date()
         try:
             n = abs((parse(dates[1])-parse(dates[0])).days)
             return f"{n} calendar day" + ("s" if n!=1 else "")
@@ -243,3 +246,89 @@ def inconsistent_equations(text):
         except (ValueError,ArithmeticError,SyntaxError,RecursionError):
             continue
     return False
+
+
+def capacity_profit(text, *, reserved_count=None, summary=False):
+    """Single-price fixed-cost event planning. Decline ambiguous or tiered pricing."""
+    from math import ceil
+    s = " ".join(text.lower().split())
+    if not re.search(r"\bbreak[- ]?even\b",s) or not re.search(r"\bprofit\b",s):
+        return None
+    if re.search(r"\b(?:tax|discount|commission|refund|gst|additional|early bird|fees?|sponsor|per hour|per day)\b",s):
+        return None
+    currency = set(re.findall(MONEY,s))
+    if len(currency)!=1:
+        return None
+    symbol = currency.pop()
+    amounts = list(re.finditer(re.escape(symbol)+r"\s*("+NUMBER+r")",s))
+    if len(amounts)!=4:
+        return None
+    data = {}
+    for i,m in enumerate(amounts):
+        left = s[amounts[i-1].end() if i else 0:m.start()].strip()
+        right = s[m.end():amounts[i+1].start() if i+1<len(amounts) else None].strip()
+        if re.match(r"per (?:paying )?(?:guest|attendee|participant|person|ticket|student|visitor)\b",right) and not re.search(r"ticket(?:s| price)?(?: cost| at)?$",left):
+            key = "variable"
+        elif re.search(r"(?:tickets?|admission|entry|ticket price|registration)(?: cost| costs| at| is| fee| price| are| sell for|:)*$",left):
+            key = "price"
+        elif re.match(r"(?:net )?profit\b", right) or re.search(r"(?:clear|earn|profit(?: target)?(?: of)?|net|make)$",left):
+            key = "target"
+        elif re.match(r"flat\b",right) or re.search(r"(?:hire|rent|rental|venue|room|fixed costs?|booking)(?: costs?| is|:| of)*$",left):
+            key = "fixed"
+        else:
+            return None
+        if key in data:
+            return None
+        data[key] = Decimal(m[1].replace(",",""))
+    cap = re.search(r"\b(?:capacity(?: is| of|:)?|seats|holds|fits|limit of) (\d{1,6})\b",s)
+    if not cap:
+        return None
+    seats = int(cap[1])
+    reserved = re.search(r"\b(?:including|includes|of which|with) (\d+|one|two|three|four|five) (?:non[- ]paying )?(?:instructors?|staff|organizers?|trainers?|hosts?|teachers?|helpers?|facilitators?)\b",s)
+    if reserved_count is not None:
+        seats -= reserved_count
+    elif reserved:
+        seats -= int(reserved[1]) if reserved[1].isdigit() else "zero one two three four five".split().index(reserved[1])
+    elif re.search(r"\b(?:including|includes|staff|instructors?|reserved|hosts?)\b",s):
+        return None
+    unit = data["price"]-data["variable"]
+    fixed, goal = data["fixed"],data["target"]
+    if seats<=0 or unit<=0 or fixed<=0 or goal<=0:
+        return None
+    minimum, target = (ceil(Fraction(v)/Fraction(unit)) for v in (fixed,fixed+goal))
+    revenue = seats*data["price"]
+    profit = revenue-fixed-seats*data["variable"]
+    if profit!=seats*unit-fixed or not (target-1)*unit-fixed<goal<=target*unit-fixed:
+        return None
+    def money(v):
+        return symbol+format(v,",f")
+    if summary:
+        delta = goal-profit
+        return (f"Profit: {money(profit)}. Shortfall: {money(delta)}." if delta>=0 else
+                f"Profit: {money(profit)}. No shortfall ({money(-delta)} above target).")
+    return (f"{'Yes' if target<=seats else 'No'}. You can sell {seats} tickets. Each contributes {money(unit)} after variable costs.\n\n"
+            f"- Break-even: {minimum} tickets to cover {money(fixed)}.\n"
+            f"- For {money(goal)} profit: {target} tickets ({money(target*unit-fixed)} profit).\n"
+            f"- At capacity: {money(revenue)} revenue, {money(revenue-profit)} costs, "
+            f"{money(profit)} profit, a {profit*100/revenue:.2f}% margin.")
+
+
+def capacity_revision(prompt, history):
+    """Recompute from the latest user-supplied plan, never from assistant totals."""
+    if not re.search(r"(?i)\b(?:profit|shortfall|short|sell[- ]?out|surplus|break[- ]?even)\b",prompt):
+        return None
+    if re.search(MONEY+r"|\b(?:tax|discount|fee|increase|lower|raise|decrease)\b",prompt,re.I):
+        return None
+    people = r"(?:instructors?|staff|organizers?|teachers?|hosts?|trainers?|facilitators?)"
+    match = re.search(r"(?i)\b(\d+|two|three|four|five|second|third|fourth|fifth) "+people+r"\b",prompt)
+    if not match:
+        return None
+    number = match[1].lower()
+    count = int(number) if number.isdigit() else next(i for i,v in enumerate(
+        ("","one first","two second","three third","four fourth","five fifth")) if number in v.split())
+    if re.search(r"(?i)\b(?:additional|extra|more|fewer)\b",prompt):
+        return None
+    previous = next((m["content"] for m in reversed(history) if m["role"]=="user"),"")
+    if not previous or not capacity_profit(previous):
+        return None
+    return capacity_profit(previous,reserved_count=count,summary=True)

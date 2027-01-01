@@ -192,7 +192,8 @@ def public_metadata(metadata):
         return metadata
     if not metadata.get("reasoning_measured"):
         metadata = {k:v for k,v in metadata.items() if k not in ("thinking_ms","thought_duration_s")}
-    allowed = ("Searching the web", "Reviewing documents", "Reasoning model active")
+    allowed = ("Searching the web", "Reviewing documents", "Reasoning model active",
+               "Processing multiple questions", "Checking calculations", "Checking requirements", "Validating results")
     steps = metadata.get("thinking_summary")
     if not isinstance(steps, list):
         steps = []
@@ -202,7 +203,7 @@ def public_metadata(metadata):
             continue
         detail = item.get("detail")
         details[item["title"]] = (detail if isinstance(detail,str) and
-            re.fullmatch(r"[0-9]{1,3} (?:web results|document excerpts)",detail) else "")
+            re.fullmatch(r"(?:[0-9]{1,3} (?:web results|document excerpts)|Question [0-9]{1,2})",detail) else "")
     return {**metadata, "thinking_summary": [
         {"title": title, "detail": detail} for title,detail in details.items()
     ]}

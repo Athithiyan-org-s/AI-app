@@ -155,13 +155,17 @@ def number_answer(text):
         return f"{minutes//60} h {minutes%60} min" + (" (overnight)" if b<a else "")
 
 def verified_answer(text, now=None):
-    from .calculations import date_answer, quadratic, sales_answer
+    from .calculations import capacity_profit, date_answer, quadratic, sales_answer
     if not 1 <= len(text) <= 5000:
         return None
     try:
         with localcontext() as ctx:
             ctx.prec = 64
-            return (sales_answer(text) or quadratic(text) or date_answer(text,now)
+            from .section_support import calendar_facts, grounded_facts
+            factual = grounded_facts(text) or calendar_facts(text)
+            if factual:
+                return factual
+            return (capacity_profit(text) or sales_answer(text) or quadratic(text) or date_answer(text,now)
                     or calendar_answer(text.strip(),now) or number_answer(text))
     except (ValueError, DecimalException, OverflowError):
         return None

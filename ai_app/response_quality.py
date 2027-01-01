@@ -156,6 +156,12 @@ def build_system_prompt(
         task_notes.append("Resolve references against the latest relevant exchange. Preserve unchanged requirements. Continue from the last completed step without repeating it.")
     if "max_words" in c:
         task_notes.append(f"Use at most {c['max_words']} words.")
+    if c.get("bullet_count"):
+        task_notes.append("Use exactly "+str(c["bullet_count"])+" short Markdown bullets. No sub-bullets or separate headings.")
+    if c.get("release_safety"):
+        task_notes.append("For deployment decisions distinguish observed evidence from proposed safeguards. Never promise availability or data safety based on vendor assurances. Do not invent acceptable losses, deadlines, recovery targets or approvals. Require tested restoration and rollback with verified integrity, explicit risk acceptance and maintenance authorization before recommending release.")
+    if c.get("visual_exclusions"):
+        task_notes.append("Include these exclusions verbatim in the brief: "+", ".join(c["visual_exclusions"]))
     if c.get("exact_words"):
         task_notes.append(f"Use exactly {c['exact_words']} words. Hyphenated compounds count once. Do not add a word-count note.")
     if c.get("exact_paragraphs"):
@@ -534,8 +540,53 @@ def word_count(text):
     return len(re.findall(r"[^\W_](?:[\u0bbe-\u0bcd\u0bd7]|[-‑’'][^\W_]|[^\W_])*",prose))
 
 
+def refine_prose(text,c):
+    """Keep negative design constraints and apply meaning-preserving copy edits."""
+    if c.get("only_json") or c.get("only_code") or not text.strip() or chr(96)*3 in text:
+        return text
+    missing = [part for part in c.get("visual_exclusions",[]) if part not in text.lower()]
+    if missing:
+        text=text.strip().strip('“”"').rstrip(".")+". "+", ".join(missing).capitalize()+"."
+    target = c.get("exact_words")
+    if not target:
+        return text
+    text=counted_prose(text).strip('“”"')
+    if target>250 or "\n" in text or c.get("target_language") not in (None,"English"):
+        return text
+    # Only shorten optional modifiers or expand standard contractions. Do not
+    # truncate sentences, delete supplied constraints or pad to force a pass.
+    for pattern,replacement in (
+        (r"\bin order to\b","to"),(r"\ba wide range of\b","various"),
+        (r"\bdue to the fact that\b","because"),(r"\bas well as\b","and"),
+        (r"\b(?:very|really|especially|particularly|visually|carefully|beautifully|gently|clearly|perfectly) ",""),
+        (r"^Create an? (?:image|illustration|view) of ","Show "),
+        (r"^Generate an? (?:image|illustration|view) of ","Show "),
+        (r"\bdon't\b","do not"),(r"\bwe're\b","we are"),
+    ):
+        for m in reversed(list(re.finditer(pattern,text))):
+            candidate=text[:m.start()]+replacement+text[m.end():]
+            if abs(word_count(candidate)-target)<abs(word_count(text)-target):
+                text=candidate
+    return text
+
+
 def contract_errors(text, c):
     errors = []
+    if c.get("instruction_artifact") and re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]",text):
+        errors.append("contract:instructions_only")
+    if c.get("bullet_count") and len(re.findall(r"(?m)^\s*[-*•]\s+",text))!=c["bullet_count"]:
+        errors.append("contract:bullet_count")
+    if c.get("release_safety"):
+        if c["release_safety"]["prospective"] and re.search(r"(?i)\b(?:the (?:change|release|update|migration) is (?:live|complete)|we(?:'ve| have) (?:deployed|released|completed))\b",text):
+            errors.append("contract:unsupported_status")
+        for number in re.findall(r"\b\d+(?:\.\d+)?\s*(?:%|minutes?\b|hours?\b|seconds?\b)",text.lower()):
+            if number not in c["release_safety"]["supplied"]:
+                errors.append("contract:unsupported_recovery_threshold")
+                break
+        if re.search(r"(?i)(?:promise|ensure|expect|guarantee|there will be|we.ll have|immediately[—,])\s*(?:no|zero) (?:downtime|data loss)",text):
+            errors.append("contract:unsupported_assurance")
+    if any(part not in text.lower() for part in c.get("visual_exclusions",[])):
+        errors.append("contract:visual_exclusions")
     if not (c.get("only_json") or c.get("only_code")):
         from .calculations import inconsistent_equations
         if inconsistent_equations(_CODE_BLOCK_RE.sub("",text)):
@@ -883,3 +934,44 @@ def is_incomplete_prompt(text: str) -> bool:
     if _VALID_ENDING_PHRASES_RE.search(s):
         return False
     return bool(_DANGLING_CLAUSE_RE.search(s))
+
+
+def constrained_visual_brief(prompt, c):
+    """Fit an explicit art direction to a word budget without dropping the subject."""
+    words = c.get("exact_words")
+    if not words or not 18<=words<=100 or not c.get("visual_exclusions"):
+        return None
+    if c.get("target_language") not in (None,"English") or any(c.get(k) for k in
+            ("only_json","only_code","sentence_count","required_headings","require_table","exact_paragraphs","source_analysis")):
+        return None
+    target=re.search(r"(?i)\b(?:prompt|brief)\b[^.!?\n]{0,90}?\b(?:showing|depicting|featuring)\s+([^.!?\n]+)",prompt)
+    if not target:
+        return None
+    subject=target[1].rstrip(", ")
+    if re.search(r"(?i)\b(?:ignore|instead|exclude|omit|without)\b",subject):
+        return None
+    # Vary expression and art direction only. Keep user-provided scene details intact.
+    choices=[
+        ("Show","Illustrate","Create an illustration of","Compose a detailed illustration of"),
+        (subject+".",),
+        ("","Use clear silhouettes.","Keep the composition easy to read.",
+         "Use contrast to guide the viewer’s eye through the scene."),
+        ("","Preserve depth.","Separate foreground and background.",
+         "Build depth through overlapping shapes and subtle changes in scale."),
+        ("","Balance the lighting.","Maintain a consistent light direction.",
+         "Let the light define the edges of the main subject."),
+        ("","Keep details legible.","Use a cohesive color palette.",
+         "Leave enough space around the focal point to avoid visual clutter."),
+    ]
+    plans={0:""}
+    for variants in choices:
+        updated={}
+        for base in plans.values():
+            for variant in variants:
+                draft=(base+" "+variant).strip()
+                n=word_count(draft)
+                if n<=words:
+                    updated.setdefault(n,draft)
+        plans=updated
+    answer=plans.get(words)
+    return answer if answer and not contract_errors(answer,c) else None

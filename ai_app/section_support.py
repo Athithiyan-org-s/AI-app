@@ -6,9 +6,28 @@ LANG = r"(?:simple |natural |plain |spoken )?(?:english|tamil|tanglish)"
 LIST = re.compile(r"(?i)\b"+LANG+r"(?:\s*(?:[,;/&•*-]|\d+[.)]|\band\b|\n)\s*(?:[-*•]|\d+[.)])?\s*(?:and\s+)?"+LANG+r"\b)+")
 def language_list(text):
     match = LIST.search(text)
-    if not match or not re.search(r"(?i)\b(?:in|using|into|languages?|separately|versions?|explain|translate|write|respond|answer)\b",text[:match.start()]):
-        return []
-    return list(dict.fromkeys(x.title() for x in re.findall(r"(?i)\b(?:english|tamil|tanglish)\b",match[0])))
+    if match and re.search(r"(?i)\b(?:in|using|into|languages?|separately|versions?|explain|translate|write|respond|answer)\b",text[:match.start()]):
+        names=re.findall(r"(?i)\b(?:english|tamil|tanglish)\b",match[0])
+    else:
+        # Separate clauses such as "Write a Tamil notice. Then give a Tanglish version."
+        names=[]
+        for item in re.finditer(r"(?i)\b(english|tamil|tanglish)\b", text):
+            prefix=text[:item.start()].lower()
+            if re.search(r"\b(?:no|not|without|except|avoid|from|instead of)\s+(?:an? )?$",prefix):
+                continue
+            if re.search(r"\b(?:write|draft|compose|give|provide|translate|send|include|add|produce|reply|explain|also|then)\b[^.!?\n]{0,85}$",prefix):
+                names.append(item[1])
+    names=list(dict.fromkeys(x.title() for x in names))
+    return names if len(names)>1 else []
+
+
+def language_variant(text,lang):
+    if LIST.search(text):
+        return LIST.sub(lang,text,count=1)
+    cleaned=re.sub(r"(?i)\b(?:no|without|avoid)\s+(?:an? )?(?:english|tamil|tanglish)\s+(?:translation|version)\b\.?", "",text)
+    cleaned=re.sub(r"(?i)\b(?:english|tamil|tanglish)\b",lang,cleaned)
+    return cleaned.strip()
+
 
 def mask_nested(text):
     # Keep every original offset. A nested example must not become a new task.

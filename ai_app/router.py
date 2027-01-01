@@ -184,6 +184,17 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     for count in re.finditer(r"\b(?:in |using )?exactly[ -]+(\d{1,4}|one|two|three|four|five)[ -]+(words?|paragraphs?|sentences?)\b", low):
         n = int(count[1]) if count[1].isdigit() else word_to_num[count[1]]
         constraints[{"word":"exact_words","paragraph":"exact_paragraphs","sentence":"sentence_count"}[count[2].rstrip("s")]] = n
+    if re.search(r"\b(?:rollback|backup|restore|disaster recovery)\b",low) and re.search(r"\b(?:release|go.live|launch|deploy|migration|schema|go or no.go|recovery target)\b",low):
+        constraints["release_safety"]={"prospective":bool(re.search(r"\b(?:goes live|planned|proposed|scheduled|tomorrow|tonight)\b",low)), "supplied":re.findall(r"\b\d+(?:\.\d+)?\s*(?:%|minutes?\b|hours?\b|seconds?\b)",low)}
+    size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
+    if size and not re.search(r"\b(?:up to|at most|no more than|maximum|approximately)\s+(?:a )?$",low[:size.start()]):
+        constraints.setdefault("exact_words",int(size[1]))
+    if re.search(r"\b(?:prompt|brief|description|illustration|render|poster|visual)\b",low):
+        exclusions = re.findall(r"\bno ([a-z]+(?: [a-z]+)?)(?=[”\".,;!]| and no |$)",low)
+        if exclusions and not re.search(r"\b(?:explain|summari[sz]e|review|translate)\b",low):
+            constraints["visual_exclusions"] = list(dict.fromkeys("no "+x for x in exclusions))
+    if "release_safety" in constraints and re.search(r"\b(?:three|3)[ -]bullets?\b",low):
+        constraints["bullet_count"]=3
     if re.search(r"\b(?:as a|in a|using a|with a|use a|return a) (?:markdown |comparison )?table\b", low):
         constraints["require_table"] = True
     headings = re.search(r"(?im)^(?:required )?headings:\s*([^\n]+)", low)
@@ -320,7 +331,8 @@ def classify_request(
     needs_math = bool(_MATH_RE.search(text))
     is_pure_arith = bool(_PURE_ARITH_RE.match(text)) and not _DETAILED_RE.search(text)
     needs_dev = bool(_DEV_AGENT_RE.search(text))
-    needs_prompt_gen = bool(_PROMPT_GEN_RE.search(text))
+    needs_prompt_gen = bool(_PROMPT_GEN_RE.search(text) or re.search(
+        r"(?i)\b(?:write|prepare|combine|consolidate|revise|draft|turn|give|produce|merge|convert|rewrite|create|generate|build)\b[^.!?\n]{0,105}\b(?:codex|antigravity|implementation|development|paste[- ]ready|reusable|coding|design|research|system|agent|bug[- ]fixing)\s+(?:implementation\s+)?prompt\b",text))
     needs_app_dev = bool(_APP_DEV_RE.search(text))
     needs_debug = bool(_CODE_DEBUG_RE.search(text))
     needs_review = bool(_CODE_REVIEW_RE.search(text))
@@ -337,6 +349,9 @@ def classify_request(
         r"^(?:give (?:me )?(?:another |an )?example|more examples?|simplify|now explain|innum|athai|adha|அடுத்து|மேலும்|next|continue|update|revise|refine|improve it|make this|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
 
     if needs_prompt_gen:
+        constraints.pop("release_safety",None)
+        constraints.pop("bullet_count",None)
+        constraints["instruction_artifact"]=True
         intents.append("prompt_generation")
         constraints.setdefault("deliverable", "prompt")
         constraints.pop("only_code", None)

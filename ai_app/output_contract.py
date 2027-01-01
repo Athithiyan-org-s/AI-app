@@ -128,7 +128,7 @@ def validate_rows(prompt,result,rows):
 def invoice_answer(prompt):
     """Transform one explicitly supplied product list. Keep unit prices separate from totals."""
     from decimal import Decimal, ROUND_HALF_UP
-    marker = re.search(r"(?im)^[ \t]*(?:\x60{3}json\s*)?(?=\{)", prompt)
+    marker = re.search(r"(?im)(?:^|:\s*)[ \t]*(?:\x60{3}json\s*)?(?=\{)", prompt)
     if not marker:
         # A list of labeled price/quantity rows has the same semantics as JSON input.
         row_pattern = re.compile(r"(?im)^[ \t]*[-*]?[ \t]*([\w][\w -]{0,60}):\s*([$₹£€]?)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s+(?:qty|quantity)\s*:?\s*(\d{1,9})[.]?[ \t]*$")
@@ -153,12 +153,14 @@ def invoice_answer(prompt):
         rules = " ".join((prompt[:marker.start()]+" "+prompt[marker.end()+size:]).lower().split())
         if not re.search(r"(?:grand[ _]total|individual totals|line totals)",rules) or re.search(r"\b(tax|vat|shipping|sort|group|schema)\b", rules):
             return
+        rules = re.sub(r"\bdiscount (?:of |by )?(\d+(?:\.\d+)?)\s*%",r"\1% discount",rules)
+        rules = re.sub(r"\bquantity of ([\w -]+?) (to|by) (\d+)\b",r"\1 quantity \2 \3",rules)
         rates = re.findall(r"(\d+(?:\.\d+)?)%\s+(?:discount|off)",rules)
         if len(rates)>1 or ("discount" in rules and not rates):
             return
         rate = Decimal(rates[0] if rates else "0")
         require(0<=rate<=100)
-        if rates and not re.search(r"\b(each|every|all)\b",rules) and re.search(r"discount (?:to|on|for)\b",rules):
+        if rates and re.search(r"(?:discount|off) (?:to|on|for) (?!all\b|each\b|every\b|the remaining\b)",rules):
             return
         items, seen = [], set()
         changes = removals = 0
@@ -179,14 +181,19 @@ def invoice_answer(prompt):
             if change:
                 qty = int(change[2]) if change[1]=="to" else qty+int(change[2])
                 changes += 1
+            double = re.search(r"\bdouble (?:the )?(?:quantity of )?"+pattern,rules)
+            if double:
+                require(not change)
+                qty *= 2
+                changes += 1
             price = Decimal(str(entry["price"]))
             require(0<=price<=10**12 and qty<=10**9)
             line = (price*qty*(100-rate)/100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             items.append({**entry, "quantity":qty, "discount_percent":scalar(rate), "total":scalar(line)})
             grand += line
         require(removals==len(re.findall(r"\b(?:remove|delete|exclude)\b",rules)))
-        require(changes==len(re.findall(r"\bquantity (?:to|by)\b",rules)))
-        require(not re.search(r"\b(?:decrease|halve|double|replace|add|filter|subtract|exclude all)\b", rules))
+        require(changes==len(re.findall(r"\b(?:quantity (?:to|by)|double)\b",rules)))
+        require(not re.search(r"\b(?:decrease|halve|replace|add|filter|subtract|exclude all)\b", rules))
         result = {**raw, key:items, "grand_total":scalar(grand)}
         require(sum(Decimal(str(row["total"])) for row in items)==Decimal(str(result["grand_total"])))
         return validate_document(rules,json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))

@@ -112,6 +112,49 @@ def test_sequential_isolation_and_bounded_repair(monkeypatch):
     route = SimpleNamespace(constraints={},max_tokens=512,temperature=.2,top_p=.9,top_k=40,
                             min_p=.05,repeat_penalty=1.1,reasoning_effort="standard")
     plan = plan_sections("Answer questions independently.\n1. Calculate 25 × 6\n2. Explain sunlight in exactly 3 words.",[])
-    parts = list(run_sections(plan,Engine(),route,"request"))
+    events = list(run_sections(plan,Engine(),route,"request"))
+    parts = [event for event in events if isinstance(event,str)]
+    phases = [event["phase"] for event in events if isinstance(event,dict)]
+    assert phases[0]=="sections" and "calculating" in phases and "validating" in phases
+    assert events.index(parts[0]) < next(i for i,e in enumerate(events)
+        if isinstance(e,dict) and any(s["detail"]=="Question 2" for s in e["thinking_summary"]))
     assert len(parts)==2 and "150" in parts[0] and parts[1].endswith("This is longer.")
     assert len(calls)==2 and "25 × 6" not in str(calls)
+
+
+def test_wrapped_subject_and_nested_fences_are_lossless():
+    from ai_app.section_engine import split_tasks, task_parts
+    prompt = ("Answer all questions in English.\n1. Compare SSD and HDD\nusing a comparison table."
+              "\n2. Explain this code:\n~~~text\n3. not a task\n~~~\n3. What is caching?")
+    shared, tasks = split_tasks(prompt)
+    assert "English" in shared and list(tasks)==[1,2,3]
+    first=tasks[1]
+    assert first.original_text==first.task_body=="Compare SSD and HDD\nusing a comparison table."
+    assert task_parts(first.body)==(first.body,"")
+    assert "3. not a task" in tasks[2].body and tasks[3].body=="What is caching?"
+
+
+def test_request_local_profile_dependency():
+    plan=plan_sections("Answer all questions.\n1. My name is Mira. I completed B.Sc and am\n"
+        "currently pursuing MBA at Cedar College. My interests are music and design.\n"
+        "2. Explain caching.\n3. Recall my personal details.",[])
+    assert not plan[1][1].context
+    assert plan[1][2].facts=={"Name":"Mira","Completed degree":"B.Sc","Current degree":"MBA",
+                              "College":"Cedar College","Interests":"music and design"}
+
+
+def test_prose_count_and_multilingual_forms():
+    from ai_app.response_quality import word_count
+    from ai_app.section_support import language_list, calendar_facts
+    assert word_count("### Example\n**High-quality** tools help.\nWord count: 9")==3
+    for names in ("English, Tamil and natural Tanglish","1. English\n2. Tamil\n3. Tanglish",
+                  "- English\n- Tamil\n- Tanglish"):
+        assert language_list("Explain separately in:\n"+names)==["English","Tamil","Tanglish"]
+    assert "1900 is not a leap year" in calendar_facts("Are 1900 and 2000 leap years?")
+    assert "2000 is a leap year" in calendar_facts("Are 1900 and 2000 leap years?")
+
+
+def test_unrelated_subjects_are_rejected():
+    from ai_app.section_support import relevance
+    assert relevance("Compare RAM and SSD", "Model A and Model B", {})
+    assert not relevance("Compare RAM and SSD", "RAM is volatile. An SSD persists data.", {})

@@ -1769,6 +1769,10 @@ def _build_generation_response(
             elif not section_plan and not json_only and not any(route.constraints.get(k) for k in
                     ("exact_words","sentence_count","only_code","target_language","exact_paragraphs","forbidden_words")):
                 numeric = expression_answer(original_input)
+            if not numeric and not (section_plan or json_only or source_data or scope) and not any(
+                route.constraints.get(k) for k in ("target_language","exact_words","require_table","only_code","sentence_count","forbidden_words")):
+                from .calculations import capacity_revision
+                numeric = capacity_revision(prompt, previous_turns)
             if numeric:
                 if engine.cancelled(req_id):
                     raise InterruptedError
@@ -2207,8 +2211,8 @@ def _build_generation_response(
             )
         if route.constraints.get("no_code"):
             sys_msg += "\nDo NOT include any code blocks, inline code snippets, or offers to write code or scripts."
-        if "prompt_generation" in route.intents and not route.constraints.get("only_json"):
-            sys_msg += "\nPresent the requested prompt in clean Markdown (using a fenced text/markdown block or blockquote), not wrapped inside an outer JSON object."
+        if "prompt_generation" in route.intents:
+            sys_msg += "\nUse the actual requirements in the brief. When codebase details are unknown, instruct the implementer to inspect them. Never invent project names, endpoints, or completed work."
         if route.needs_internet and not web_context:
             sys_msg += "\nNo current web evidence was retrieved. Do not imply online verification. Flag time-sensitive claims as unverified."
         if not scope and (web_context or (doc_context and "document_analysis" in route.intents) or source_data) and not json_only and mode!="continue" and not route.constraints.get("only_code"):
@@ -2315,7 +2319,7 @@ def _build_generation_response(
         failure_event = None
         retry_count = 0
         exact = mode != "continue" and not json_only and any(route.constraints.get(key) for key in (
-            "exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
+            "instruction_artifact","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
         validate_before_display = bool(json_only or source_data or exact)
@@ -2545,6 +2549,9 @@ def _build_generation_response(
                         return
                     if defer_display:
                         yield emit({"type":"status","phase":"validating"})
+                    from .response_quality import refine_prose
+                    if defer_display and not source_data and not continue_base:
+                        full = refine_prose(full,route.constraints)
                     q_res = validate_response_quality(
                         prompt,
                         full,
@@ -2553,6 +2560,7 @@ def _build_generation_response(
                         intents=route.intents,
                     )
                     timing["validation_issues"] = len(q_res["issues"])
+                    timing["validation_categories"] = [re.split(r"[^a-z_]",issue.removeprefix("contract:"))[0] for issue in q_res["issues"][:6]]
                     repair_room = 0
                     if not guard and (defer_display or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
@@ -2598,6 +2606,8 @@ def _build_generation_response(
                             retry_parts.append(tail_r)
                         candidate = "".join(retry_parts).strip()
                         if candidate and not user_cancelled and not stream_error:
+                            if defer_display and not source_data and not continue_base:
+                                candidate = refine_prose(candidate,route.constraints)
                             quality = validate_response_quality(prompt, candidate, constraints=route.constraints, intents=route.intents, allowed_context_text=allowed_context_text)
                             if last_stats.get("finish_reason") != "length" and (quality["ok"] or len(quality["issues"]) < len(q_res["issues"])):
                                 full = candidate
@@ -2617,6 +2627,13 @@ def _build_generation_response(
                     if engine.cancelled(req_id):
                         yield emit({"type":"cancelled"})
                         return
+                    if exact and route.constraints.get("visual_exclusions") and not source_data and not continue_base:
+                        from .response_quality import constrained_visual_brief, contract_errors
+                        if contract_errors(full,route.constraints):
+                            fitted = constrained_visual_brief(prompt,route.constraints)
+                            if fitted:
+                                full = fitted
+                                last_stats["finish_reason"]="stop"
                     if exact and last_stats.get("finish_reason") != "length":
                         checked = validate_response_quality(prompt, full, constraints=route.constraints,
                             intents=route.intents, allowed_context_text=allowed_context_text)
