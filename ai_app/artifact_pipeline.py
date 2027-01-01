@@ -469,6 +469,11 @@ def csv_export(intent, prompt):
     if not intent or intent.action != "create" or intent.target_pages or intent.parent_artifact_id:
         return None
     instruction, _, data = prompt.strip().partition("\n")
+    if data.startswith("\nFile: "):
+        name, _, data = data[1:].partition("\n")
+        if not name.lower().endswith(".csv") or "\n\nFile: " in data:
+            return None
+        instruction = instruction.rstrip(".")
     if not re.fullmatch(
         r"(?i)(?:please )?(?:create|make|generate|export|build) (?:an? )?"
         r"(?:pdf|word|docx|excel|xlsx|powerpoint|pptx)(?: document| spreadsheet| presentation| file)? "

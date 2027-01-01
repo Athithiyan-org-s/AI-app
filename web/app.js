@@ -2313,7 +2313,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         note.setAttribute("role","status");
         const reason = savedStats?.failure_code;
         note.textContent = message.generation_status === "cancelled" ? "Generation stopped."
-          : reason === "model_initialization_failed" ? "No compatible model could start. Free some memory and try again."
+          : reason === "model_initialization_failed" ? "The local model could not start."
           : reason === "image_failed" ? "Image creation failed. Check available memory and try again."
           : reason === "invalid_json" || reason === "format_mismatch"
           ? "The answer didn’t match the requested format. Try generating it again."
@@ -4242,7 +4242,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       note.setAttribute("role","status");
       note.textContent = failureCode === "cancelled" ? "Generation stopped."
         : failureCode === "format_mismatch" ? "The response didn’t meet the requested format."
-        : failureCode === "model_initialization_failed" ? "No compatible model could start with the available memory."
+        : failureCode === "model_initialization_failed" ? "The local model could not start."
         : "The response couldn’t be completed.";
       const retryTurn = makeActionBtn("Retry response","Retry temporary response",()=>{
         if (state.busy || !state.temporaryChat || !answer.article.isConnected || !userEntry?.article.isConnected) return;
@@ -6012,7 +6012,6 @@ $("plus-menu")?.addEventListener("keydown", e => {
 
 $("plus-upload-files")?.addEventListener("click", () => {
   setPlusMenuOpen(false);
-  $("file").accept = ".txt,.md,.csv,.json,.py,.js,.ts,.html,.xml,.pdf,.docx,.xlsx,.xls,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
   $("file").click();
 });
 

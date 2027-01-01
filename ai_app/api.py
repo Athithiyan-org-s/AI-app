@@ -1797,7 +1797,8 @@ def _build_generation_response(
             if not numeric and not (section_plan or json_only or source_data or scope) and not any(
                 route.constraints.get(k) for k in ("target_language","exact_words","require_table","only_code","sentence_count","forbidden_words")):
                 from .calculations import capacity_revision
-                numeric = capacity_revision(prompt, previous_turns)
+                from .local_answers import scalar_followup
+                numeric = capacity_revision(prompt, previous_turns) or scalar_followup(prompt, previous_turns)
             if numeric:
                 if engine.cancelled(req_id):
                     raise InterruptedError
@@ -1935,7 +1936,7 @@ def _build_generation_response(
             _pre_arts = db.list_chat_artifacts(chat_id) if not getattr(req, "temporary", False) else []
             initial_artifact = detect_artifact_intent(prompt, raw_history, has_uploaded_docs=bool(source_data or getattr(req, "attached_resources", None)), prior_artifacts=_pre_arts)
             if initial_artifact is not None:
-                if not (section_plan or req.temporary or req.attached_resources or source_data):
+                if not (section_plan or req.temporary or req.attached_resources):
                     supplied_spec = csv_export(initial_artifact, original_input)
                 primary = engine._resident_role if (engine.is_running() and engine._resident_role) else policy.INSTANT
                 routing_reason = "artifact_generation"

@@ -169,3 +169,21 @@ def verified_answer(text, now=None):
                     or calendar_answer(text.strip(),now) or number_answer(text))
     except (ValueError, DecimalException, OverflowError):
         return None
+
+
+def scalar_followup(prompt, history):
+    """Resolve a narrow numeric reference only against the immediately preceding answer."""
+    if not history or history[-1].get("role") != "assistant":
+        return None
+    value = history[-1].get("content", "").strip()
+    if not re.fullmatch(r"\d{1,12}(?:\.\d{1,8})?", value):
+        return None
+    match = re.fullmatch(
+        r"(?i)\s*(?:(?:and|then)\s+)?(?:(?:what is|what's|calculate|find)\s+)?"
+        r"(\d{1,12}(?:\.\d{1,8})?)\s*(?:%|percent)\s+(of|off)\s+"
+        r"(?:it|that|this|(?:that|the|this) (?:total|result|amount|number|answer))\s*[?.!]?\s*",
+        prompt,
+    )
+    if match:
+        return number_answer(f"{match[1]}% {match[2]} {value}")
+    return None
