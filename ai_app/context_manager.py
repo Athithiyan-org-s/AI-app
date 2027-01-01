@@ -220,3 +220,100 @@ def pack_context_messages(
         compressed_turns=compressed_count,
     )
     return packed, budget
+
+
+_ANAPHORA_RE = re.compile(
+    r"\b(?:it|its|they|their|them|that\s+company|this\s+company|that\s+stock|the\s+company|"
+    r"the\s+stock|that\s+city|this\s+city|that\s+place|there)\b",
+    re.IGNORECASE,
+)
+_NON_ENTITY_WORDS = {
+    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+    "search", "web", "latest", "news", "about", "tell", "give", "keep", "brief",
+    "please", "can", "could", "would", "should", "will", "do", "does", "did",
+    "make", "write", "explain", "show", "find", "compare", "list", "summarize",
+    "include", "code", "examples", "example", "short", "table", "focusing", "only",
+    "current", "today", "now", "right", "price", "stock", "weather", "time",
+    "market", "cap", "recent", "strategy", "the", "and", "for", "with", "from",
+    "this", "that", "these", "those", "its", "it", "they", "their", "them",
+}
+
+
+def resolve_followup_context(prompt: str, history: list[dict[str, Any]]) -> dict[str, str]:
+    """Resolve anaphoric follow-up references (it/its/they/there) from prior user turns."""
+    text = (prompt or "").strip()
+    if not text or not history:
+        return {"subject": "", "rewritten_query": text}
+    has_anaphora = bool(_ANAPHORA_RE.search(text))
+    if not has_anaphora:
+        return {"subject": "", "rewritten_query": text}
+
+    subject = ""
+    prior_users = [str(m.get("content", "")).strip() for m in history[:-1] if m.get("role") == "user"]
+    for prev in reversed(prior_users):
+        if not prev:
+            continue
+        # Strip trailing instruction clauses like "Keep it brief..."
+        clause = re.split(r"[.?!]\s+", prev)[0]
+        # 1. Explicit "about/for/in/on <Subject>" phrase
+        m_prep = re.search(
+            r"\b(?:about|for|in|on|regarding)\s+([A-Za-z][A-Za-z0-9&.\-]*(?:\s+[A-Za-z][A-Za-z0-9&.\-]*){0,2})",
+            clause,
+            re.IGNORECASE,
+        )
+        if m_prep:
+            cand = " ".join(
+                w for w in m_prep.group(1).split() if w.casefold() not in _NON_ENTITY_WORDS
+            ).strip(".,;:!?")
+            if cand:
+                subject = cand
+                break
+        # 2. Capitalized proper nouns / tickers in prior user turn
+        caps = re.findall(r"\b([A-Z][A-Za-z0-9&.\-]{1,})\b", clause)
+        caps = [c for c in caps if c.casefold() not in _NON_ENTITY_WORDS]
+        if caps:
+            subject = caps[0]
+            break
+
+    if not subject:
+        return {"subject": "", "rewritten_query": text}
+
+    rewritten = _ANAPHORA_RE.sub(subject, text)
+    return {"subject": subject, "rewritten_query": rewritten}
+
+
+_NO_CODE_RE = re.compile(
+    r"\b(?:no\s+code(?:\s+examples?)?|do\s+not\s+include\s+(?:any\s+)?code|without\s+(?:any\s+)?code|don'?t\s+include\s+(?:any\s+)?code)\b",
+    re.IGNORECASE,
+)
+_WANTS_CODE_RE = re.compile(
+    r"\b(?:write\s+(?:me\s+)?(?:a\s+)?(?:code|script|function|program)|show\s+(?:me\s+)?(?:the\s+)?code|code\s+example|python\s+script)\b",
+    re.IGNORECASE,
+)
+
+
+def inherit_active_constraints(
+    prompt: str,
+    history: list[dict[str, Any]],
+    constraints: dict[str, Any],
+) -> dict[str, Any]:
+    """Carry forward active negative constraints (e.g. no code) from prior user turns unless overridden."""
+    updated = dict(constraints or {})
+    if _NO_CODE_RE.search(prompt or ""):
+        updated["no_code"] = True
+        updated["only_code"] = False
+        return updated
+    if _WANTS_CODE_RE.search(prompt or ""):
+        updated["no_code"] = False
+        return updated
+    for m in reversed(history[:-1]):
+        if m.get("role") != "user":
+            continue
+        content = str(m.get("content", ""))
+        if _NO_CODE_RE.search(content):
+            updated["no_code"] = True
+            updated["only_code"] = False
+            break
+        if _WANTS_CODE_RE.search(content):
+            break
+    return updated

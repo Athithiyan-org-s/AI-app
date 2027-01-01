@@ -211,6 +211,20 @@ def admission(spec,hw,commit,minimum=1024,vision=0,cpu=False):
         return dict(ctx_size=ctx,n_gpu_layers=layers,batch_size=batch,
                     threads=max(2,min(hw.physical_cores or 8,8)),flash_attn=bool(layers),
                     kv_type="q8_0" if layers else "f16")
+    # A short, text-only 3B request can fit with a small microbatch.
+    # Split KV between the GPU and host layers rather than charging the
+    # entire cache to both physical memories; --mmap avoids full weight commit.
+    if spec.role in (INSTANT, REASON) and minimum <= 2048 and not vision and not cpu:
+        kv = 256  # 128 KiB/token, includes headroom for an f16 cache
+        layers = min(spec.layers, int(spec.layers * max(0, free-640-kv)/(weights*1.18)))
+        fraction = layers / spec.layers
+        host = weights - int(weights*fraction*.80) + kv - int(kv*fraction*.75) + 512
+        if fraction >= .65 and ram >= host + 1024 and (commit is None or commit >= host + 1024):
+            return dict(ctx_size=2048, n_gpu_layers=layers, batch_size=64,
+                        threads=max(2,min(hw.physical_cores or 8,8)),
+                        flash_attn=True, kv_type="q8_0")
+    log.info("deferred role=%s ram=%d commit=%s free_gpu=%d minimum=%d",
+             spec.role, ram, commit, free, minimum)
     raise MemoryError("No safe model allocation")
 
 
@@ -250,8 +264,10 @@ def choose(route,prompt,requested,history=(),current=None):
     return primary,reason
 
 
-FALLBACKS={INSTANT:(GENERAL,REASON),GENERAL:(INSTANT,REASON),DEEP:(REASON,GENERAL),
-           REASON:(DEEP,GENERAL),CODER:(GENERAL,REASON)}
+# Never promote a small request to the 30B worker as a recovery action.
+FALLBACKS={INSTANT:(GENERAL,REASON,DEEP),GENERAL:(INSTANT,REASON,DEEP),
+           DEEP:(REASON,GENERAL,INSTANT),REASON:(DEEP,GENERAL,INSTANT),
+           CODER:(GENERAL,REASON,INSTANT,DEEP)}
 
 
 def bounded(name,default,upper):
@@ -268,7 +284,7 @@ class Execution:
         self.manager=manager
         self.primary,self.reason,self.minimum=primary,reason,minimum
         self.tried=set()
-        self.remaining=bounded("ALTERNATIVE_ATTEMPTS",2,2)+1
+        self.remaining=bounded("ALTERNATIVE_ATTEMPTS",4,4)+1
         self.deadline=time.monotonic()+bounded("RECOVERY_SECONDS",300,600)
         self.role=None
         self.attempt=0
@@ -334,7 +350,7 @@ class Execution:
             else:
                 raise
 
-    def stream(self,messages,**kwargs):
+    def stream(self,messages,*,section_buffered=False,**kwargs):
         from .context_manager import count_tokens
         while True:
             if self.engine.cancelled(self.request_id):
@@ -348,6 +364,7 @@ class Execution:
             available=ctx-cost
             error=None
             released=False
+            finished=False
             if available>=min(128,opts["max_tokens"]):
                 opts["max_tokens"]=min(available,opts["max_tokens"])
                 record(self.role,"inference")
@@ -365,8 +382,10 @@ class Execution:
                             error={"type":"error","code":"empty_response","message":"No answer was generated."}
                             break
                         event["attempt_id"]=self.attempt_id
+                        if event["type"]=="stats":
+                            finished=True
                         yield event
-                    if error is None and released:
+                    if error is None and released and finished:
                         record(self.role,"ready")
                         return
                 except Exception as exc:
@@ -377,15 +396,17 @@ class Execution:
             if self.engine.cancelled(self.request_id):
                 yield {"type":"cancelled"}
                 return
+            if section_buffered and not finished:
+                released=False
             if available>=128:
                 record(self.role,"failed")
                 if not released and self.engine._proc is not None:
                     self.engine.stop()
             if not released and self.remaining and time.monotonic()<self.deadline:
-                if self.role and error and error.get("code") in ("stalled","stream_interrupted"):
-                    verified[self.engine.telemetry.model_path]=None
+                # A transport timeout does not invalidate the file identity stamp.
                 self.role=None
                 try:
+                    yield {"type":"status","phase":"recovering","attempt_id":self.attempt_id}
                     self.acquire()
                     yield {"type":"status","phase":"preparing","attempt_id":self.attempt_id}
                     continue

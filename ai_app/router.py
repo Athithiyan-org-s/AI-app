@@ -40,14 +40,13 @@ _GREETING_RE = re.compile(
     r"ok|okay|cool|bye|goodbye|how\s+are\s+you(?:\s+doing)?|வணக்கம்|நன்றி)[!.,?\s]*$",
     re.IGNORECASE,
 )
-_IMAGE_GEN_RE = re.compile(
-    r"\b(?:generate|create|draw|paint|render|illustrate|design)\s+(?:an?\s+)?(?:[\w-]+\s+){0,5}(?:image|picture|illustration|art|logo|icon|wallpaper|photo|diagram|mockup)\b"
-    r"|\btext-to-image\b|\bimage\s+of\b",
-    re.IGNORECASE,
-)
+from .media_intent import media_intent
+
 _INTERNET_RE = re.compile(
-    r"\b(?:latest|current|today|news|recent|2025|2026|release\s+notes|official\s+docs|documentation\s+for|"
-    r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|price|version\s+of)\b",
+    r"\b(?:latest|current|today|news|recent|2025|2026|2027|release\s+notes|official\s+docs|documentation\s+for|"
+    r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|temperature|forecast|price|"
+    r"stock(?:\s+price)?|share\s+price|market\s+cap|ticker|nasdaq|nyse|crypto|bitcoin|exchange\s+rate|"
+    r"what\s+time\s+is\s+it|current\s+time|time\s+in|right\s+now|as\s+of\s+now|version\s+of)\b",
     re.IGNORECASE,
 )
 _MATH_RE = re.compile(
@@ -181,7 +180,7 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     for count in re.finditer(r"\b(?:in |using )?exactly[ -]+(\d{1,4}|one|two|three|four|five)[ -]+(words?|paragraphs?|sentences?)\b", low):
         n = int(count[1]) if count[1].isdigit() else word_to_num[count[1]]
         constraints[{"word":"exact_words","paragraph":"exact_paragraphs","sentence":"sentence_count"}[count[2].rstrip("s")]] = n
-    if re.search(r"\b(?:as a|in a|use a|return a) (?:markdown )?table\b", low):
+    if re.search(r"\b(?:as a|in a|using a|with a|use a|return a) (?:markdown |comparison )?table\b", low):
         constraints["require_table"] = True
     headings = re.search(r"(?im)^(?:required )?headings:\s*([^\n]+)", low)
     if headings:
@@ -281,7 +280,7 @@ def classify_request(
             constraints=constraints,
         )
 
-    if _IMAGE_GEN_RE.search(text):
+    if media_intent(text) == "generate":
         return TaskRoute(
             category="image_generation",
             model_role="ministral-instruct",

@@ -42,7 +42,7 @@ def language_signal(language, text):
     return bool(re.search(
         r"\b(?:idhu|ithu|oru|naama|namma|neenga|unga|irukku|iruku|pannum|pannunga|aagum|"
         r"madhiri|maari|nu|la|dhaan|thaan|enna|eppadi|romba|sollalaam|vanakkam|"
-        r"na|adhu|indha|intha|athu|apdi|mudiyum|venum|pannalaam|ungal?ukku)\b", text, re.I))
+        r"na|adhu|indha|intha|athu|apdi|mudiyum|venum|pannalaam|ungal?ukku|irukkum|panra|pannudhu|kathukittu|kathukkum|seyyum|moolama|padikka|theriyum|kudutha|panni|dhan|aana|irundhu|irunthu|epdi|pola|athula|namakku)\b", text, re.I))
 
 
 def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
@@ -156,7 +156,7 @@ def build_system_prompt(
     if "max_words" in c:
         task_notes.append(f"Use at most {c['max_words']} words.")
     if c.get("exact_words"):
-        task_notes.append(f"Use exactly {c['exact_words']} whitespace-separated words.")
+        task_notes.append(f"Use exactly {c['exact_words']} words. Hyphenated compounds count once. Do not add a word-count note.")
     if c.get("exact_paragraphs"):
         task_notes.append(f"Return exactly {c['exact_paragraphs']} paragraphs separated by blank lines.")
     if c.get("require_table"):
@@ -514,17 +514,30 @@ def has_repeated_paragraphs(text: str) -> bool:
     return False
 
 
+def counted_prose(text):
+    # Strip presentation wrappers and self-reported counts, never pad a draft.
+    text = re.sub(r"(?m)^#{1,6}[ \t]+.*$", "", text)
+    note = r"(?i)[\s*_()\[\]—-]*(?:note:\s*)?(?:(?:this (?:answer|response|explanation) (?:has|contains|is)|word count[: ]+|total words?[: ]+)\s*(?:exactly )?\d+(?: words?)?|exactly \d+ words?)[.*_()\[\]!\s]*$"
+    return re.sub(note, "", text).strip()
+
+
+def word_count(text):
+    # Internal hyphens and apostrophes join words. Keep Tamil combining marks.
+    prose = re.sub(r"\[([^\]]+)\]\([^)]+\)",r"\1",counted_prose(text))
+    return len(re.findall(r"[^\W_](?:[\u0bbe-\u0bcd\u0bd7]|[-‑’'][^\W_]|[^\W_])*",prose))
+
+
 def contract_errors(text, c):
     errors = []
     if not (c.get("only_json") or c.get("only_code")):
         from .calculations import inconsistent_equations
         if inconsistent_equations(_CODE_BLOCK_RE.sub("",text)):
             errors.append("contract:arithmetic_mismatch")
-    for key, count in (("exact_words",len(text.split())),
+    for key, count in (("exact_words",word_count(text)),
                        ("exact_paragraphs",len(re.split(r"\n\s*\n",text.strip())))):
         if c.get(key) and count != c[key]:
             errors.append(f"contract:{key}={c[key]}")
-    if "max_words" in c and len(text.split())>c["max_words"]:
+    if "max_words" in c and word_count(text)>c["max_words"]:
         errors.append("contract:maximum_word_count")
     if c.get("only_code"):
         blocks = _CODE_BLOCK_RE.findall(text)
@@ -669,12 +682,20 @@ def validate_response_quality(
     # Strict JSON check
     if c.get("ground_sources"):
         def citations(value):
-            return {v.rstrip(".,;:!?") for v in re.findall(
+            return {v.rstrip(".,;:!?/") for v in re.findall(
                 r"https?://[^\s<>\[\]()\"']+|\[[^\]\n]{1,140}, chunk [\w-]+\]",value)}
         if citations(_CODE_BLOCK_RE.sub("",cleaned))-citations(allowed_context_text or ""):
             issues.append("unsupported_citation")
             hints.append("Use URLs and file/chunk references exactly as supplied. Remove unsupported references and explain any evidence gaps.")
+    if c.get("require_table") and not c.get("source_analysis") and not c.get("only_json"):
+        from .section_support import relevance
+        missing = relevance(prompt,cleaned,{})
+        if missing:
+            issues.append("contract:comparison_subject")
+            hints.append("Use the actual comparison subjects. "+", ".join(missing))
     errors = contract_errors(cleaned,c)
+    if c.get("exact_words") and word_count(cleaned)!=c["exact_words"]:
+        hints.append(f"The body contains {word_count(cleaned)} words, required {c['exact_words']}.")
     if errors:
         issues.extend(errors)
         hints.append("Recheck the requested counts, headings and format before returning the answer.")
@@ -772,6 +793,8 @@ def postprocess_response(
     """Apply deterministic cleanup for thinking tags, strict JSON/code-only requests, and truncation."""
     out = strip_thinking_tags(text or "")
     out = _LOADING_ARTIFACT_RE.sub("", out).strip()
+    if (constraints or {}).get("exact_words") and not constraints.get("required_headings"):
+        out = counted_prose(out)
     if not out:
         return out
 

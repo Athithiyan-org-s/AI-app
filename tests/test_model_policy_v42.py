@@ -148,3 +148,44 @@ def test_integrity_cache_and_changed_file(tmp_path,monkeypatch):
     with pytest.raises(ValueError):
         policy.verify(cfg,spec,lambda:False)
     assert not policy.discovered(cfg,spec)
+
+def test_hidden_section_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy, "diagnostics", lambda cfg: None)
+    monkeypatch.setattr(policy, "health", {})
+    monkeypatch.setattr(policy, "failures", policy.deque())
+    monkeypatch.setattr("ai_app.context_manager.count_tokens", lambda *args: 20)
+    worker = Worker(True)
+    manager = SimpleNamespace(config=configuration(tmp_path),
+                              language_models=lambda: {k:k for k in policy.FALLBACKS})
+    run = policy.Execution(manager, worker, None, "r", policy.GENERAL, "structured", 1024)
+    run.acquire()
+    section = ""
+    for event in run.stream([], section_buffered=True, max_tokens=100):
+        if event.get("phase") == "preparing":
+            section = ""
+        if event["type"] == "delta":
+            section += event["text"]
+    assert section == "second"
+
+
+def test_local_calendar_and_batch():
+    from ai_app.calculations import date_answer, expression_answer
+    assert date_answer("Days between 29 Feb 2024 and 1 March 2024") == "1 calendar day"
+    assert "Total = 42" in expression_answer("10% of 200; 11 × 2")
+
+
+def test_inline_invoice():
+    raw = '{"items":[{"name":"Pen","quantity":2,"price":5}]}'
+    result = invoice_answer("Input: "+raw+" Double Pen quantity. Apply a discount of 10% to all items. Return JSON with grand total.")
+    assert json.loads(result)["grand_total"] == 18
+
+def test_small_gpu_profile_preserves_reserve(tmp_path):
+    spec = policy.manifest(configuration(tmp_path))[policy.INSTANT]
+    selected = policy.admission(spec, resources(3100, 3050), 9000)
+    assert selected["ctx_size"] == 2048 and selected["batch_size"] == 64
+    tight = policy.admission(spec, resources(2600, 2650), 3200)
+    assert tight["ctx_size"] == 2048 and tight["n_gpu_layers"] >= 17
+    with pytest.raises(MemoryError):
+        policy.admission(spec, resources(3100, 0), 9000)
+    with pytest.raises(MemoryError):
+        policy.admission(spec, resources(2600, 0), 3200)

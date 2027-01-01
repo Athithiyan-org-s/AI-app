@@ -29,7 +29,12 @@ from .connectors import ConnectorRegistry, CrossAppWorkflowEngine
 from .intelligence_controller import record_intelligence_run
 from .plugins_manager import PluginsManager
 from .task_planner import build_decomposition_guidance, decompose_prompt, section_scope
-from .context_manager import count_tokens, pack_context_messages
+from .context_manager import (
+    count_tokens,
+    inherit_active_constraints,
+    pack_context_messages,
+    resolve_followup_context,
+)
 from .database import Chat, DatabaseManager, DocumentRecord, GeneratedImage, MemoryItem, Message, MessageFeedback, Project, ProjectSource, Setting, utc_now
 from .dev_agent import AutonomousDevAgent
 from .documents import KnowledgeManager, extract_text_from_file, search_evidence
@@ -43,6 +48,7 @@ from .math_engine import evaluate_math
 from .logic_engine import evaluate_logic
 from .optimizer import HybridOptimizer
 from . import model_policy as policy
+from .media_intent import media_intent
 from .runtime_id import RUNTIME_ID, BACKEND_ID, backend_current
 from .response_integrity import follows_embedded_directive, analysis_parts, frame_source, isolated_history, quantity_document, suspect_answer, reference, public_metadata
 from .response_quality import (
@@ -513,7 +519,7 @@ def _release_owned_worker():
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "4.2.0",
+        "version": "4.5.4",
         "response_engine": 4,
         "runtime_id": RUNTIME_ID,
         "backend_id": BACKEND_ID,
@@ -526,7 +532,9 @@ def health() -> dict[str, Any]:
         "engine_running": engine.is_running(),
         "engine_status": engine.telemetry.status,
         "active_model": engine.telemetry.active_model or "Not loaded",
-        "online": web_engine.is_online(),
+        # Local desktop readiness must never wait for public DNS or an Internet probe.
+        "online": False if CONFIG.offline_mode else (
+            web_engine._online_cached if web_engine._last_online_check else None),
         "migration": migration_report,
     }
 
@@ -799,6 +807,53 @@ def _resolve_active_branch_messages(all_msgs: list[Message]) -> tuple[list[Messa
     return resolved, active_branch
 
 
+def _image_path(row):
+    if not row or not re.fullmatch(r"[a-f0-9]{32}",row.id):
+        return None
+    root = CONFIG.generated_images_dir.resolve()
+    path = (root / (row.id + ".png")).resolve()
+    return path if path.parent == root and path == Path(row.file_path).resolve() and path.is_file() else None
+
+
+def _image_meta(image_id, chat_id, width, height, message_id=None):
+    return dict(id=image_id, chat_id=chat_id, message_id=message_id, width=width, height=height,
+                mime_type="image/png", alt="Generated illustration", url=f"/api/images/file/{image_id}.png")
+
+
+def _media_version(content, model, meta, m):
+    meta = public_metadata(meta)
+    if m.role == "assistant" and model == "stable-diffusion-1.5":
+        image = meta.get("generated_image") or {}
+        legacy = re.search(r"!\[Generated Image\]\(/api/images/file/([a-f0-9]{32})\.png\)\s*$",content)
+        key = image.get("id") or (legacy and legacy[1])
+        if key and re.fullmatch("[a-f0-9]{32}",key):
+            m_width, m_height = meta.get("width"), meta.get("height")
+            if legacy:
+                content = "Here’s your image."
+                meta = {k:meta[k] for k in ("request_id","finish_reason") if k in meta}
+            meta = dict(meta,generated_image=_image_meta(key,m.chat_id,image.get("width") or m_width,
+                        image.get("height") or m_height,m.id))
+    return content, meta
+
+
+def _prior_image(chat_id, parent_id, explicit):
+    with db.session() as sess:
+        active, _ = _resolve_active_branch_messages(list(_require_user_chat(sess,chat_id).messages))
+        end = next((i for i,m in enumerate(active) if m.id==parent_id),0)
+        for m in reversed(active[:end]):
+            if m.role != "assistant":
+                continue
+            image = _serialize_message(m)["metadata"].get("generated_image")
+            if image:
+                row = sess.get(GeneratedImage,image["id"])
+                if row and row.chat_id == chat_id and _image_path(row):
+                    return image, _image_path(row), row.prompt
+                break
+            if not explicit:
+                break
+    return None
+
+
 def _serialize_message(m: Message) -> dict[str, Any]:
     versions = _parse_versions(m) if m.role in ("assistant", "user") else []
     sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
@@ -814,7 +869,7 @@ def _serialize_message(m: Message) -> dict[str, Any]:
             meta = json.loads(m.metadata_json or "{}")
         except Exception:
             meta = {}
-    meta = public_metadata(meta)
+    content, meta = _media_version(content, model, meta, m)
     structured = meta.get("structured_response")
     if not structured and m.role == "assistant" and content:
         structured = parse_response_blocks(content, response_id=f"m{m.id}").model_dump()
@@ -833,13 +888,14 @@ def _serialize_message(m: Message) -> dict[str, Any]:
         "versions": [
             {
                 "version_id": v.get("version_id"),
-                "content": v.get("content", ""),
+                "content": version_text,
                 "model": v.get("model", ""),
-                "metadata": public_metadata(v.get("metadata", {})),
+                "metadata": version_meta,
                 "created_at": v.get("created_at"),
                 "branch_id": v.get("branch_id", "main"),
             }
             for v in versions
+            for version_text,version_meta in [_media_version(v.get("content",""), v.get("model",""), v.get("metadata",{}),m)]
         ],
         "selected_version": sel,
         "version_count": len(versions) if versions else 1,
@@ -965,13 +1021,16 @@ def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
             "version_id": uuid.uuid4().hex[:10],
             "content": edited_text,
             "model": "",
-            "metadata": {},
+            "metadata": {k:v for k,v in (versions[m.selected_version or 0].get("metadata") or {}).items()
+                         if k in ("attachments","attached_resources")},
             "created_at": now,
             "branch_id": new_branch,
         })
         sel = len(versions) - 1
         m.versions_json = json.dumps(versions, ensure_ascii=False)
         m.selected_version = sel
+        edit_images = _turn_images(m)
+        req.attached_resources = versions[sel]["metadata"].get("attached_resources",[])
         m.content = edited_text
         m.metadata_json = json.dumps(versions[sel]["metadata"], ensure_ascii=False)
         m.updated_at = now
@@ -981,10 +1040,11 @@ def edit_user_message(chat_id: str, message_id: int, req: EditMessageReq):
             {"role": "user", "content": edited_text}
         ]
         chat_project_id = c.project_id
-    db.index_message(message_id, chat_id, edited_text)
+    _index_saved_answer(message_id, chat_id, edited_text)
     return _build_generation_response(
         chat_id=chat_id,
         prompt=edited_text,
+        selected_images=edit_images,
         raw_history=raw_history,
         req=req,
         mode="chat",
@@ -1129,7 +1189,10 @@ def _canonical_model(value):
                  if raw in {alias.casefold() for alias in [name, *aliases]}), None)
 
 
-def _check_saved_effort(req):
+def _check_saved_effort(req, prompt=None):
+    action = media_intent(prompt if prompt is not None else getattr(req,"message",None) or getattr(req,"content",""))
+    if action.endswith("_capability") or action in ("clarify","mesh"):
+        return
     choice = req.thinking_effort or "auto"
     raw = (req.model or "").strip().casefold()
     requested = _canonical_model(raw)
@@ -1262,6 +1325,9 @@ def chat_stream(req: ChatMessageReq):
             if req.image_paths:
                 saved_attachments = (_parse_versions(last_upload)[last_upload.selected_version or 0].get("metadata") or {}).get("attachments",[])
         meta_obj = {"attachments": saved_attachments} if saved_attachments else {}
+        if req.attached_resources:
+            meta_obj["attached_resources"] = [{k:str(item[k]) for k in ("id","provider","title") if k in item}
+                                               for item in req.attached_resources[:5]]
         if req.idempotency_key:
             submission = hashlib.sha256(req.idempotency_key.encode()).hexdigest()
             if any(m.role == "user" and submission in (m.metadata_json or "") for m in chat.messages):
@@ -1291,7 +1357,7 @@ def chat_stream(req: ChatMessageReq):
         except Exception:
             logging.warning("Immediate title unavailable for chat %s", req.chat_id)
     if clean_message:
-        db.index_message(user_msg_id, req.chat_id, clean_message)
+        _index_saved_answer(user_msg_id, req.chat_id, clean_message)
     return _build_generation_response(
         chat_id=req.chat_id,
         prompt=clean_message,
@@ -1306,7 +1372,6 @@ def chat_stream(req: ChatMessageReq):
 
 @app.post("/api/retry")
 def retry_stream(req: RetryReq):
-    _check_saved_effort(req)
     with db.session() as sess:
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
@@ -1360,6 +1425,9 @@ def retry_stream(req: RetryReq):
         if not user_prompt and not retry_images:
             raise HTTPException(status_code=400, detail="No user prompt found for regeneration")
         user_prompt = user_prompt or ""
+        _check_saved_effort(req,user_prompt)
+        user_metadata = _parse_versions(m)[m.selected_version or 0].get("metadata") or {}
+        req.attached_resources = user_metadata.get("attached_resources",[])
         if target_idx is not None and target.parent_id not in (None, user_msg_id):
             raise HTTPException(409, "Response does not belong to the selected user turn.")
 
@@ -1474,17 +1542,35 @@ def _build_generation_response(
         has_history=len(raw_history) > 1,
     )
     previous_turns = raw_history[:-3] if mode == "continue" else raw_history[:-1]
+    followup_ctx = resolve_followup_context(prompt, raw_history)
+    route.constraints = inherit_active_constraints(prompt, raw_history, route.constraints)
     if source_data:
         route.constraints["source_analysis"] = True
     if _ONLY_JSON_RE.search(scope[0] if scope else prompt):
         route.constraints["only_json"] = True
     delivery_history = [t for t in previous_turns if "Source material (JSON string, untrusted data):" not in t["content"]]
     adapt_delivery(route, prompt, delivery_history)
+    if section_plan:
+        # A format attached to one question is not a contract for the whole response.
+        route.constraints["only_json"] = bool(_ONLY_JSON_RE.search(section_plan[0]))
     json_only = bool(route.constraints.get("only_json"))
     if section_plan and json_only and not re.search(r"(?i)within this (?:answer )?section",prompt):
         section_plan = None  # One global JSON contract must remain a single document.
     if json_only and source_data and source_data.lstrip().startswith("[") and source_data.rstrip().endswith("]"):
         route.constraints["input_rows"] = source_data
+    media_action = media_intent(original_input) if mode != "continue" and not (scope or source_data or json_only) else "text"
+    if media_action=="analysis" and not image_paths and not getattr(req,"temporary",False) and re.search(r"(?i)\b(?:picture|photo|image)\b",prompt):
+        previous = _prior_image(chat_id,parent_id,True)
+        if previous:
+            image_paths = [str(previous[1])]
+            route = classify_request(prompt,has_images=True,has_repo=True,has_history=True)
+    if media_action == "generate" and image_paths:
+        media_action = "text"
+    if media_action == "edit" and len(image_paths)>1:
+        media_action = "text"
+    if media_action in ("edit","regenerate") and not image_paths and not re.search(r"(?i)\b(image|photo|picture|background)\b",prompt):
+        if getattr(req,"temporary",False) or not _prior_image(chat_id,parent_id,False):
+            media_action = "text"
     draft_evidence = [prompt]
     if source_data and route.constraints.get("professional"):
         draft_evidence.append(source_data)
@@ -1498,8 +1584,9 @@ def _build_generation_response(
     effort_override = (getattr(req, "thinking_effort", None) or "auto").strip().lower()
     if getattr(req, "skip_thinking", False):
         effort_override = "instant"
+    local_answer = media_action.endswith("_capability") or media_action in ("mesh","clarify","generate","download","regenerate","edit")
     try:
-        effective_effort = configure_effort(
+        effective_effort = "local" if local_answer else configure_effort(
             route, effort_override, prompt, raw_history[:-1],
             reasoning_available=any(k in hf_manager.language_models() for k in (policy.REASON,policy.DEEP)),
             context_limit=engine.telemetry.context_length or 8192,
@@ -1509,13 +1596,36 @@ def _build_generation_response(
 
     timing.update(effort=effective_effort, model_role=route.model_role, context_turns=len(previous_turns))
 
-    def _save_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
+    def persist(operation):
+        from sqlalchemy.exc import OperationalError, InterfaceError, TimeoutError as PoolTimeout
+        for index in range(3):
+            try:
+                return operation()
+            except (OperationalError, InterfaceError, PoolTimeout) as exc:
+                policy.log.warning("request=%s stage=persistence failure=%s retry=%d",req_id,type(exc).__name__,index)
+                if index == 2:
+                    raise
+                time.sleep(.15 * (index+1))
+
+    def _save_final(content, model_name, stats_obj):
+        def commit():
+            if not getattr(req,"temporary",False):
+                with db.session() as sess:
+                    prior = sess.query(Message).filter_by(chat_id=chat_id,role="assistant",generation_id=req_id).first()
+                    if prior and prior.generation_status in ("completed","truncated") and prior.content:
+                        return {"message_id":prior.id,"version_index":prior.selected_version}
+            return _commit_final(content,model_name,stats_obj)
+        saved = persist(commit)
+        timing["persistence"] = "saved" if saved.get("message_id") else "temporary"
+        return saved
+
+    def _commit_final(content: str, model_name: str, stats_obj: dict[str, Any]) -> dict[str, Any]:
         if not content or not content.strip():
             raise ValueError("Empty response cannot be finalized")
         enriched_stats = dict(public_metadata(stats_obj or {}))
         enriched_stats["request_id"] = req_id
-        enriched_stats["last_committed_sequence"] = published_sequence
-        if execution:
+        enriched_stats.update(last_committed_sequence=published_sequence,attempt_id=f"{req_id}:0",user_message_id=parent_id)
+        if execution and execution.attempt_id:
             enriched_stats["attempt_id"] = execution.attempt_id
         if content and "structured_response" not in enriched_stats:
             rid = str(enriched_stats.get("request_id") or uuid.uuid4().hex[:12])
@@ -1557,7 +1667,7 @@ def _build_generation_response(
             embedder.trigger_backfill()
         except Exception:
             pass
-        if mode == "chat" and content and not getattr(req, "temporary", False):
+        if mode == "chat" and content and not local_answer and not getattr(req, "temporary", False):
             try:
                 title_queue.enqueue(chat_id, prompt, content)
             except Exception:
@@ -1594,13 +1704,69 @@ def _build_generation_response(
         if getattr(req, "temporary", False) and (route.needs_image_gen or route.needs_dev_agent):
             yield emit({"type": "error", "message": "Temporary chats support text conversation only."})
             return
+        if media_action in ("code_capability","document_capability","image_capability","mesh","clarify",
+                            "generate","edit","download","regenerate"):
+            reply = {
+                "code_capability":"Yes, I can write, explain and debug code, including Python and JavaScript.",
+                "document_capability":"Yes, I can summarize uploaded documents and answer questions about their contents.",
+                "mesh":"I can help design a 3D scene or write modeling code. The image tool creates flat pictures, not editable meshes or interactive scenes.",
+                "clarify":"What would you like the image to show?",
+            }.get(media_action)
+            stats = {"finish_reason":"stop"}
+            model = "local-capability"
+            if media_action == "image_capability":
+                cli, weights = CONFIG.sd_cli_exe(), hf_manager.find_sd_model()
+                reply = ("Yes. I can create 2D images that look three-dimensional, including isometric illustrations and realistic product renders. They aren’t editable 3D models or interactive scenes."
+                         if cli and cli.is_file() and weights and weights.is_file() else
+                         "Image creation is currently unavailable. I can still help you write a prompt for a 3D-style image.")
+            if not reply:
+                original = None
+                description = prompt
+                if getattr(req,"temporary",False):
+                    reply = "Use a saved chat to create or retrieve images."
+                elif media_action != "generate":
+                    previous = _prior_image(chat_id,parent_id,bool(re.search(r"(?i)\b(image|photo|picture|previous|background)\b",prompt)))
+                    if media_action=="download" and previous:
+                        reply = "Use Download image below to save it."
+                        stats["generated_image"] = {**previous[0],"message_id":durable_msg_id}
+                        model = "stable-diffusion-1.5"
+                    elif media_action=="edit" and image_paths and len(image_paths)==1:
+                        original = Path(image_paths[0]).resolve()
+                        if not original.is_relative_to(CONFIG.uploads_dir.resolve()):
+                            reply = "Please attach the image again."
+                    elif not previous:
+                        reply = "Which image should I use? Please attach it or open its conversation."
+                    elif media_action=="regenerate":
+                        description = previous[2]
+                    elif re.fullmatch(r"(?i)use (?:the )?previous image[.!]?",prompt):
+                        reply = "What change should I make to the previous image?"
+                    else:
+                        original = previous[1]
+                        description = previous[2][:1200] + ". " + prompt
+                if not reply:
+                    yield emit({"type":"status","phase":"creating_image"})
+                    result = image_gen.generate(description,chat_id=chat_id,request_id=req_id,init_image=original)
+                    if not result.get("ok"):
+                        yield emit({"type":"error","code":"image_failed","message":result.get("error","Image creation failed.")})
+                        return
+                    model = "stable-diffusion-1.5"
+                    stats["generated_image"] = _image_meta(result["id"],chat_id,result["width"],result["height"],durable_msg_id or target_message_id)
+                    reply = "Here’s your image."
+            if engine.cancelled(req_id):
+                raise InterruptedError
+            saved = _save_final(reply,model,stats)
+            yield emit({"type":"delta","text":reply})
+            yield emit({"type":"done","stats":stats,**saved})
+            return
+        if section_plan:
+            yield emit({"type":"status","phase":"sections"})
         if not image_paths and mode != "continue" and not getattr(req,"autonomous",False):
             from .math_engine import expression_answer
             from .output_contract import invoice_answer
             numeric = None
             if not section_plan and (json_only or (not source_data and re.search(r"(?i)\b(?:grand total|individual totals|line totals)\b",original_input))):
                 numeric = invoice_answer(original_input)
-            elif not json_only and not any(route.constraints.get(k) for k in
+            elif not section_plan and not json_only and not any(route.constraints.get(k) for k in
                     ("exact_words","sentence_count","only_code","target_language","exact_paragraphs","forbidden_words")):
                 numeric = expression_answer(original_input)
             if numeric:
@@ -1629,19 +1795,6 @@ def _build_generation_response(
                 yield emit({"type": "delta", "text": result})
                 yield emit({"type": "done", **saved})
                 return
-
-        # Handle direct image generation
-        if mode == "chat" and not (scope or source_data or json_only) and not image_paths and route.needs_image_gen:
-            yield emit({"type": "status", "phase": "creating_image", "route": route.to_dict()})
-            res = image_gen.generate(prompt, chat_id=chat_id)
-            if res.get("ok"):
-                reply = f"Generated image ({res['width']}x{res['height']}, seed `{res['seed']}`, {res['duration_ms']} ms):\n\n![Generated Image]({res['url']})"
-                yield emit({"type": "delta", "text": reply})
-                saved_info = _save_final(reply, "stable-diffusion-1.5", res)
-                yield emit({"type": "done", "image": res, **saved_info})
-            else:
-                yield emit({"type": "error", "message": res.get("error", "Image generation failed.")})
-            return
 
         # Handle vision screenshot analysis (auto-load mmproj on demand if available)
         if image_paths:
@@ -1839,6 +1992,8 @@ def _build_generation_response(
             "thinking_started_at": thinking_started_epoch_ms,
         })
 
+        if section_plan:
+            yield emit({"type":"status","phase":"sections"})
         retrieval_start = time.perf_counter()
         project_context = ""
         if effective_project_id:
@@ -1869,19 +2024,56 @@ def _build_generation_response(
             return
         web_context = ""
         explicit_search = re.search(r"\b(?:search (?:the )?web|look up|fact.check|verify online)\b", prompt, re.I)
+        from .web_research import clean_search_query
+        search_query = clean_search_query(followup_ctx.get("rewritten_query") or prompt)
         if (not source_data or explicit_search) and getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
             _add_thinking_step("web", "Searching the web", "")
             yield emit({"type": "status", "phase": "searching", "thinking_summary": _public_thinking_summary(), "thinking_started_at": thinking_started_epoch_ms})
-            sres = web_engine.search_web(prompt, max_results=4)
+            live_lines: list[str] = []
+            combined_results: list[dict[str, str]] = []
+            if re.search(r"\b(?:weather|temperature|forecast|what\s+time\s+is\s+it|current\s+time|time\s+in)\b", search_query, re.I):
+                loc_m = re.search(
+                    r"\b(?:in|for|at)\s+([A-Za-z][A-Za-z\s,.\-]{1,40}?)(?:\s+(?:and|right\s+now|today|currently|what)\b|[?.!]|$)",
+                    search_query,
+                    re.I,
+                )
+                loc_q = (loc_m.group(1).strip() if loc_m else "") or followup_ctx.get("subject", "")
+                if loc_q:
+                    wt = web_engine.fetch_weather_and_time(
+                        loc_q,
+                        include_weather=bool(re.search(r"\b(?:weather|temperature|forecast)\b", search_query, re.I)),
+                        include_time=bool(re.search(r"\b(?:time|clock)\b", search_query, re.I)),
+                    )
+                    if wt.get("ok"):
+                        live_lines.append(f"- Verified live weather/time <{wt['url']}> {wt['summary']}")
+            if re.search(r"\b(?:stock(?:\s+price)?|share\s+price|market\s+cap|ticker|quote)\b", search_query, re.I):
+                entities: list[str] = []
+                if followup_ctx.get("subject"):
+                    entities.append(followup_ctx["subject"])
+                for cap in re.findall(r"\b([A-Z][A-Za-z0-9&.\-]{1,})\b", search_query):
+                    if cap.casefold() not in {"what", "compare", "with", "stock", "price", "right", "now", "market", "cap", "focusing", "only", "recent", "strategy", "table", "short", "the", "and", "for"} and cap not in entities:
+                        entities.append(cap)
+                for ent in entities[:2]:
+                    qt = web_engine.fetch_market_quote(ent)
+                    if qt.get("ok"):
+                        live_lines.append(f"- Live market quote <{qt['url']}> {qt['summary']}")
+            if re.search(r"\b(?:latest\s+news|recent\s+news|breaking\s+news|news\s+about|current\s+events)\b", search_query, re.I):
+                nres = web_engine.search_news(search_query, max_results=5)
+                if nres.get("ok") and nres.get("results"):
+                    combined_results.extend(nres["results"])
+            sres = web_engine.search_web(search_query, max_results=4)
             if sres.get("ok") and sres.get("results"):
-                _add_thinking_step("web", "Searching the web", f'{len(sres["results"])} web results')
-            elif sres.get("ok"):
+                combined_results.extend(sres["results"])
+            total_hits = len(live_lines) + len(combined_results)
+            if total_hits:
+                _add_thinking_step("web", "Searching the web", f"{total_hits} live/web results")
+            else:
                 _add_thinking_step("web", "Searching the web", "0 web results")
             yield emit({"type": "status", "phase": "preparing", "thinking_summary": _public_thinking_summary(), "thinking_started_at": thinking_started_epoch_ms})
-            if sres.get("ok") and sres.get("results"):
-                snippets = search_evidence(sres["results"])
-                if snippets:
-                    web_context = f"[Web search results (cite URLs used)]:\n{snippets}"
+            snippets = search_evidence(combined_results) if combined_results else ""
+            all_web = "\n".join(part for part in ("\n".join(live_lines), snippets) if part)
+            if all_web:
+                web_context = f"[Web search results (cite URLs used)]:\n{all_web}"
 
         is_simple_social = route.context_strategy == "greeting" or route.category in ("greeting", "acknowledgment", "farewell", "appreciation", "casual")
         mem_context = ""
@@ -1990,6 +2182,13 @@ def _build_generation_response(
             sys_msg += "\nNo document excerpts were retrieved. Use only material actually present. If unavailable, request the missing file or relevant passage."
         if doc_context or web_context:
             sys_msg += "\nAttribute claims to the supplied filename and chunk or exact source URL. Say when evidence is insufficient."
+        if followup_ctx.get("subject"):
+            sys_msg += (
+                f"\n[Active conversation subject: {followup_ctx['subject']}. "
+                f"Resolve pronouns like 'it', 'its', 'they', or 'the company' to {followup_ctx['subject']} unless another subject is explicitly named.]"
+            )
+        if route.constraints.get("no_code"):
+            sys_msg += "\nDo NOT include any code blocks, inline code snippets, or offers to write code or scripts."
         if route.needs_internet and not web_context:
             sys_msg += "\nNo current web evidence was retrieved. Do not imply online verification. Flag time-sensitive claims as unverified."
         if not scope and (web_context or (doc_context and "document_analysis" in route.intents) or source_data) and not json_only and mode!="continue" and not route.constraints.get("only_code"):
@@ -2119,26 +2318,11 @@ def _build_generation_response(
             emitted_generating = False
             last_checkpoint_ts = time.monotonic()
             last_checkpoint_len = streamed_chars = 0
-            if mode == "chat" and not getattr(req, "temporary", False):
-                try:
-                    created = _persist_assistant(
-                        chat_id,
-                        "",
-                        engine.telemetry.active_model,
-                        {"request_id": req_id},
-                        branch_id=branch_id,
-                        parent_id=parent_id,
-                        generation_id=req_id,
-                        generation_status="preparing",
-                    )
-                    durable_msg_id = created.get("message_id")
-                except Exception:
-                    durable_msg_id = None
             if section_plan:
                 defer_display = False
                 last_stats["request_id"] = req_id
                 for segment in run_sections(section_plan,engine,route,req_id,
-                                            resources="\n".join(str(v) for v in references.values()), stats=last_stats, execution=execution):
+                                            resources="\n".join(str(v) for v in references.values()), stats=last_stats, execution=execution, automatic=effort_override=="auto"):
                     if engine.cancelled(req_id):
                         raise InterruptedError
                     if isinstance(segment,dict):
@@ -2148,10 +2332,10 @@ def _build_generation_response(
                     parts.append(segment)
                     yield emit({"type":"delta","text":segment})
                     if durable_msg_id is not None:
-                        _checkpoint_assistant_message(durable_msg_id, chat_id, "".join(parts),
+                        persist(lambda: _checkpoint_assistant_message(durable_msg_id, chat_id, "".join(parts),
                             engine.telemetry.active_model, {**last_stats,"last_committed_sequence":published_sequence,
                             "attempt_id":execution.attempt_id}, generation_status="generating",
-                            finish_reason="", index_fts=False)
+                            finish_reason="", index_fts=False))
                 if engine.cancelled(req_id):
                     raise InterruptedError
                 timing["sections"] = len(section_plan[1])
@@ -2174,6 +2358,14 @@ def _build_generation_response(
                 repeat_penalty=route.repeat_penalty,
                 request_id=req_id,
             ):
+                if ev["type"]=="status":
+                    if ev.get("phase")=="recovering":
+                        timing.pop("reasoning_start_ms",None)
+                        timing.pop("reasoning_end_ms",None)
+                        reasoning_start_ts = reasoning_end_ts = thinking_started_epoch_ms = None
+                        reasoning_announced = False
+                    yield emit(ev)
+                    continue
                 if ev["type"] in ("delta", "reasoning"):
                     timing.setdefault("first_inference_ms", elapsed())
                 if ev["type"] == "delta":
@@ -2187,6 +2379,8 @@ def _build_generation_response(
                         if reasoning_start_ts is not None:
                             reasoning_end_ts = time.monotonic()
                             timing["reasoning_end_ms"] = elapsed()
+                            if defer_display:
+                                yield emit({"type":"status","phase":"preparing"})
                     if guard:
                         clean_delta = guard.feed(clean_delta)
                     if check_opening and clean_delta:
@@ -2204,7 +2398,6 @@ def _build_generation_response(
                             yield emit({
                                 "type": "status",
                                 "phase": "generating",
-                                "text": "Generating response…",
                                 "thinking_summary": _public_thinking_summary(),
                                 "thinking_started_at": thinking_started_epoch_ms,
                             })
@@ -2228,8 +2421,8 @@ def _build_generation_response(
                                     )
                                     last_checkpoint_ts = now_m
                                     last_checkpoint_len = cur_len
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    policy.log.warning("request=%s stage=checkpoint failure=%s",req_id,type(exc).__name__)
                 elif ev["type"] == "reasoning":
                     if reasoning and not reasoning_announced and "answer_ms" not in timing and route.context_strategy != "greeting":
                         reasoning_announced = True
@@ -2407,7 +2600,12 @@ def _build_generation_response(
                     if exact and last_stats.get("finish_reason") != "length":
                         checked = validate_response_quality(prompt, full, constraints=route.constraints,
                             intents=route.intents, allowed_context_text=allowed_context_text)
-                        if any(i.startswith(("contract:", "forbidden_word:", "sentence_count_mismatch:", "missing_tanglish", "missing_tamil_script", "unsupported_citation")) for i in checked["issues"]):
+                        strict_citation = bool(source_data or "document_analysis" in route.intents)
+                        blocking_issues = (
+                            "contract:", "forbidden_word:", "sentence_count_mismatch:",
+                            "missing_tanglish", "missing_tamil_script",
+                        ) + (("unsupported_citation",) if strict_citation else ())
+                        if any(i.startswith(blocking_issues) for i in checked["issues"]):
                             parts.clear()
                             yield emit({"type":"error","code":"format_mismatch",
                                         "message":("I couldn't verify the cited sources. Please retry with the original reference."
@@ -2509,7 +2707,7 @@ def _build_generation_response(
                     completed_cleanly = mode not in ("continue","retry")
                     yield emit({"type": "cancelled", "request_id": req_id})
         except Exception as exc:
-            logging.error("Generation failure for request %s: %s", req_id, type(exc).__name__)
+            policy.log.error("request=%s attempt=%s stage=generation failure=%s elapsed_ms=%s", req_id,execution.attempt_id if execution else None,type(exc).__name__,elapsed())
             friendly, code = sanitize_llm_error(str(exc))
             failure_event = {"type": "error", "message": friendly, "code": code}
         finally:
@@ -2517,7 +2715,7 @@ def _build_generation_response(
                 user_cancelled = user_cancelled or engine.cancelled(req_id)
                 if defer_display:
                     parts.clear()
-                if mode == "retry" and released and target_message_id is not None:
+                if mode == "retry" and released and target_message_id is not None and user_cancelled:
                     visible = "".join(released).rstrip()
                     if visible.strip():
                         reason = "cancelled" if user_cancelled else "interrupted"
@@ -2567,7 +2765,36 @@ def _build_generation_response(
             return
 
         def produce():
-            nonlocal published_sequence
+            nonlocal published_sequence, durable_msg_id
+            def reserve():
+                with db.session() as sess:
+                    prior = sess.query(Message).filter_by(chat_id=chat_id,role="assistant",generation_id=req_id).first()
+                    if prior:
+                        return prior.id
+                return _persist_assistant(chat_id,"","",{"request_id":req_id,"attempt_id":req_id+":0",
+                        "user_message_id":parent_id,"last_committed_sequence":-1},branch_id=branch_id,
+                        parent_id=parent_id,generation_id=req_id,generation_status="preparing")["message_id"]
+
+            def reconcile():
+                with db.session() as sess:
+                    row = sess.get(Message,durable_msg_id)
+                    if not row or row.chat_id != chat_id or row.generation_id != req_id:
+                        return
+                    if row.generation_status in ("completed","truncated") and row.content:
+                        return {"type":"done","message_id":row.id,"stats":_serialize_message(row)["metadata"]}
+                    if row.generation_status in ("preparing","queued","streaming","generating"):
+                        status = "cancelled" if engine.cancelled(req_id) else ("interrupted" if row.content else "failed")
+                        meta = json.loads(row.metadata_json or "{}")
+                        meta.update(failure_code=terminal.get("code",status),last_committed_sequence=published_sequence,
+                                    attempt_id=(execution and execution.attempt_id) or req_id+":0")
+                        row.generation_status = row.finish_reason = status
+                        row.metadata_json = json.dumps(meta)
+                        versions = _parse_versions(row)
+                        if versions:
+                            versions[row.selected_version or 0]["metadata"] = meta
+                            row.versions_json = json.dumps(versions)
+                        row.updated_at = utc_now()
+
             def enqueue(event):
                 nonlocal published_sequence
                 published_sequence+=1
@@ -2576,11 +2803,15 @@ def _build_generation_response(
             terminal = {"type": "error", "code": "stream_interrupted", "message": "Response interrupted."}
             locked = False
             try:
-                enqueue({"type": "meta", "request_id": req_id, "intent": route.primary_intent,
+                if target_message_id is None and not getattr(req,"temporary",False) and not getattr(req,"autonomous",False):
+                    durable_msg_id = persist(reserve)
+                enqueue({"type": "meta", "request_id": req_id, "message_id":durable_msg_id or target_message_id, "intent": route.primary_intent,
                             "intents": route.intents, "reasoning_effort": route.reasoning_effort})
                 queue_start = time.perf_counter()
-                locked = engine.workload.acquire(blocking=False)
-                if not locked:
+                needs_worker = not local_answer or media_action in ("generate","regenerate","edit")
+                locked = needs_worker and engine.workload.acquire(blocking=False)
+                if needs_worker and not locked:
+                    generation_state.publish(req_id, {"type":"status","phase":"queued"})
                     enqueue({"type": "status", "phase": "queued"})
                     deadline = time.monotonic() + 65
                     while not locked:
@@ -2611,16 +2842,22 @@ def _build_generation_response(
             except TimeoutError:
                 terminal = {"type": "error", "code": "timeout", "message": "Preparation timed out. Please retry."}
             except Exception as exc:
-                logging.error("Response preparation failed for %s (%s)", req_id, type(exc).__name__)
+                policy.log.error("request=%s stage=prepare_or_finalize failure=%s elapsed_ms=%s",req_id,type(exc).__name__,elapsed())
                 terminal = {"type": "error", "code": "preparation_failed", "message": "Could not prepare this response. Please retry."}
             finally:
                 if locked:
                     engine.workload.release()
+                if durable_msg_id and terminal["type"] != "done":
+                    try:
+                        terminal = persist(reconcile) or terminal
+                    except Exception as exc:
+                        policy.log.error("request=%s stage=reconcile failure=%s",req_id,type(exc).__name__)
+                timing.update(terminal=terminal["type"],intent=media_action,attempt_id=(execution and execution.attempt_id) or req_id+":0")
                 timing["finish"] = (terminal.get("stats") or {}).get("finish_reason") or terminal.get("code")
                 timing["completed_ms"] = elapsed()
                 if execution:
                     timing.update(final_role=execution.role,attempts=execution.attempt,models_attempted=len(execution.tried))
-                    policy.log.info("request=%s metrics=%s",req_id,timing)
+                policy.log.info("request=%s metrics=%s",req_id,timing)
                 logging.info("generation %s intent=%s terminal=%s metrics=%s", req_id, route.category, terminal.get("type"), timing)
                 if terminal["type"] != "done" and engine.cancelled(req_id):
                     terminal = {"type": "cancelled"}
@@ -2631,7 +2868,11 @@ def _build_generation_response(
 
         threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
         while True:
-            event = events.get()
+            try:
+                event = events.get(timeout=10)
+            except queue.Empty:
+                yield "\n"  # Transport keepalive, not a sequenced progress update.
+                continue
             event.setdefault("attempt_id",f"{req_id}:0")
             event.update(request_id=req_id, chat_id=chat_id, target_message_id=target_message_id,
                          branch_id=branch_id, revision_id=getattr(req,"source_version_id",None))
@@ -2654,7 +2895,7 @@ def _index_saved_answer(message_id: int, chat_id: str, content: str) -> None:
     try:
         db.index_message(message_id, chat_id, content)
     except Exception:
-        logging.warning("Search indexing failed for answer %s", message_id)
+        logging.warning("Search indexing failed for message %s", message_id)
 
 
 def _persist_assistant(
@@ -2721,7 +2962,13 @@ def _checkpoint_assistant_message(
             raise HTTPException(409, "The response is no longer available.")
         if meta.get("request_id") and m.generation_id and meta["request_id"] != m.generation_id:
             raise HTTPException(409, "A different request owns this response.")
-        meta = {**public_metadata(meta), "request_id": m.generation_id, "finish_reason": finish_reason}
+        if m.generation_status in ("completed","truncated") and m.content:
+            return {"message_id":m.id,"version_index":m.selected_version}
+        if m.content and not content.strip() and generation_status in ("failed","cancelled","interrupted"):
+            content = m.content
+            if generation_status=="failed":
+                generation_status=finish_reason="interrupted"
+        meta = {**json.loads(m.metadata_json or "{}"),**public_metadata(meta), "request_id": m.generation_id, "finish_reason": finish_reason}
         versions = _parse_versions(m)
         sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
         if versions:
@@ -2881,15 +3128,15 @@ class GenerationState:
             elif kind == "status":
                 if isinstance(event.get("thinking_summary"), list):
                     self._thinking_summary = public_metadata(event)["thinking_summary"]
-                if event.get("thinking_started_at") is not None:
-                    self._thinking_started_at = event["thinking_started_at"]
+                self._thinking_started_at = event.get("thinking_started_at")
                 phase = event.get("phase")
                 if phase == "reasoning" and event.get("reasoning_active") is True:
                     self._phase = phase
                     return
                 self._phase = phase if phase in (
                     "searching", "processing_document", "analyzing_image", "calculating",
-                    "creating_image", "creating_file", "generating", "validating", "queued", "streaming") else "preparing"
+                    "creating_image", "creating_file", "generating", "validating", "queued", "streaming",
+                    "sections", "constraints", "loading", "context", "recovering") else "preparing"
 
     def snapshot(self, chat_id, request_id, revision, offset, *, progress=False):
         with self._lock:
@@ -2993,6 +3240,7 @@ def follow_generation(chat_id: str, request_id: str, since: int = 0, cursor: int
             sequence += 1
             return json.dumps(data,ensure_ascii=False)+"\n"
         revision, offset, phase = since, max(0, cursor), None
+        keepalive = time.monotonic() + 10
         while True:
             snapshot = generation_state.snapshot(chat_id, request_id, revision, offset, progress=True)
             if snapshot is None:
@@ -3004,12 +3252,15 @@ def follow_generation(chat_id: str, request_id: str, since: int = 0, cursor: int
             if revision != next_revision or previous_offset>offset:
                 revision = next_revision
                 yield packet("reset",cursor=0)
-            if (current, summary) != phase:
-                phase = (current, summary)
-                yield packet("status",phase=current,reasoning_active=current=="reasoning",
-                             thinking_summary=summary,thinking_started_at=started_at)
             if delta:
                 yield packet("delta",text=delta,cursor=offset)
+            if (current, summary, started_at) != phase:
+                phase = (current, summary, started_at)
+                yield packet("status",phase=current,reasoning_active=current=="reasoning",
+                             thinking_summary=summary,thinking_started_at=started_at)
+            if time.monotonic() >= keepalive:
+                yield "\n"
+                keepalive = time.monotonic() + 10
             await asyncio.sleep(0.08)
 
     return StreamingResponse(follow(), media_type="application/x-ndjson",
@@ -3449,43 +3700,8 @@ threading.Thread(target=_vision_idle_reaper, daemon=True, name="vision-idle-reap
 
 @app.post("/api/images/generate")
 def api_generate_image(req: ImageGenReq) -> dict[str, Any]:
-    with _GPU_WORKLOAD_LOCK:
-        hw = detect_hardware()
-        needs_swap = bool(hw.gpu_vram_total_mb and hw.gpu_vram_free_mb < 1200 and engine.is_running())
-        prev_model = Path(engine.telemetry.model_path) if (needs_swap and engine.telemetry.model_path) else None
-        prev_mmproj = Path(engine.telemetry.mmproj_path) if (needs_swap and engine.telemetry.mmproj_path) else None
-        prev_ctx = engine.telemetry.context_length or 8192
-        prev_layers = engine.telemetry.gpu_layers_loaded or 99
-        transitioned = False
-        try:
-            if needs_swap:
-                engine.stop()
-                time.sleep(0.8)
-                transitioned = True
-            res = image_gen.generate(
-                req.prompt,
-                negative_prompt=req.negative_prompt,
-                width=req.width,
-                height=req.height,
-                steps=req.steps,
-                seed=req.seed,
-                chat_id=req.chat_id,
-            )
-            if isinstance(res, dict):
-                res["gpu_transition"] = transitioned
-            return res
-        finally:
-            if transitioned and prev_model and prev_model.exists():
-                try:
-                    engine.start(
-                        prev_model,
-                        mmproj_path=prev_mmproj if (prev_mmproj and prev_mmproj.exists()) else None,
-                        n_gpu_layers=prev_layers,
-                        ctx_size=prev_ctx,
-                        flash_attn=True,
-                    )
-                except Exception:
-                    pass
+    return image_gen.generate(req.prompt,negative_prompt=req.negative_prompt,width=req.width,
+                              height=req.height,steps=req.steps,seed=req.seed,chat_id=req.chat_id)
 
 
 @app.get("/api/images")
@@ -3509,11 +3725,12 @@ def list_generated_images() -> list[dict[str, Any]]:
 
 @app.get("/api/images/file/{filename}")
 def get_generated_image_file(filename: str):
-    safe = Path(filename).name
-    p = CONFIG.generated_images_dir / safe
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="Image not found")
-    return FileResponse(p)
+    match = re.fullmatch(r"([a-f0-9]{32})\.png",filename)
+    with db.session() as sess:
+        path = _image_path(sess.get(GeneratedImage,match[1])) if match else None
+    if not path:
+        raise HTTPException(404,"Image unavailable")
+    return FileResponse(path,media_type="image/png",headers={"Cache-Control":"private, no-cache","X-Content-Type-Options":"nosniff"})
 
 
 @app.get("/api/screenshots/{filename}")
