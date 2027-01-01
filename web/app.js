@@ -5076,6 +5076,15 @@ document.addEventListener("keydown", e => {
 $("backdrop")?.addEventListener("click", () => setSidebar(false));
 
 document.addEventListener("keydown", event => {
+  if (event.isComposing || event.defaultPrevented) return;
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      event.key.toLowerCase() === "n" && $("settings-page")?.hidden &&
+      !document.querySelector("dialog[open]") && !state.busy && !state.temporaryChat &&
+      !attachment && !state.attachedResources?.length) {
+    event.preventDefault();
+    if (!event.repeat) newChat();
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     openSearchDialog();
@@ -7873,23 +7882,31 @@ async function runSearchModalQuery() {
   }
 }
 
+let searchOpening = 0;
 async function openSearchDialog() {
   const dlg = $("search-dialog");
   if (!dlg) return;
+  const inp = $("search-modal-input");
+  if (dlg.open) {
+    inp?.focus();
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return;
+  const opening = ++searchOpening;
   closeFloatingMenus();
   const projSel = $("search-project-filter");
-  if (projSel) {
-    const projs = await api("/api/projects").catch(() => []);
-    projSel.replaceChildren(new Option("All projects", ""));
-    (projs || []).forEach(p => projSel.append(new Option(p.name, p.id)));
-  }
+  projSel?.replaceChildren(new Option("All projects", ""));
   dlg.showModal();
-  const inp = $("search-modal-input");
   if (inp) {
     inp.value = "";
     inp.focus();
   }
   runSearchModalQuery();
+  if (projSel) {
+    const projs = await api("/api/projects").catch(() => []);
+    if (opening !== searchOpening || !dlg.open) return;
+    for (const p of projs || []) projSel.append(new Option(p.name, p.id));
+  }
 }
 
 $("search-modal-input")?.addEventListener("input", () => {

@@ -212,6 +212,27 @@ def main(private_pg=None):
                     print(i,round(time.monotonic()-start,1),ascii(page.locator("main").inner_text()[-950:]),flush=True)
                 browser.close()
                 return
+            if os.getenv("V8_SHORTCUTS"):
+                phase = os.environ["V8_SHORTCUTS"]
+                click("new-chat")
+                page.fill("#message", "Unsaved planning notes")
+                page.keyboard.press("Control+k")
+                query = page.locator("#search-modal-input")
+                query.fill("thermal")
+                page.keyboard.press("Control+k")
+                page.wait_for_timeout(800)
+                shot("search-key-"+phase)
+                print("Search text", repr(query.input_value()), flush=True)
+                if phase == "after":
+                    assert query.input_value() == "thermal"
+                page.keyboard.press("Escape")
+                assert not query.is_visible()
+                if phase == "after":
+                    page.keyboard.press("Alt+n")
+                    assert page.input_value("#message") == "Unsaved planning notes"
+                    assert page.locator("#message:focus").count() == 1
+                browser.close()
+                return
             if os.getenv("V8_CALC"):
                 phase = os.environ["V8_CALC"]
                 click("new-chat")
