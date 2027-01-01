@@ -128,3 +128,28 @@ def test_explicit_python_contract_reaches_first_turn():
     route = classify_request(prompt)
     adapt_delivery(route,prompt,[])
     assert route.constraints["ordered_distinct_strings"]
+
+def test_sentence_contract_counts_draft_body_and_keeps_internal_quotes():
+    from ai_app.router import extract_constraints
+    from ai_app.response_quality import postprocess_response, validate_response_quality
+    c = extract_constraints("Draft a two-sentence reply without quotation marks.")
+    assert c["sentence_count"] == 2
+    assert extract_constraints("Just the two sentences.")["sentence_count"] == 2
+    raw = '```writing\n"Thanks for asking! Could you send a photo?"\n```'
+    result = postprocess_response("",raw,constraints=c)
+    assert result == '```writing\nThanks for asking! Could you send a photo?\n```'
+    assert not any(i.startswith("sentence_count") for i in validate_response_quality("",result,constraints=c)["issues"])
+    assert postprocess_response("",'Select "Home".',constraints=c)=='Select "Home".'
+
+def test_commitment_constraint_and_count_in_revision():
+    from ai_app.router import extract_constraints
+    c = extract_constraints("Keep the two sentences. Don't promise any action.")
+    assert c["sentence_count"] == 2
+    assert "contract:unrequested_commitment" in contract_errors("We’ll respond tomorrow.",c)
+    assert not contract_errors("We will not share your information.",c)
+    assert not contract_errors("We’ll respond tomorrow.",{})
+
+def test_sentence_boundaries_include_quotes_and_abbreviations():
+    from ai_app.response_quality import prose_sentences
+    assert len(prose_sentences('Ask Dr. Jones. Can you attend?')) == 2
+    assert len(prose_sentences('They said "Yes." Please reply.')) == 2

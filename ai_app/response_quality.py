@@ -200,6 +200,8 @@ def build_system_prompt(
         task_notes.append("Explain in natural Tamil script. Preserve the original meaning, names, units and negation. Define unfamiliar ideas with a familiar everyday example. Avoid literal word-for-word translation.")
     if c.get("plain_language"):
         task_notes.append("Use everyday words in the requested language. Avoid jargon, acronyms and technical terminology. Explain the idea through a familiar example.")
+    if c.get("no_commitments"):
+        task_notes.append("Acknowledge the recipient's request warmly. Limit the draft to known facts and the requested questions. No promise of future action, deadline, outcome or follow-up, and no claim that work has started unless explicitly confirmed.")
     if c.get("professional"):
         from .draft_guard import delivery_balances
         for unit, amount in delivery_balances(prompt).items():
@@ -255,6 +257,8 @@ def build_system_prompt(
         task_notes.append(f"STRICT OUTPUT CONSTRAINT: Output ONLY {lang} code inside a single fenced code block (or raw code). Do not include explanations, extra test-runner commentary, or prose.")
     if c.get("sentence_count"):
         n = int(c["sentence_count"])
+        if c.get("no_commitments") and n == 2:
+            task_notes.append("Write exactly two separate sentences. First, a complete statement about the known situation ending with a period. Second, the requested question or next detail. Omit subject, salutation and sign-off.")
         task_notes.append(f"STRICT LENGTH CONSTRAINT: Respond in EXACTLY {n} meaningful sentence(s). Count sentences carefully before finishing.")
     if c.get("word_count"):
         w = int(c["word_count"])
@@ -623,6 +627,10 @@ def string_example_errors(tree):
 
 def contract_errors(text, c):
     errors = []
+    if c.get("no_commitments") and re.search(
+            r"(?i)\b(?:i|we|our team)(?:['’]ll|\s+(?:will|shall|promise to|guarantee to|commit to))\s+(?!(?:not|never)\b)\w+"
+            r"|\b(?:expect|you can expect)\s+(?:a |our )?(?:reply|response|update)\s+(?:by|within|soon|shortly)\b",text):
+        errors.append("contract:unrequested_commitment")
     if c.get("instruction_artifact") and re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]",text):
         errors.append("contract:instructions_only")
     if c.get("bullet_count") and len(re.findall(r"(?m)^\s*[-*•]\s+",text))!=c["bullet_count"]:
@@ -708,6 +716,23 @@ def contract_errors(text, c):
     if any(h.casefold() not in headings for h in c.get("required_headings",())):
         errors.append("contract:missing_required_heading")
     return errors
+
+
+def prose_sentences(value):
+    """Count draft prose without treating titles and quoted punctuation as extra sentences."""
+    value = _CODE_BLOCK_RE.sub(lambda m: m[2] if m[1].lower() in ("writing","thinkframe-writing","prompt") else "", value).strip()
+    parts = re.split(r'(?<=[.!?])(?=\s)|(?<=[.!?]["”’])(?=\s)', value)
+    # Keep closing quotation marks with their sentence.
+    result = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if result and re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|e\.g|i\.e)\.$",result[-1],re.I):
+            result[-1] += " " + part
+        else:
+            result.append(part)
+    return result
 
 
 def validate_response_quality(
@@ -799,11 +824,14 @@ def validate_response_quality(
 
     # Exact sentence count check (outside code blocks)
     if c.get("sentence_count") and not c.get("only_json") and not c.get("only_code"):
-        prose_only = _CODE_BLOCK_RE.sub("", cleaned).strip()
-        sents = [s for s in re.split(r"(?<=[.!?])\s+", prose_only) if s.strip()]
+        sents = prose_sentences(cleaned)
         target_n = int(c["sentence_count"])
         if target_n > 0 and len(sents) != target_n:
             issues.append(f"sentence_count_mismatch:{len(sents)}!={target_n}")
+            if len(sents) < target_n:
+                hints.append("Split combined ideas into standalone sentences with separate punctuation. State the context separately from any question.")
+            else:
+                hints.append("Combine related facts and omit greetings, closings and extra commentary.")
             hints.append(f"Rewrite your response to contain EXACTLY {target_n} sentence(s) (currently {len(sents)}).")
 
     # Multi-part subtask completeness check
@@ -925,6 +953,8 @@ def validate_response_quality(
         i.startswith(("contract:", "unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
         for i in issues
     )
+    if "contract:unrequested_commitment" in issues:
+        hints.append("Remove offers of future action or guaranteed timelines. Use a courteous acknowledgement and only the known facts or requested question.")
     if "contract:assertion_disagrees_with_transform" in issues:
         hints.append("The expected list in your assertion is wrong. Strip surrounding whitespace, discard blanks, keep each distinct spelling once in input order. Include both capitalization variants in the expected output.")
     if "contract:case_folded_comparison" in issues:
@@ -955,6 +985,18 @@ def postprocess_response(
         return out
 
     c = constraints or {}
+    if c.get("unquoted_prose") and not (c.get("only_code") or c.get("only_json")):
+        def unwrap_reply(value):
+            value = value.strip()
+            pairs = {'"':'"', "'":"'", "“":"”", "‘":"’"}
+            if len(value)>1 and pairs.get(value[0]) == value[-1] and value[0] not in value[1:-1]:
+                return value[1:-1].strip()
+            return value
+        block = _CODE_BLOCK_RE.fullmatch(out)
+        if block and block[1].lower() in ("writing","thinkframe-writing"):
+            out = f"```{block[1]}\n{unwrap_reply(block[2])}\n```"
+        elif not block:
+            out = unwrap_reply(out)
     from .task_planner import section_scope
     scope = section_scope(prompt)
     if c.get("only_json") or _ONLY_JSON_RE.search(scope[0] if scope else (prompt or "")):

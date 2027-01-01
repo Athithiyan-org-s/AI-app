@@ -205,6 +205,14 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     if headings:
         constraints["required_headings"] = [h.strip() for h in headings[1].split(",") if h.strip()]
     m_sent = re.search(r"\b(?:in|using)\s+(?:exactly\s+)?(\d+|one|two|three|four|five)\s+sentences?\b", low)
+    if not m_sent:
+        m_sent = re.search(r"\b(\d{1,3}|one|two|three|four|five)[ -]sentence\s+(?:reply|response|email|message|introduction|summary|answer|explanation|note|draft)\b",low)
+    if not m_sent:
+        m_sent = re.search(r"\b(?:just|only|keep|keep it to)\s+(?:the\s+)?(\d{1,3}|one|two|three|four|five)\s+sentences?\b",low)
+    if re.search(r"\b(?:no|without|remove|omit|drop)\s+(?:the\s+)?(?:surrounding\s+|outer\s+)?(?:quotes|quotation marks)\b",low):
+        constraints["unquoted_prose"] = True
+    if re.search(r"\b(?:no promises|without (?:making |giving )?(?:any )?(?:promises|commitments|promising)|(?:do not|don['’]t|never|avoid) (?:make (?:any )?promises|promis(?:e|ing)|commit(?:ting)? to))\b",low):
+        constraints["no_commitments"] = True
     if m_sent:
         raw_n = m_sent.group(1)
         constraints["sentence_count"] = word_to_num.get(raw_n, int(raw_n) if raw_n.isdigit() else 2)
