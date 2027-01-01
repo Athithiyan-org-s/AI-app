@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from typing import Any, Literal
@@ -50,6 +51,81 @@ _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([a-zA-Z0-9_+-]{0,32})\s*$")
 
 def _stable_block_id(response_id: str, seq: int) -> str:
     return f"{response_id}:b{seq}"
+
+
+_CALCULATORS = {
+    "emi":{"principal","rate","months"}, "discount":{"price","discount"},
+    "compound_interest":{"principal","rate","years","compounds_per_year"},
+    "percentage":{"part","total"}, "bmi":{"height_cm","weight_kg"},
+}
+
+
+def valid_component(lang, spec):
+    def label(value):
+        return isinstance(value,str) and 0 < len(value.strip()) <= 100
+
+    def number(value):
+        return type(value) in (int,float) and abs(value) <= 1e15 and math.isfinite(value)
+
+    if not isinstance(spec,dict) or ("title" in spec and not label(spec["title"])):
+        return False
+    if lang == "thinkframe-chart":
+        rows = spec.get("data")
+        kind = spec.get("chart","bar")
+        return (kind in ("bar","line","pie") and isinstance(rows,list) and 1 <= len(rows) <= 24
+                and all(isinstance(r,dict) and label(r.get("label")) and number(r.get("value"))
+                        and (kind != "pie" or r["value"] > 0) for r in rows)
+                and (kind=="bar" or len(rows)>1))
+    if lang == "thinkframe-checklist":
+        items = spec.get("items")
+        return isinstance(items,list) and 1 <= len(items) <= 40 and all(
+            label(it) or isinstance(it,dict) and label(it.get("label") or it.get("text"))
+            and isinstance(it.get("done",False),bool) for it in items)
+    if lang != "thinkframe-widget" or not isinstance(spec.get("calculator"),str):
+        return False
+    allowed = _CALCULATORS.get(spec["calculator"])
+    fields = spec.get("fields")
+    if not allowed or not isinstance(fields,list) or not 1 <= len(fields) <= len(allowed):
+        return False
+    keys = set()
+    for field in fields:
+        if not isinstance(field,dict) or not label(field.get("key")) or field["key"] not in allowed:
+            return False
+        if "label" in field and not label(field["label"]):
+            return False
+        if any(not number(field[k]) for k in ("default","min","max","step") if k in field):
+            return False
+        keys.add(field["key"])
+    return len(keys)==len(fields)
+
+
+def csv_chart(prompt):
+    """Render only an explicit two-column chart without inferring labels or units."""
+    import csv
+    import io
+    task, _, data = prompt.strip().partition("\n")
+    match = re.fullmatch(r"(?i)(?:please )?(?:create|make|draw|plot|show) (?:a )?"
+                         r"(bar|line|pie) chart from (?:this|the following) csv[.:]?",task.strip())
+    if not match:
+        return None
+    if data.startswith("\nFile: "):
+        name, _, data = data[1:].partition("\n")
+        if not name.lower().endswith(".csv") or "\n\nFile: " in data:
+            return None
+    try:
+        grid = list(csv.reader(io.StringIO(data), strict=True))
+        if not 2 <= len(grid) <= 25 or any(len(row)!=2 for row in grid):
+            return None
+        if not all(cell.strip() for cell in grid[0]):
+            return None
+        spec = {"chart":match[1].lower(),"title":f"{grid[0][1]} by {grid[0][0]}",
+                "data":[{"label":k,"value":float(v)} for k,v in grid[1:]]}
+    except (csv.Error,ValueError):
+        return None
+    if not valid_component("thinkframe-chart",spec):
+        return None
+    fence = chr(96)*3
+    return fence+"thinkframe-chart\n"+json.dumps(spec,ensure_ascii=False)+"\n"+fence
 
 
 def parse_response_blocks(
@@ -150,7 +226,7 @@ def parse_response_blocks(
         if lang in ("thinkframe-widget", "thinkframe-chart", "thinkframe-checklist"):
             try:
                 parsed = json.loads(code_text)
-                if isinstance(parsed, dict):
+                if valid_component(lang, parsed):
                     btype: BlockType = (
                         "chart" if lang == "thinkframe-chart"
                         else "checklist" if lang == "thinkframe-checklist"

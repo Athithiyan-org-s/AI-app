@@ -53,3 +53,18 @@ def test_duplicate_artifacts_get_distinct_ids():
     assert len(sr.blocks) == 2
     assert sr.blocks[0].id != sr.blocks[1].id
     assert sr.blocks[0].payload["artifact_id"] != sr.blocks[1].payload["artifact_id"]
+
+
+
+def test_chart_data_and_invalid_widget_fallback():
+    from ai_app.structured_response import csv_chart, valid_component
+    raw = csv_chart("Draw a bar chart from this CSV:\nTeam,Change\nNorth,8\nSouth,-3")
+    chart = parse_response_blocks(raw).blocks[0]
+    assert chart.type=="chart" and chart.payload["data"][1]["value"] == -3
+    assert csv_chart("Summarize these values:\nTeam,Change\nNorth,8") is None
+    assert csv_chart("Create a pie chart from this CSV:\nTeam,Change\nA,5\nB,-2") is None
+    assert csv_chart("Create a bar chart from this CSV:\nx,y\nA,NaN") is None
+    assert not valid_component("thinkframe-widget",{"calculator":"unknown","fields":[{"key":"price"}]})
+    assert not valid_component("thinkframe-chart",{"chart":"pie","data":[{"label":"x","value":True}]})
+    assert not valid_component("thinkframe-checklist",{"items":[{"label":"Step","done":"false"}]})
+    assert valid_component("thinkframe-checklist",{"items":["Start",{"text":"Finish","done":False}]})

@@ -1778,6 +1778,15 @@ def _build_generation_response(
         if not image_paths and mode != "continue" and not getattr(req,"autonomous",False):
             from .math_engine import expression_answer
             from .output_contract import invoice_answer
+            from .structured_response import csv_chart
+            chart = csv_chart(original_input) if not (section_plan or json_only) else None
+            if chart:
+                if engine.cancelled(req_id):
+                    raise InterruptedError
+                saved = _save_final(chart,"local-chart",{"finish_reason":"stop"})
+                yield emit({"type":"delta","text":chart})
+                yield emit({"type":"done","request_id":req_id,**saved})
+                return
             numeric = None
             if not section_plan and (json_only or (not source_data and re.search(r"(?i)\b(?:grand total|individual totals|line totals)\b",original_input))):
                 numeric = invoice_answer(original_input)

@@ -1,10 +1,78 @@
-"""Local browser smoke test on an isolated, empty model inventory."""
+"""Headed product audit with isolated data and no model launch capability."""
 import os
 import threading
 import time
 from pathlib import Path
 import uvicorn
 from playwright.sync_api import sync_playwright
+
+
+def attach_idle(api):
+    """Audit-only borrowed worker. No process handle, startup or shutdown capability."""
+    import psutil
+    from ai_app import model_policy as policy
+    engine = api.engine
+    def running_v7():
+        for proc in psutil.process_iter(["name"]):
+            if proc.info["name"] not in ("python.exe","pythonw.exe"):
+                continue
+            try:
+                if "eval_v70" in " ".join(proc.cmdline()).lower() and "runner" in " ".join(proc.cmdline()).lower():
+                    return True
+            except psutil.NoSuchProcess:
+                continue
+        return False
+    def owner():
+        return next((x.pid for x in psutil.net_connections("tcp") if x.status=="LISTEN"
+                     and x.laddr.ip=="127.0.0.1" and x.laddr.port==8081), None)
+    pid = owner()
+    if not pid or running_v7():
+        raise RuntimeError("No idle inference window")
+    process = psutil.Process(pid)
+    args = process.cmdline()
+    path = Path(args[args.index("-m")+1])
+    inventory = api.hf_manager.language_models()
+    role = next((role for role,file in inventory.items() if file == path), None)
+    if process.name()!="llama-server.exe" or role not in policy.ACTIVE_FILES:
+        raise RuntimeError("Approved instruct worker unavailable")
+    halt = threading.Event()
+    def available():
+        return not halt.is_set() and process.is_running() and not running_v7() and owner()==pid
+    def deny(*args,**kwargs):
+        raise RuntimeError("Borrowed worker cannot be modified")
+    def resident(model, optimizer, request_id="", projector=None, minimum=1024):
+        if model!=path or projector or not available() or minimum>engine.telemetry.context_length:
+            deny()
+    engine.start = engine.stop = deny
+    engine.ensure_resident = resident
+    engine.base_url = "http://127.0.0.1:8081"
+    engine._resident_role = role
+    engine.telemetry.active_model = path.name
+    engine.telemetry.model_path = str(path)
+    engine.telemetry.context_length = int(args[args.index("-c")+1])
+    engine.is_running = available
+    if engine._client.get(engine.base_url+"/health",timeout=2).status_code!=200:
+        deny()
+    engine.telemetry.status = "ready"
+    def idle():
+        return available() and not engine._client.get("http://127.0.0.1:8000/api/generation-state",timeout=2).json().get("request_id")
+    if not idle():
+        deny()
+    original_stream = engine.stream_chat
+    def guard_stream(*args,**opts):
+        if not idle():
+            halt.set()
+            raise InterruptedError
+        yield from original_stream(*args,**opts)
+    engine.stream_chat = guard_stream
+    def monitor():
+        while not halt.wait(.5):
+            if not available():
+                halt.set()
+                engine.cancel_active()
+                return
+    threading.Thread(target=monitor,daemon=True).start()
+    return idle
 
 
 def main():
@@ -18,6 +86,8 @@ def main():
     from ai_app import api
     if api.CONFIG.llama_server_exe() is not None:
         raise RuntimeError("Concurrent inference disabled during the audit")
+    if os.getenv("V8_BORROW"):
+        idle = attach_idle(api)
     api.db.init_schema()
     api.title_queue.start()
     server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=18048,
@@ -47,6 +117,53 @@ def main():
                 page.locator("#"+name).click()
 
             page.wait_for_timeout(2400)
+            if os.getenv("V8_BORROW"):
+                for i, question in enumerate([
+                    "Explain why a steel spoon feels colder than a wooden spoon in the same room. Use two short sentences.",
+                    "Now explain that to a seven-year-old in one sentence.",
+                    "Draft a short email asking a museum curator for permission to photograph an exhibit for class.",
+                    "Write a Python function that groups a list of words by their first letter. Skip empty strings.",
+                ]):
+                    if not idle():
+                        break
+                    if i!=1:
+                        click("new-chat")
+                    page.fill("#message",question)
+                    start=time.monotonic()
+                    if not idle():
+                        break
+                    click("send")
+                    shot(f"live-{i}-start")
+                    page.wait_for_function("document.querySelector('#message') && !document.querySelector('#message').disabled && !document.querySelector('#stop:not([hidden])')",timeout=90000)
+                    page.wait_for_timeout(1700)
+                    shot(f"live-{i}-done")
+                    print(i,round(time.monotonic()-start,1),ascii(page.locator("main").inner_text()[-950:]),flush=True)
+                browser.close()
+                return
+            if os.getenv("V8_CHART"):
+                click("new-chat")
+                page.fill("#message","Create a bar chart from this CSV:\\nTeam,Net change\\nNorth,12\\nSouth,-9\\nCentral,6".replace("\\n",chr(10)))
+                click("send")
+                page.wait_for_timeout(2400)
+                shot("chart-"+os.environ["V8_CHART"])
+                print(ascii(page.locator("main").inner_text()[-550:]),flush=True)
+                if os.environ["V8_CHART"]=="after":
+                    chart = page.locator(".tf-chart-svg")
+                    chart.wait_for()
+                    assert chart.locator("rect").count()==3
+                    bars = chart.locator("rect")
+                    zero = float(chart.locator("line").get_attribute("y1"))
+                    assert float(bars.nth(0).get_attribute("y")) < zero
+                    assert abs(float(bars.nth(1).get_attribute("y")) - zero) < 0.01
+                    page.get_by_text("View data",exact=True).click()
+                    page.get_by_text("South: -9",exact=True).last.wait_for()
+                    shot("chart-data")
+                    page.reload(wait_until="load")
+                    page.wait_for_timeout(1800)
+                    shot("chart-reload")
+                    print("reloaded",chart.count(),flush=True)
+                browser.close()
+                return
             if os.getenv("V8_TITLES"):
                 def submit(question, label):
                     page.fill("#message",question)

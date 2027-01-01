@@ -335,6 +335,9 @@
     const formats = ["csv","tsv"].includes(lang) ? ["csv","xlsx"] : [supported.includes(extension) ? extension : "txt"];
     exportControl(header, formats, () => source, () => "snippet", true);
     highlight(code, source, language);
+    if (["thinkframe-widget","thinkframe-chart","thinkframe-checklist"].includes(lang)) {
+      code.classList.add("language-" + lang);
+    }
     pre.append(code);
     body.append(pre);
     // Keep the toolbar, selection and horizontal viewport alive as a fence grows.

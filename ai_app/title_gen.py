@@ -130,6 +130,9 @@ def semantic_title(prompt):
         return "Calendar Weekday Lookup"
     if re.fullmatch(r"(?i)\d+(?:\.\d+)?\s*(?:%|percent)\s+(?:of|off)\s+[$]?\d+(?:\.\d+)?",expression):
         return "Discount Calculation" if "off" in expression.lower() else "Percentage Calculation"
+    chart = re.search(r"(?i)\b(bar|line|pie) chart from (?:this|the following) csv",first)
+    if chart:
+        return f"CSV {chart[1].capitalize()} Chart"
     file_type = re.search(r"(?i)\b(pdf|word|excel|powerpoint|xlsx|docx|pptx)\b",first)
     if file_type and re.search(r"(?i)\b(?:create|convert|export|make|generate)\b",first) and re.search(r"(?i)\bcsv\b",first):
         fmt = {"pdf":"PDF","word":"Word","excel":"Excel","powerpoint":"PowerPoint",

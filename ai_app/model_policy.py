@@ -120,7 +120,7 @@ ACTIVE_FILES = {
 
 
 def discovered(cfg,spec):
-    if spec.role in manifest(cfg) and ACTIVE_FILES.get(spec.role) != spec.filename:
+    if spec.role in (GENERAL,DEEP,CODER) or (spec.role in ACTIVE_FILES and ACTIVE_FILES[spec.role] != spec.filename):
         return False
     path=spec.path(cfg)
     try:

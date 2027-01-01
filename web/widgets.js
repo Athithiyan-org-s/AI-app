@@ -57,7 +57,23 @@
     },
   };
 
+  const allowedFields = {
+    emi:["principal","rate","months"], discount:["price","discount"],
+    compound_interest:["principal","rate","years","compounds_per_year"],
+    percentage:["part","total"], bmi:["height_cm","weight_kg"]
+  };
+  const labelOK = s => typeof s === "string" && s.trim().length > 0 && s.trim().length <= 100;
+  const numberOK = n => Number.isFinite(n) && Math.abs(n) <= 1e15;
+  const titleOK = spec => spec && (spec.title === undefined || labelOK(spec.title));
+
   function renderCalculator(spec) {
+    if (!titleOK(spec) || typeof spec.calculator !== "string" || !Object.hasOwn(allowedFields,spec.calculator)) return null;
+    const fields = spec.fields;
+    if (!Array.isArray(fields) || !fields.length || fields.length > 8 ||
+        !fields.every(f => f && allowedFields[spec.calculator].includes(f.key) &&
+          (f.label === undefined || labelOK(f.label)) &&
+          ["default","min","max","step"].every(k => f[k] === undefined || numberOK(f[k]))) ||
+        new Set(fields.map(f=>f.key)).size !== fields.length) return null;
     const fn = CALC_FUNCS[spec.calculator];
     if (!fn || !Array.isArray(spec.fields)) return null;
     const card = document.createElement("div");
@@ -76,7 +92,16 @@
 
     const update = () => {
       inputs.forEach(({ key, el }) => { values[key] = Number(el.value); });
+      if (inputs.some(({el}) => !el.value || !el.validity.valid || !numberOK(el.valueAsNumber)) ||
+          (spec.calculator === "percentage" && !values.total)) {
+        outputs.textContent = "Enter valid values to calculate.";
+        return;
+      }
       const res = fn(values);
+      if (res.some(item=>/Infinity|NaN/.test(item.value))) {
+        outputs.textContent = "These values are outside the calculator range.";
+        return;
+      }
       outputs.replaceChildren();
       res.forEach(item => {
         const span = document.createElement("span");
@@ -113,12 +138,12 @@
   }
 
   function renderChart(spec) {
-    if (!Array.isArray(spec.data) || !spec.data.length) return null;
-    const rows = spec.data
-      .slice(0, 24)
-      .map(d => ({ label: String(d.label ?? ""), value: Number(d.value) }))
-      .filter(d => Number.isFinite(d.value));
-    if (!rows.length) return null;
+    if (!titleOK(spec) || !Array.isArray(spec.data) || !spec.data.length || spec.data.length > 24 ||
+        !["bar","line","pie"].includes(spec.chart ?? "bar") ||
+        (["line","pie"].includes(spec.chart) && spec.data.length < 2) ||
+        !spec.data.every(d => d && labelOK(d.label) && numberOK(d.value) &&
+          (spec.chart !== "pie" || d.value > 0))) return null;
+    const rows = spec.data;
 
     const card = document.createElement("div");
     card.className = "tf-widget-card";
@@ -133,7 +158,8 @@
     const padR = 16;
     const padT = 16;
     const padB = 34;
-    const maxVal = Math.max(...rows.map(r => Math.abs(r.value)), 1);
+    const maxVal = Math.max(0,...rows.map(r=>r.value));
+    const minVal = Math.min(0,...rows.map(r=>r.value));
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -145,6 +171,16 @@
     const plotH = H - padT - padB;
     const slotW = plotW / rows.length;
 
+    const yAt = value => padT + (maxVal-value) / (maxVal-minVal || 1) * plotH;
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "View data";
+    details.append(summary);
+    rows.forEach(row => {
+      const line = document.createElement("div");
+      line.textContent = row.label + ": " + row.value;
+      details.append(line);
+    });
     if (spec.chart === "pie") {
       const total = rows.reduce((acc, r) => acc + Math.max(0, r.value), 0) || 1;
       const palette = ["#10a37f", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899"];
@@ -181,19 +217,27 @@
           lt.setAttribute("x", "256");
           lt.setAttribute("y", String(ly));
           lt.setAttribute("font-size", "11");
-          lt.setAttribute("fill", "#d4d4d8");
+          lt.setAttribute("fill", "currentColor");
           lt.textContent = `${r.label.slice(0, 18)}: ${r.value} (${((val / total) * 100).toFixed(0)}%)`;
           svg.append(sw, lt);
         }
       });
-      card.append(svg);
+      card.append(svg, details);
       return card;
     }
 
+    const axis = document.createElementNS(svgNS,"line");
+    axis.setAttribute("x1",padL);
+    axis.setAttribute("x2",W-padR);
+    axis.setAttribute("y1",yAt(0).toFixed(1));
+    axis.setAttribute("y2",yAt(0).toFixed(1));
+    axis.setAttribute("stroke","currentColor");
+    axis.setAttribute("opacity","0.4");
+    svg.append(axis);
     if (spec.chart === "line") {
       const pts = rows.map((r, i) => {
         const x = padL + i * slotW + slotW / 2;
-        const y = padT + plotH - (Math.max(0, r.value) / maxVal) * plotH;
+        const y = yAt(r.value);
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       });
       const poly = document.createElementNS(svgNS, "polyline");
@@ -204,7 +248,7 @@
       svg.append(poly);
       rows.forEach((r, i) => {
         const x = padL + i * slotW + slotW / 2;
-        const y = padT + plotH - (Math.max(0, r.value) / maxVal) * plotH;
+        const y = yAt(r.value);
         const dot = document.createElementNS(svgNS, "circle");
         dot.setAttribute("cx", x.toFixed(1));
         dot.setAttribute("cy", y.toFixed(1));
@@ -215,14 +259,14 @@
     } else {
       rows.forEach((r, i) => {
         const barW = Math.max(8, slotW * 0.62);
-        const h = (Math.max(0, r.value) / maxVal) * plotH;
+        const h = Math.abs(yAt(r.value)-yAt(0));
         const x = padL + i * slotW + (slotW - barW) / 2;
-        const y = padT + plotH - h;
+        const y = Math.min(yAt(0),yAt(r.value));
         const rect = document.createElementNS(svgNS, "rect");
         rect.setAttribute("x", x.toFixed(1));
         rect.setAttribute("y", y.toFixed(1));
         rect.setAttribute("width", barW.toFixed(1));
-        rect.setAttribute("height", Math.max(1, h).toFixed(1));
+        rect.setAttribute("height", h.toFixed(1));
         rect.setAttribute("rx", "4");
         rect.setAttribute("fill", "#10a37f");
         const tip = document.createElementNS(svgNS, "title");
@@ -239,12 +283,12 @@
       lbl.setAttribute("y", String(H - 12));
       lbl.setAttribute("text-anchor", "middle");
       lbl.setAttribute("font-size", "10");
-      lbl.setAttribute("fill", "#a1a1aa");
+      lbl.setAttribute("fill", "currentColor");
       lbl.textContent = r.label.slice(0, 10);
       svg.append(lbl);
     });
 
-    card.append(svg);
+    card.append(svg, details);
     return card;
   }
 
@@ -332,7 +376,9 @@
   }
 
   function renderChecklist(spec) {
-    if (!Array.isArray(spec.items) || !spec.items.length) return null;
+    if (!titleOK(spec) || !Array.isArray(spec.items) || !spec.items.length || spec.items.length > 40 ||
+        !spec.items.every(it => labelOK(it) || (it && labelOK(it.label || it.text) &&
+          (it.done === undefined || typeof it.done === "boolean")))) return null;
     const card = document.createElement("div");
     card.className = "tf-widget-card";
     const head = document.createElement("div");
