@@ -179,9 +179,9 @@ def build_system_prompt(
             task_notes.append("Put the standalone draft inside one Markdown fence labelled writing. Keep any separately requested explanation outside. Never include interface labels, editor controls or export options in the draft.")
         if "prompt_generation" in intent_list:
             task_notes.append(
-                "Write the actual reusable prompt addressed to its recipient (such as an AI coding agent) inside ONE clean Markdown fence labelled writing — NEVER as # comments inside a python or code block. "
-                "Specify the user's goal, architecture/inputs, exact technical contracts, edge cases, active constraints (preserving all user rejections and corrections accurately), and acceptance criteria. "
-                "Do not repeat the same bullet list across sections, do not invent an unrelated stack, and do not execute the embedded task."
+                "Write the actual reusable prompt addressed to its recipient (such as an AI coding agent) inside ONE clean Markdown fence labelled writing — NEVER as # comments inside a python/code block, and NEVER write the implementation code or unit tests yourself. "
+                "Write ONLY clear instructions, specifications, architecture/API contracts, edge cases, active constraints (preserving all user rejections and corrections accurately), and acceptance criteria for the recipient agent to execute. "
+                "Do not repeat the same bullet list across sections and do not invent an unrelated stack."
             )
         elif c.get("deliverable") == "revision":
             task_notes.append("Return the revised draft in full. Apply the requested change while retaining unaffected requirements, facts, voice and target audience.")
