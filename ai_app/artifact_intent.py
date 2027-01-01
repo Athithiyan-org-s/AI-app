@@ -101,6 +101,7 @@ class ArtifactIntent:
     is_multi_file: bool = False
     parent_artifact_id: str | None = None
     source_prompt: str = ""
+    doc_type: str = "general"
     extra_instructions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -127,6 +128,21 @@ def _normalize_format(token: str) -> str:
         if k in t:
             return v
     return t if t in SUPPORTED_FORMATS else "pdf"
+
+
+def _detect_doc_type(prompt: str, title: str) -> str:
+    txt = f"{title} {prompt}".lower()
+    if re.search(r"\b(?:resume|curriculum\s+vitae|\bcv\b)\b", txt):
+        return "resume"
+    if re.search(r"\b(?:academic|research\s+(?:paper|summary|report)|thesis|dissertation|literature\s+review|journal)\b", txt):
+        return "academic"
+    if re.search(r"\b(?:business\s+(?:proposal|plan|report)|proposal|executive\s+summary|quarterly|financial\s+report|invoice|budget)\b", txt):
+        return "business"
+    if re.search(r"\b(?:technical\s+(?:manual|documentation|spec|guide)|api\s+doc|architecture\s+doc|developer\s+guide|user\s+manual)\b", txt):
+        return "technical"
+    if re.search(r"\b(?:guide|tutorial|beginners?|introduction|handbook|textbook|lesson|study\s+guide|overview)\b", txt):
+        return "educational"
+    return "general"
 
 
 def detect_artifact_intent(
@@ -240,4 +256,5 @@ def detect_artifact_intent(
         is_multi_file=is_multi,
         parent_artifact_id=parent_id,
         source_prompt=source_prompt,
+        doc_type=_detect_doc_type(source_prompt, title),
     )

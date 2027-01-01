@@ -127,3 +127,76 @@ def test_artifact_db_persistence(tmp_path: Path):
     assert updated["status"] == "ready" and updated["size_bytes"] == 12345 and updated["page_count"] == 9
     listed = db.list_chat_artifacts("chat1")
     assert len(listed) == 1 and listed[0]["id"] == "art123"
+
+
+def test_v64_markdown_sanitization_toc_and_quality_review(tmp_path: Path):
+    from pypdf import PdfReader
+    from docx import Document
+    from ai_app.artifact_engine import review_pdf_quality
+    from ai_app.artifact_pipeline import _dedupe_and_normalize_spec, _parse_markdown_to_spec
+
+    noisy_md = """# **Artificial Intelligence: A Complete Guide**
+
+--- *A Comprehensive Introduction* ---
+
+## **Cover Page**
+**Author:** [Your Name/Organization]
+**Date:** [Insert Date]
+**Page Size:** A4
+
+## **Table of Contents**
+1. Introduction ... 3
+2. Architecture ... 5
+
+## **Introduction**
+Artificial intelligence uses **machine learning** and *neural networks* with `Python` and [Stanford AI Index](https://aiindex.stanford.edu/).
+
+## **Introduction**
+Duplicate heading that should be deduplicated.
+
+## **System Architecture**
+```
+┌──────────────┐    ┌──────────────┐    ┌──────────────┐
+│ Input Data   │ -> │ Model Core   │ -> │ Final Output │
+└──────────────┘    └──────────────┘    └──────────────┘
+```
+
+## **Comparison**
+| Approach | Strength |
+|---|---|
+| **ML** | Fast |
+| **DL** | Expressive |
+
+## **References**
+- [Stanford AI Index](https://aiindex.stanford.edu/)
+"""
+    intent = detect_artifact_intent("Create an 8-10 page educational PDF guide about AI with a diagram and comparison table.")
+    assert intent is not None and intent.doc_type == "educational"
+
+    spec = _parse_markdown_to_spec(noisy_md, intent)
+    spec = _dedupe_and_normalize_spec(spec, intent)
+    headings = [s["heading"] for s in spec["sections"]]
+    assert "Cover Page" not in headings
+    assert "Table of Contents" not in headings
+    assert headings.count("Introduction") == 1
+    arch_sec = next(s for s in spec["sections"] if s["heading"] == "System Architecture")
+    assert isinstance(arch_sec.get("diagram"), dict) and len(arch_sec["diagram"]["nodes"]) >= 3
+
+    pdf_out = tmp_path / "clean_guide.pdf"
+    build_and_validate("pdf", spec, pdf_out, page_size="A4")
+    txt = "\n".join((p.extract_text() or "") for p in PdfReader(str(pdf_out)).pages)
+    assert "**" not in txt
+    assert "```" not in txt
+    assert "[Your Name" not in txt
+    assert "ThinkFrame AI" not in txt
+    assert txt.lower().count("table of contents") == 0 or len(spec["sections"]) >= 4
+
+    q = review_pdf_quality(pdf_out, spec)
+    assert "raw_markdown_exposed" not in q["issues"]
+    assert "placeholder_text" not in q["issues"]
+
+    docx_out = tmp_path / "clean_guide.docx"
+    build_and_validate("docx", spec, docx_out)
+    docx_txt = "\n".join(p.text for p in Document(str(docx_out)).paragraphs)
+    assert "**" not in docx_txt
+
