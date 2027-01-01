@@ -229,6 +229,8 @@ def build_system_prompt(
         task_notes.append("Use the requested draft directly, without invented extensions, invented project details, or optional contact placeholders.")
         task_notes.append("Use only facts the user supplied for this draft. Never invent employers, roles, experience, qualifications, achievements, dates, financial amounts or performance figures. Prior generated examples are not evidence. Omit optional unknowns. Use a clear bracketed field for a missing essential fact or ask one focused question if it determines the entire draft.")
     if c.get("deliverable") or "prompt_generation" in intent_list:
+        if c.get("deliverable") in ("email", "e-mail", "letter") and re.search(r"(?i)\b(short|brief|concise)\b", prompt):
+            task_notes.append("Keep the message brief. Use a greeting, one short paragraph and a sign-off. Do not add attachments, proposals, promises or commentary unless requested.")
         if not c.get("plain_output") and not (c.get("only_code") or c.get("only_json")):
             task_notes.append("Put the standalone draft inside one Markdown fence labelled writing. Keep any separately requested explanation outside. Never include interface labels, editor controls or export options in the draft.")
         if "prompt_generation" in intent_list:

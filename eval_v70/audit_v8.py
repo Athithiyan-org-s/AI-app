@@ -18,7 +18,8 @@ def attach_idle(api):
                 continue
             try:
                 if "eval_v70" in " ".join(proc.cmdline()).lower() and "runner" in " ".join(proc.cmdline()).lower():
-                    return True
+                    if proc.status() != psutil.STATUS_STOPPED:
+                        return True
             except psutil.NoSuchProcess:
                 continue
         return False
@@ -94,7 +95,7 @@ def main(private_pg=None):
                         return False
                     if proc.name() in ("python.exe", "pythonw.exe"):
                         cmd = " ".join(proc.cmdline()).lower()
-                        if "eval_v70" in cmd and "runner" in cmd:
+                        if "eval_v70" in cmd and "runner" in cmd and proc.status() != psutil.STATUS_STOPPED:
                             return False
                 except psutil.NoSuchProcess:
                     continue
@@ -102,6 +103,7 @@ def main(private_pg=None):
         if not idle() or os.getenv("V8_BORROW"):
             raise RuntimeError("GPU unavailable")
         api.CONFIG.bin_root = Path(r"E:\ThinkFrame-AI\Binaries")
+    if exclusive or os.getenv("V8_BORROW"):
         suggest = api.title_queue._suggest
         def observed(*args):
             result = suggest(*args)

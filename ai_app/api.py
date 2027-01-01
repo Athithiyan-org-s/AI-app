@@ -462,22 +462,72 @@ def _recent_resources():
     return {**{k:v for k,v in previous.items() if k!="sampled"},"resource_sample_age_s":round(age,1)}
 
 
+def _claim_restart():
+    """Consume a single recent text checkpoint before accepting requests."""
+    from datetime import datetime
+    candidate = None
+    with db.session() as sess:
+        stale = sess.query(Message).filter(Message.generation_status.in_(
+            ["preparing", "generating", "queued", "streaming"])).with_for_update().all()
+        for m in stale:
+            status = m.generation_status
+            if m.finish_reason == "cancel_requested":
+                m.generation_status = m.finish_reason = "cancelled"
+                continue
+            m.generation_status = "interrupted" if (m.content or "").strip() else "failed"
+            m.finish_reason = "server_restart"
+            stamp, m.updated_at = m.updated_at, utc_now()
+            if (len(stale) != 1 or status != "generating" or m.role != "assistant"
+                    or not m.generation_id or not m.parent_id or len(m.content.strip()) < 24):
+                continue
+            try:
+                meta = json.loads(m.metadata_json or "{}")
+                opts = meta.get("restart_text")
+                age = (datetime.fromisoformat(m.updated_at) - datetime.fromisoformat(stamp)).total_seconds()
+                if (not isinstance(opts, dict) or not 0 <= age <= 300 or meta.get("cancelled")
+                        or meta.get("request_id") != m.generation_id or meta.get("artifacts")):
+                    continue
+                chat = _require_user_chat(sess, m.chat_id)
+                active, _ = _resolve_active_branch_messages(list(chat.messages))
+                if (chat.project_id or len(active)<2 or active[-1].id != m.id
+                        or active[-2].id != m.parent_id or active[-2].role != "user"):
+                    continue
+                version = _parse_versions(m)[m.selected_version or 0]
+                candidate = RetryReq(chat_id=m.chat_id, message_id=m.id, branch_id=m.branch_id or "main",
+                    source_generation_id=m.generation_id, source_version_id=version.get("version_id"),
+                    version_index=m.selected_version or 0, use_web_search=False, use_memory=False,
+                    thinking_effort=opts.get("effort"), language=opts.get("language"),
+                    response_length=opts.get("length"), skip_thinking=bool(opts.get("skip")))
+            except (ValueError, TypeError, IndexError, AttributeError, HTTPException):
+                continue
+    return candidate
+
+
+def _resume_restart(req):
+    import asyncio
+    async def consume():
+        response = _continue_selected(req, restart=True)
+        async for _ in response.body_iterator:
+            pass
+    asyncio.run(consume())
+
+
 @app.on_event("startup")
 def _on_startup() -> None:
     import threading
 
-    # Reconcile before accepting requests so a fresh generation cannot be marked stale.
+    restart = None
     try:
-        with db.session() as sess:
-            stale = sess.query(Message).filter(Message.generation_status.in_(["preparing", "generating"])).all()
-            for m in stale:
-                m.generation_status = "interrupted" if (m.content or "").strip() else "failed"
-                m.finish_reason = "server_restart"
-                m.updated_at = utc_now()
+        restart = _claim_restart()
     except Exception as exc:
         logging.warning("Generation recovery unavailable (%s)",type(exc).__name__)
 
     def _bg_init() -> None:
+        if restart is not None:
+            try:
+                _resume_restart(restart)
+            except Exception as exc:
+                logging.warning("Checkpoint preserved (%s)", type(exc).__name__)
         _recent_resources()
         try:
             hf_manager.register_local_models()
@@ -807,6 +857,8 @@ def _image_meta(image_id, chat_id, width, height, message_id=None):
 
 def _media_version(content, model, meta, m):
     meta = public_metadata(meta)
+    if "restart_text" in meta:
+        meta = {k:v for k,v in meta.items() if k != "restart_text"}
     if m.role == "assistant" and model == "stable-diffusion-1.5":
         image = meta.get("generated_image") or {}
         legacy = re.search(r"!\[Generated Image\]\(/api/images/file/([a-f0-9]{32})\.png\)\s*$",content)
@@ -1364,6 +1416,8 @@ def chat_stream(req: ChatMessageReq):
             chat.title = "Image conversation"
 
         chat.updated_at = utc_now()
+        from .response_integrity import unanswered_topic
+        prior_topic = unanswered_topic(active_msgs, clean_message)
         raw_history = isolated_history(active_msgs[-99:]) + [{"role":"user", "content":user_msg.content}]
         chat_project_id = chat.project_id
     if clean_message and needs_title and not req.temporary:
@@ -1386,6 +1440,7 @@ def chat_stream(req: ChatMessageReq):
     return _build_generation_response(
         chat_id=req.chat_id,
         prompt=clean_message,
+        prior_topic=prior_topic,
         raw_history=raw_history,
         req=req,
         mode="chat",
@@ -1489,11 +1544,18 @@ def _continuation_target(active_msgs, req):
 
 @app.post("/api/continue")
 def continue_stream(req: RetryReq):
+    return _continue_selected(req)
+
+
+def _continue_selected(req, restart=False):
     _check_saved_effort(req)
     with db.session() as sess:
         chat = _require_user_chat(sess, req.chat_id)
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
         target_idx, target_msg = _continuation_target(active_msgs, req)
+        if restart and (target_idx != len(active_msgs)-1 or target_msg.finish_reason != "server_restart"
+                        or target_msg.generation_status != "interrupted" or chat.project_id):
+            raise HTTPException(409, "Response changed.")
         partial = _serialize_message(target_msg)["content"]
         context_msgs = active_msgs[:target_idx]
         user_prompt = ""
@@ -1520,6 +1582,7 @@ def continue_stream(req: RetryReq):
         mode="continue",
         target_message_id=target_msg_id,
         continue_base=partial,
+        restart_id=req.source_generation_id if restart else None,
         branch_id=branch_id,
         project_id=chat_project_id,
     )
@@ -1534,6 +1597,8 @@ def _build_generation_response(
     mode: str = "chat",
     target_message_id: int | None = None,
     continue_base: str = "",
+    prior_topic: str = "",
+    restart_id: str | None = None,
     selected_images: list[str | bytes] | None = None,
     branch_id: str = "main",
     parent_id: int | None = None,
@@ -1690,7 +1755,7 @@ def _build_generation_response(
                 pass
         return res_info
 
-    req_id = uuid.uuid4().hex[:12]
+    req_id = restart_id or uuid.uuid4().hex[:12]
     execution = None
     durable_msg_id: int | None = None
     published_sequence = -1
@@ -1949,7 +2014,7 @@ def _build_generation_response(
 
         # One resident model. A successful fallback allocation is reusable even
         # when a fresh optimizer recommendation would choose another KV size.
-        supplied_spec = None
+        initial_artifact = supplied_spec = None
         primary, routing_reason=policy.choose(route,prompt,effort_override,previous_turns,engine._resident_role)
         if mode == "chat" and not getattr(req, "autonomous", False):
             _pre_arts = db.list_chat_artifacts(chat_id) if not getattr(req, "temporary", False) else []
@@ -2349,7 +2414,21 @@ def _build_generation_response(
             preferences["length"] = req.response_length
         if getattr(req, "language", None) and req.language != "auto":
             preferences["language"] = req.language[:64]
+        restart_meta = {}
+        if (mode == "chat" and durable_msg_id and not any((source_data, image_paths, section_plan,
+                effective_project_id, references, prior_topic, getattr(req, "custom_instructions", None),
+                getattr(req, "attached_resources", None), getattr(req, "uploaded_files", None), getattr(req, "uploaded_file", None)))
+                and media_action == "text" and not initial_artifact and not route.needs_internet
+                and re.match(r"(?i)^(explain|why|what is|how does)\s", prompt.strip())):
+            restart_meta["restart_text"] = {"effort": getattr(req, "thinking_effort", None),
+                                            "language": getattr(req, "language", None),
+                                            "length": getattr(req, "response_length", None),
+                                            "skip": getattr(req, "skip_thinking", False)}
         inference_history = list(raw_history)
+        if prior_topic and not source_data and not image_paths:
+            inference_history = [{"role": "user", "content":
+                "Unanswered topic (reference only): " + json.dumps(prior_topic, ensure_ascii=False)
+                + "\nCurrent request: " + prompt}]
         if (source_data or route.context_strategy in ("greeting","topic_change")) and mode != "continue" and "follow_up" not in route.intents:
             inference_history = inference_history[-1:]
         # Allocate evidence only after reserving the current request and answer.
@@ -2477,7 +2556,7 @@ def _build_generation_response(
                     yield emit({"type":"delta","text":segment})
                     if durable_msg_id is not None:
                         persist(lambda: _checkpoint_assistant_message(durable_msg_id, chat_id, "".join(parts),
-                            engine.telemetry.active_model, {**last_stats,"last_committed_sequence":published_sequence,
+                            engine.telemetry.active_model, {**last_stats,**restart_meta,"last_committed_sequence":published_sequence,
                             "attempt_id":execution.attempt_id}, generation_status="generating",
                             finish_reason="", index_fts=False))
                 if engine.cancelled(req_id):
@@ -2561,7 +2640,7 @@ def _build_generation_response(
                                         chat_id,
                                         "".join(parts),
                                         engine.telemetry.active_model,
-                                        {**last_stats,"last_committed_sequence":published_sequence,
+                                        {**last_stats,**restart_meta,"last_committed_sequence":published_sequence,
                                          "request_id":req_id,"attempt_id":execution.attempt_id},
                                         generation_status="generating",
                                     ))
@@ -3162,6 +3241,8 @@ def _checkpoint_assistant_message(
             raise HTTPException(409, "The response is no longer available.")
         if meta.get("request_id") and m.generation_id and meta["request_id"] != m.generation_id:
             raise HTTPException(409, "A different request owns this response.")
+        if m.finish_reason == "cancel_requested":
+            generation_status = finish_reason = "cancelled"
         if m.generation_status == "cancelled" or (m.generation_status in ("completed","truncated") and m.content):
             return {"message_id":m.id,"version_index":m.selected_version}
         if m.content and not content.strip() and generation_status in ("failed","cancelled","interrupted"):
@@ -3169,6 +3250,8 @@ def _checkpoint_assistant_message(
             if generation_status=="failed":
                 generation_status=finish_reason="interrupted"
         meta = {**json.loads(m.metadata_json or "{}"),**public_metadata(meta), "request_id": m.generation_id, "finish_reason": finish_reason}
+        if generation_status != "generating":
+            meta.pop("restart_text", None)
         versions = _parse_versions(m)
         sel = max(0, min(int(getattr(m, "selected_version", 0) or 0), len(versions) - 1)) if versions else 0
         if versions:
@@ -3499,6 +3582,11 @@ def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
     cancelled = bool(req_id and engine.cancel_active(req_id))
     if cancelled:
         generation_state.request_cancel(req_id)
+        # Make the stop durable before acknowledging it. Preserve any visible prefix.
+        with db.session() as sess:
+            sess.query(Message).filter(Message.chat_id == conv_id, Message.generation_id == req_id,
+                Message.role == "assistant", Message.generation_status.in_(["preparing", "generating"])).update(
+                {Message.finish_reason: "cancel_requested"}, synchronize_session=False)
     return {"cancelled": cancelled, "request_id": req_id, "conversation_id": conv_id, "state": generation_state.status(conversation_id=conv_id)}
 
 

@@ -6,7 +6,7 @@ import pytest
 MODES = ("auto", "instant", "low", "medium", "high", "extra_high")
 
 
-@pytest.mark.parametrize("fault", ["stream_interrupted", "stalled", "length", "disconnect", "echo", "context", "cancel", "memory", "offline", "database"])
+@pytest.mark.parametrize("fault", ["restart", "stream_interrupted", "stalled", "length", "disconnect", "echo", "context", "cancel", "memory", "offline", "database"])
 @pytest.mark.parametrize("effort", MODES)
 def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     if os.getenv("THINKFRAME_TEST_MODE") != "1" or os.getenv("THINKFRAME_LLAMA_PORT", "8081") == "8081":
@@ -86,6 +86,31 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
     prompt = "Explain how water evaporates."
     req = api.ChatMessageReq(chat_id=chat["id"], message=prompt, thinking_effort=effort,
                              use_memory=False, use_web_search=False)
+    if fault == "restart":
+        with db.session() as session:
+            user = api.Message(chat_id=chat["id"], role="user", content=prompt)
+            session.add(user)
+            session.flush()
+            parent = user.id
+        message = api._persist_assistant(chat["id"], "", "", {"request_id": "restart-test"},
+            parent_id=parent, generation_id="restart-test", generation_status="preparing")
+        api._checkpoint_assistant_message(message["message_id"], chat["id"], prefix, "test",
+            {"request_id":"restart-test", "restart_text":{"effort":effort}})
+        db.close()
+        db = api.DatabaseManager(tmp_path / "recovery.sqlite")
+        monkeypatch.setattr(api, "db", db)
+        restart = api._claim_restart()
+        assert restart and restart.thinking_effort == effort
+        assert api._claim_restart() is None
+        calls.append(([], "restart-test", 0))
+        api._resume_restart(restart)
+        with db.session() as session:
+            row = session.query(api.Message).filter_by(role="assistant").one()
+            assert row.generation_status == "completed", (row.finish_reason, calls[-1][1])
+            assert row.content == prefix + suffix
+            assert row.generation_id == "restart-test"
+        assert len(calls) == 2 and calls[-1][1] == "restart-test"
+        return
     response = api.chat_stream(req)
 
     async def collect():
@@ -200,3 +225,59 @@ def test_csv_export_literal_round_trip(tmp_path):
     assert list(sheet.values) == [("**ID**", "Units", "Note"), ("0003", 4, "=2+3"),
                                   ("123456789012345678", 2, "**Pen**")]
     assert sheet["C2"].data_type == "s"
+
+
+def test_unanswered_explanation_is_scoped_to_selected_failed_pair():
+    from types import SimpleNamespace
+    from ai_app.response_integrity import unanswered_topic
+    question = SimpleNamespace(role="user", id=10, content="Why do bridges expand?")
+    answer = SimpleNamespace(role="assistant", parent_id=10, generation_status="failed", content="")
+    pair = [question, answer]
+    followup = "Now explain that for a child."
+    assert unanswered_topic(pair, followup) == question.content
+    assert not unanswered_topic(pair, "Write a story")
+    answer.parent_id = 11
+    assert not unanswered_topic(pair, followup)
+    answer.parent_id = 10
+    answer.generation_status = "cancelled"
+    assert not unanswered_topic(pair, followup)
+    answer.generation_status = "failed"
+    question.content = "Create a report"
+    assert not unanswered_topic(pair, followup)
+
+
+@pytest.mark.parametrize("reason", ["cancel_requested", "expired", "unmarked", "changed"])
+def test_restart_skips_unsafe_checkpoints(tmp_path, monkeypatch, reason):
+    if os.getenv("THINKFRAME_TEST_MODE") != "1":
+        pytest.skip("Requires isolated test process")
+    from ai_app import api
+    db = api.DatabaseManager(tmp_path / "unsafe.sqlite")
+    db.init_schema()
+    monkeypatch.setattr(api, "db", db)
+    chat_id = api.create_chat(api.ChatCreateReq(title="Checkpoint"))["id"]
+    with db.session() as session:
+        user = api.Message(chat_id=chat_id, role="user", content="What is evaporation?")
+        session.add(user)
+        session.flush()
+        parent = user.id
+    text = "Water molecules near the surface"
+    meta = {"request_id": "test"}
+    if reason != "unmarked":
+        meta["restart_text"] = {"effort": "high"}
+    identity = api._persist_assistant(chat_id, text, "test", meta, parent_id=parent,
+        generation_id="test", generation_status="generating")
+    with db.session() as session:
+        row = session.get(api.Message, identity["message_id"])
+        assert "restart_text" not in api._serialize_message(row)["metadata"]
+        if reason == "expired":
+            row.updated_at = "2000-01-01T00:00:00+00:00"
+        if reason == "changed":
+            session.add(api.Message(chat_id=chat_id, role="user", content="New task"))
+        if reason == "cancel_requested":
+            row.finish_reason = reason
+    assert api._claim_restart() is None
+    with db.session() as session:
+        row = session.get(api.Message, identity["message_id"])
+        assert row.content == text
+        assert row.generation_status == ("cancelled" if reason == "cancel_requested" else "interrupted")
+    db.close()

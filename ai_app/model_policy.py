@@ -344,7 +344,13 @@ class Execution:
             self.remaining-=1
             try:
                 started=time.monotonic()
-                self.engine.ensure_resident(path,self.optimizer,self.request_id,minimum=self.minimum)
+                try:
+                    self.engine.ensure_resident(path,self.optimizer,self.request_id,minimum=self.minimum)
+                except MemoryError as exc:
+                    # Resample once after transient pressure, retaining all admission limits.
+                    if not self.recovery.wait(exc):
+                        raise
+                    self.engine.ensure_resident(path,self.optimizer,self.request_id,minimum=self.minimum)
                 self.role=role
                 self.load_ms+=round((time.monotonic()-started)*1000)
                 log.info("request=%s role=%s reason=%s load_ms=%d",self.request_id,role,self.reason,

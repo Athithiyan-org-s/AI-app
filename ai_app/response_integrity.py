@@ -86,6 +86,20 @@ def frame_source(task, source):
             + "\nEnd of source. Perform only the original task: " + task)
 
 
+def unanswered_topic(messages, prompt):
+    """Resolve a narrow explanatory follow-up without replaying a failed action."""
+    if len(messages) < 2 or not re.match(r"(?i)^(?:now |please )?(?:explain|simplify|clarify) (?:it|that|this)\b", prompt.strip()):
+        return ""
+    user, answer = messages[-2:]
+    if (user.role != "user" or answer.role != "assistant" or answer.parent_id != user.id
+            or answer.generation_status != "failed" or answer.content.strip()):
+        return ""
+    topic = user.content.strip()
+    if len(topic) > 400 or "\n" in topic or not re.match(r"(?i)^(?:explain|why|how does|what is)\s", topic):
+        return ""
+    return topic
+
+
 def isolated_history(messages):
     """Include completed pairs only. A failed answer must not merge two user turns."""
     history = []
