@@ -49,6 +49,22 @@ def language_signal(language, text):
 def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
     """Select presentation separately from inference routing and tool permissions."""
     c = route.constraints
+    text = prompt.casefold()
+    prior = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    if c.get("only_code") and not c.get("code_language") and re.search(r"\bpython(?:3)?\s+(?:function|script|method|code|program)\b",text) and not re.search(r"\b(?:javascript|typescript|java|rust|golang|ruby|php|c\+\+)\b",text):
+        c["code_language"] = "python"
+    if c.get("only_code") and re.search(r"\b(?:trim(?:s|med)?|strip(?:s|ped)? (?:spaces|whitespace))\b",text) and (
+            c.get("code_language") in ("py","python") or not c.get("code_language") and re.search(r"(?im)^\x60{3}(?:python|py)\s*$",prior)):
+        c["trim_output"] = not re.search(r"\b(?:keep|return|preserve) (?:the )?(?:raw|untrimmed|original whitespace)\b",text)
+    if c.get("only_code") and re.search(r"\b(?:case[- ]sensitive|differing only in (?:case|capitalization).{0,25}distinct)\b",text) and not re.search(r"\b(?:not|isn't|never) case[- ]sensitive\b",text):
+        if c.get("code_language") in ("py","python") or not c.get("code_language") and re.search(r"(?im)^\x60{3}(?:python|py)\s*$",prior):
+            c["case_sensitive_keys"] = True
+            if (c.get("trim_output") and re.search(r"\b(?:unique|deduplicat\w*|remove duplicates)\b",text)
+                    and re.search(r"\b(?:original order|first.seen order|preserv\w* order)\b",text)
+                    and re.search(r"\b(?:skip|drop|remove|omit|ignore)\w*\s+(?:empty|blank)",text)
+                    and not re.search(r"\b(?:sort|reverse|prefix|suffix|limit|replace|filter|validate|exclude|length|numeric|normalize)\w*\b",text)):
+                c["ordered_distinct_strings"] = True
+            c["code_language"] = "python"
     if c.get("only_code") or c.get("only_json") or c.get("sectioned"):
         return
     if "follow_up" in route.intents and route.context_strategy != "topic_change":
@@ -86,8 +102,6 @@ def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
                 break
     if route.context_strategy == "greeting":
         return
-    text = prompt.casefold()
-    prior = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
     revision = "follow_up" in route.intents and bool(re.search(
         r"\b(?:revise|edit|rewrite|shorten|expand|improve|translate|make (?:it|this|that)|add|remove|change|update|refine)\b", text))
     draft = re.search(r"\b(?:draft|write|compose|create|prepare|generate|rewrite|give me)\b.{0,64}?\b(e-?mail|letter|proposal|report|memo|cover letter|announcement|speech|article|essay|newsletter|r[eé]sum[eé]|cv|professional message|linkedin message)\b", text)
@@ -158,6 +172,10 @@ def build_system_prompt(
         task_notes.append("Resolve references against the latest relevant exchange. Preserve unchanged requirements. Continue from the last completed step without repeating it.")
     if "max_words" in c:
         task_notes.append(f"Use at most {c['max_words']} words.")
+    if c.get("trim_output"):
+        task_notes.append("Separate input, stripped value and comparison key. Append the stripped value, not the original input. Verify expected example results by tracing each transformation.")
+    if c.get("case_sensitive_keys"):
+        task_notes.append("Use case-sensitive comparisons and membership keys. Remove earlier case folding from keys and demonstrate distinct case variants in examples. Keep other requested transformations.")
     if c.get("assert_count"):
         task_notes.append(f"Include at least {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
     if c.get("bullet_count"):
@@ -578,6 +596,31 @@ def refine_prose(text,c):
     return text
 
 
+def string_example_errors(tree):
+    """Compare simple literal examples against an explicit ordered-string contract."""
+    functions = {n.name for n in tree.body if isinstance(n,ast.FunctionDef)}
+    if len(functions) != 1:
+        return []
+    for statement in tree.body:
+        if not isinstance(statement,ast.Assert):
+            continue
+        expr = statement.test
+        if not isinstance(expr,ast.Compare) or len(expr.ops)!=1 or not isinstance(expr.ops[0],ast.Eq):
+            continue
+        call, expected = expr.left, expr.comparators[0]
+        if not (isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id in functions
+                and len(call.args)==1 and not call.keywords and isinstance(call.args[0],ast.List)
+                and isinstance(expected,ast.List)):
+            continue
+        values = call.args[0].elts
+        if not all(isinstance(n,ast.Constant) and isinstance(n.value,str) for n in values+expected.elts):
+            continue
+        reference = list(dict.fromkeys(n.value.strip() for n in values if n.value.strip()))
+        if reference != [n.value for n in expected.elts]:
+            return ["contract:assertion_disagrees_with_transform"]
+    return []
+
+
 def contract_errors(text, c):
     errors = []
     if c.get("instruction_artifact") and re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]",text):
@@ -605,12 +648,44 @@ def contract_errors(text, c):
             errors.append(f"contract:{key}={c[key]}")
     if "max_words" in c and word_count(text)>c["max_words"]:
         errors.append("contract:maximum_word_count")
-    if c.get("assert_count"):
+    if c.get("assert_count") or c.get("case_sensitive_keys") or c.get("trim_output"):
         snippets = [b for lang,b in _CODE_BLOCK_RE.findall(text) if lang.lower() in ("python","py","")]
         try:
             tree = ast.parse("\n".join(snippets) if snippets else text)
             count = sum(isinstance(node,ast.Assert) for node in ast.walk(tree))
-            if count<c["assert_count"]:
+            if c.get("ordered_distinct_strings"):
+                errors.extend(string_example_errors(tree))
+            if c.get("trim_output"):
+                for loop in ast.walk(tree):
+                    if not isinstance(loop,ast.For) or not isinstance(loop.target,ast.Name):
+                        continue
+                    name = loop.target.id
+                    if any(isinstance(n,ast.Name) and n.id == name and isinstance(n.ctx,ast.Store)
+                           and n is not loop.target for n in ast.walk(loop)):
+                        continue
+                    calls = [n for n in ast.walk(loop) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)]
+                    if any(n.func.attr=="strip" and isinstance(n.func.value,ast.Name) and n.func.value.id==name for n in calls) and any(
+                            n.func.attr=="append" and len(n.args)==1 and isinstance(n.args[0],ast.Name) and n.args[0].id==name for n in calls):
+                        errors.append("contract:raw_instead_of_trimmed")
+                        break
+            if c.get("case_sensitive_keys"):
+                folded = set()
+                def changes_case(expr):
+                    return any((isinstance(n,ast.Name) and n.id in folded) or
+                               (isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)
+                                and n.func.attr in {"casefold","lower","upper"}) for n in ast.walk(expr))
+                for node in sorted(ast.walk(tree),key=lambda n:getattr(n,"lineno",0)):
+                    if isinstance(node,ast.Assign):
+                        for target in node.targets:
+                            if isinstance(target,ast.Name):
+                                if changes_case(node.value):
+                                    folded.add(target.id)
+                                else:
+                                    folded.discard(target.id)
+                    if isinstance(node,ast.Compare) and any(isinstance(op,(ast.In,ast.NotIn,ast.Eq,ast.NotEq)) for op in node.ops) and changes_case(node):
+                        errors.append("contract:case_folded_comparison")
+                        break
+            if count<c.get("assert_count",0):
                 errors.append("contract:missing_python_assertions")
         except (SyntaxError,ValueError,RecursionError):
             errors.append("contract:invalid_python")
@@ -850,6 +925,12 @@ def validate_response_quality(
         i.startswith(("contract:", "unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
         for i in issues
     )
+    if "contract:assertion_disagrees_with_transform" in issues:
+        hints.append("The expected list in your assertion is wrong. Strip surrounding whitespace, discard blanks, keep each distinct spelling once in input order. Include both capitalization variants in the expected output.")
+    if "contract:case_folded_comparison" in issues:
+        hints.append("Replace lower(), upper() and casefold() membership keys with the case-sensitive string. Recalculate assertions with uppercase and lowercase variants kept distinct.")
+    if "contract:raw_instead_of_trimmed" in issues:
+        hints.append("You appended the raw loop variable. Append its stripped value instead. Recalculate the assertions using those outputs.")
     retryable = has_dynamic or any(i in retryable_issues for i in issues)
     return {
         "ok": len(issues) == 0,

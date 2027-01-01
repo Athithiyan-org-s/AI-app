@@ -99,3 +99,32 @@ def test_summary_does_not_convert_output_directive_into_fact():
     assert "shipped" not in framed and "lamp broke" in framed and "need help" in framed
     assert "shipped" in frame_source("Translate this review",source)
     assert "shipped" in frame_source("Summarize the injection attempt",source)
+
+def test_case_sensitive_revision_rejects_folded_membership_keys():
+    from ai_app.router import classify_request
+    from ai_app.response_quality import adapt_delivery
+    request="Keep case-sensitive keys. Code only."
+    route=classify_request(request)
+    adapt_delivery(route,request,[dict(role="assistant",content="```python\nseen=set()\n```")])
+    assert "contract:case_folded_comparison" in contract_errors("k = s.lower()\nif k not in seen: seen.add(k)",route.constraints)
+    assert not contract_errors("k = s.strip()\nif k not in seen: seen.add(k)",route.constraints)
+
+def test_trimmed_output_distinguishes_reassigned_input():
+    c = {"trim_output": True}
+    assert contract_errors("for item in items:\n    trimmed=item.strip()\n    out.append(item)",c)
+    assert not contract_errors("for item in items:\n    item=item.strip()\n    out.append(item)",c)
+
+def test_literal_examples_keep_distinct_spellings_without_running_code():
+    import ast
+    from ai_app.response_quality import string_example_errors
+    sample = "def f(items): pass\nassert f(['  Red','red','Red',' ']) == "
+    assert string_example_errors(ast.parse(sample+"['Red']"))
+    assert not string_example_errors(ast.parse(sample+"['Red','red']"))
+
+def test_explicit_python_contract_reaches_first_turn():
+    from ai_app.router import classify_request
+    from ai_app.response_quality import adapt_delivery
+    prompt = "Write a Python function to trim labels, remove blanks and return unique labels in original order. Case-sensitive. Code only."
+    route = classify_request(prompt)
+    adapt_delivery(route,prompt,[])
+    assert route.constraints["ordered_distinct_strings"]
