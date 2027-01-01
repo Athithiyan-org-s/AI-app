@@ -1,0 +1,122 @@
+"""Run in a dedicated test process with isolated data and llama port."""
+import asyncio
+import os
+import pytest
+
+MODES = ("auto", "instant", "low", "medium", "high", "extra_high")
+
+
+@pytest.mark.parametrize("fault", ["stream_interrupted", "stalled", "length", "disconnect", "echo", "context"])
+@pytest.mark.parametrize("effort", MODES)
+def test_stream_resume(tmp_path, monkeypatch, effort, fault):
+    if os.getenv("THINKFRAME_TEST_MODE") != "1" or os.getenv("THINKFRAME_LLAMA_PORT", "8081") == "8081":
+        pytest.skip("Requires isolated test process")
+    from ai_app import api, context_manager
+    db = api.DatabaseManager(tmp_path / "recovery.sqlite")
+    db.init_schema()
+    monkeypatch.setattr(api, "db", db)
+    monkeypatch.setattr(api.policy, "health", {})
+    monkeypatch.setattr(api.policy, "failures", api.policy.deque())
+    monkeypatch.setattr(api.policy, "diagnostics", lambda cfg: None)
+    monkeypatch.setattr(api.engine, "is_running", lambda: True)
+    monkeypatch.setattr(api.engine.telemetry, "context_length", 4096)
+    monkeypatch.setattr(api.engine.telemetry, "active_model", "test")
+    monkeypatch.setattr(context_manager, "count_tokens", lambda text,*a,**kw: len(str(text))//3+1)
+    monkeypatch.setattr(api, "count_tokens", context_manager.count_tokens)
+    monkeypatch.setattr(api, "_approved_choices", lambda: dict.fromkeys(MODES, api.CONFIG.default_reasoning_file))
+
+    def acquire(run, preferred=None):
+        run.role = run.primary
+        return run.role
+
+    monkeypatch.setattr(api.policy.Execution, "acquire", acquire)
+    calls = []
+    prefix = "Water evaporates when molecules near the surface gain enough energy"
+    suffix = " to escape into the air."
+
+    def stream(messages, **opts):
+        calls.append((messages, opts["request_id"], opts["max_tokens"]))
+        if fault == "context" and len(calls)==1:
+            yield {"type":"error", "code":"context_limit"}
+            return
+        yield {"type":"delta", "text":prefix if len(calls)==1 else prefix + ("" if fault=="echo" else suffix)}
+        if len(calls)==1:
+            if fault == "disconnect":
+                raise ConnectionResetError("private fault")
+            if fault == "length":
+                yield {"type":"stats", "stats":{"finish_reason":"length"}}
+            else:
+                yield {"type":"error", "code":"stream_interrupted" if fault=="echo" else fault, "message":"private fault"}
+        else:
+            yield {"type":"stats", "stats":{"finish_reason":"stop"}}
+
+    monkeypatch.setattr(api.engine, "stream_chat", stream)
+    chat = api.create_chat(api.ChatCreateReq(title="Recovery"))
+    prompt = "Explain how water evaporates in one sentence."
+    req = api.ChatMessageReq(chat_id=chat["id"], message=prompt, thinking_effort=effort,
+                             use_memory=False, use_web_search=False)
+    response = api.chat_stream(req)
+
+    async def collect():
+        return [str(item) async for item in response.body_iterator]
+
+    events = "".join(asyncio.run(collect()))
+    assert len(calls)==2, events
+    assert calls[0][1] == calls[1][1]
+    if fault == "context":
+        assert calls[0][0] == calls[1][0] and calls[1][2] < calls[0][2]
+    else:
+        assert calls[1][0][-2]["content"] == prefix
+    assert "private fault" not in events and "recovering" not in events
+    with db.session() as session:
+        rows = session.query(api.Message).filter_by(chat_id=chat["id"]).order_by(api.Message.id).all()
+        if fault == "echo":
+            assert len(rows)==2 and rows[-1].generation_status != "completed", events
+            return
+        assert [(m.role,m.content) for m in rows] == [("user",prompt),("assistant",prefix+suffix)], events
+        assert rows[-1].generation_status == "completed"
+
+def test_bounded_recovery(monkeypatch):
+    from ai_app.recovery import Recovery, persist
+    from sqlalchemy.exc import OperationalError
+    from types import SimpleNamespace
+    worker = SimpleNamespace(cancelled=lambda _: False)
+    waits = []
+    monkeypatch.setattr("ai_app.recovery.time.sleep", waits.append)
+    budget = Recovery(worker, "request")
+    assert not budget.wait(PermissionError())
+    assert budget.wait(ConnectionError(), 10)
+    assert not budget.wait(ConnectionError(), 10)
+    assert budget.wait(MemoryError(), 15)
+    assert not budget.wait(ConnectionError(), 20)
+    assert len(waits) == 9
+    worker.cancelled = lambda _: True
+    with pytest.raises(InterruptedError):
+        Recovery(worker, "request").wait(ConnectionError())
+
+    attempts = []
+    def operation():
+        attempts.append(1)
+        if len(attempts)<3:
+            raise OperationalError(None, None, Exception())
+        return 42
+
+    assert persist(operation) == 42
+    assert waits[-2:] == [.15, .30]
+
+
+def test_buffered_artifact_retry():
+    from ai_app.artifact_pipeline import _stream_llm_text
+    from types import SimpleNamespace
+    calls = []
+
+    def stream(messages, **options):
+        calls.append(options["request_id"])
+        yield {"type":"delta","text":"incomplete" if len(calls)==1 else "valid"}
+        yield {"type":"error","code":"stalled"} if len(calls)==1 else {"type":"stats"}
+
+    worker = SimpleNamespace(cancelled=lambda _:False, stream_chat=stream)
+    result = list(_stream_llm_text(worker, [], max_tokens=100, temperature=0,
+                                   req_id="one", db=None, artifact_id="same"))
+    assert result[-1] == ("text","valid")
+    assert calls == ["one","one"]
