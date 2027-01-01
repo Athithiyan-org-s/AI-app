@@ -462,6 +462,12 @@ button {
   color: var(--text);
 }
 
+.chat-more:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--text) 35%, transparent);
+  outline-offset: 0;
+  border-radius: 6px;
+}
+
 .chat-skeleton {
   height: 30px;
   margin: 4px 10px;
@@ -5508,7 +5514,7 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 }
 
 .sidebar {
-  width: 268px;
+  width: 260px;
   height: 100dvh;
   padding: 12px 10px 10px;
   gap: 4px;
