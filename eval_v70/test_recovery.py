@@ -97,6 +97,12 @@ def test_stream_resume(tmp_path, monkeypatch, effort, fault):
         with db.session() as session:
             row = session.query(api.Message).filter_by(chat_id=chat["id"],role="assistant").one()
             assert row.generation_status=="cancelled", events
+            identity = row.id, row.generation_id, row.content
+        api._checkpoint_assistant_message(identity[0], chat["id"], "late stream", "test",
+                                          {"request_id": identity[1]})
+        with db.session() as session:
+            row = session.get(api.Message, identity[0])
+            assert (row.generation_status, row.content) == ("cancelled", identity[2])
         return
     if fault in ("memory", "offline"):
         assert len(admissions)==2 and admissions[0]==admissions[1]

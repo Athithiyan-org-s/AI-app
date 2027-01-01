@@ -3157,12 +3157,12 @@ def _checkpoint_assistant_message(
 ) -> dict[str, Any]:
     now = utc_now()
     with db.session() as sess:
-        m = sess.get(Message, message_id)
+        m = sess.get(Message, message_id, with_for_update=True)
         if not m or m.chat_id != chat_id or m.role != "assistant":
             raise HTTPException(409, "The response is no longer available.")
         if meta.get("request_id") and m.generation_id and meta["request_id"] != m.generation_id:
             raise HTTPException(409, "A different request owns this response.")
-        if m.generation_status in ("completed","truncated") and m.content:
+        if m.generation_status == "cancelled" or (m.generation_status in ("completed","truncated") and m.content):
             return {"message_id":m.id,"version_index":m.selected_version}
         if m.content and not content.strip() and generation_status in ("failed","cancelled","interrupted"):
             content = m.content
