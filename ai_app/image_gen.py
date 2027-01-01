@@ -27,7 +27,11 @@ class ImageGenerator:
         self.engine = engine
         self.config = config
 
-    def generate(
+    def generate(self, prompt, **options):
+        with self.engine.workload:
+            return self._generate(prompt, **options)
+
+    def _generate(
         self,
         prompt: str,
         *,
@@ -39,6 +43,7 @@ class ImageGenerator:
         chat_id: str | None = None,
         init_image: Path | None = None,
         strength: float = 0.65,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         sd_exe = self.config.sd_cli_exe()
         if not sd_exe or not sd_exe.exists():
@@ -53,20 +58,20 @@ class ImageGenerator:
         out_path = self.config.generated_images_dir / f"{img_id}.png"
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Dynamic VRAM handoff: unload llama-server if running and VRAM free < 2400 MB
-        was_running = self.engine.is_running()
-        prev_model = Path(self.engine.telemetry.model_path) if self.engine.telemetry.model_path else None
-        prev_mmproj = Path(self.engine.telemetry.mmproj_path) if self.engine.telemetry.mmproj_path else None
-        prev_ngl = self.engine.telemetry.gpu_layers_loaded
-        prev_ctx = self.engine.telemetry.context_length or 4096
+        def check_cancel():
+            if request_id and self.engine.cancelled(request_id):
+                raise InterruptedError
 
-        hw = detect_hardware()
-        unloaded_llm = False
-        if was_running:
+        check_cancel()
+        if init_image is not None and not init_image.is_file():
+            return {"ok": False, "error": "The original image is unavailable."}
+        if not (128 <= width <= 1024 and 128 <= height <= 1024 and 1 <= steps <= 60):
+            return {"ok": False, "error": "Choose a smaller image or fewer steps."}
+        # Language inference reacquires the appropriate model on demand.
+        if self.engine.is_running():
             self.engine.stop()
-            unloaded_llm = True
-            time.sleep(0.5)
-            hw=detect_hardware(memory_only=True)
+        check_cancel()
+        hw = detect_hardware(memory_only=True)
         if hw.ram_available_bytes < 3072*1048576 or (hw.gpu_vram_total_mb and hw.gpu_vram_free_mb<2400):
             return {"ok":False,"error":"Insufficient memory for image generation."}
 
@@ -85,19 +90,37 @@ class ImageGenerator:
             "--vae-tiling",
             "-o", str(out_path),
         ]
-        if init_image and init_image.exists():
+        if init_image is not None:
             cmd.extend(["-i", str(init_image), "--strength", str(strength)])
 
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            check_cancel()
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                while proc.poll() is None:
+                    check_cancel()
+                    if time.perf_counter() - t0 > 240:
+                        raise subprocess.TimeoutExpired("image", 240)
+                    try:
+                        proc.wait(timeout=.2)
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            check_cancel()
             duration_ms = int((time.perf_counter() - t0) * 1000)
-            if proc.returncode != 0 or not out_path.exists():
-                return {
-                    "ok": False,
-                    "error": (proc.stderr or proc.stdout or "Image generation failed.")[-500:],
-                }
-
+            if proc.returncode != 0 or not out_path.is_file():
+                return {"ok": False, "error": "Image creation failed. Try a smaller image."}
+            from PIL import Image
+            with Image.open(out_path) as png:
+                if png.format != "PNG" or png.size != (width, height):
+                    return {"ok": False, "error": "The image was incomplete."}
+                png.verify()
+            check_cancel()
             with self.db.session() as sess:
                 sess.add(GeneratedImage(
                     id=img_id,
@@ -116,7 +139,7 @@ class ImageGenerator:
                 "ok": True,
                 "id": img_id,
                 "url": f"/api/images/file/{img_id}.png",
-                "file_path": str(out_path),
+                "mime_type": "image/png",
                 "seed": actual_seed,
                 "width": width,
                 "height": height,
@@ -125,14 +148,7 @@ class ImageGenerator:
             }
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "Image generation timed out."}
-        finally:
-            if unloaded_llm and prev_model and prev_model.exists() and prev_model.stat().st_size<4*(1<<30):
-                try:
-                    self.engine.start(
-                        prev_model,
-                        mmproj_path=prev_mmproj if prev_mmproj and prev_mmproj.exists() else None,
-                        n_gpu_layers=prev_ngl,
-                        ctx_size=prev_ctx,
-                    )
-                except Exception:
-                    pass
+        except InterruptedError:
+            raise
+        except (OSError, SyntaxError, ValueError):
+            return {"ok": False, "error": "Could not create or read the image."}
