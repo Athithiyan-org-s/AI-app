@@ -579,6 +579,31 @@ def has_repeated_paragraphs(text: str) -> bool:
     return False
 
 
+_NO_CONTEXT_CLAIM_RE = re.compile(
+    r"\b(?:no previous conversation|don'?t have access to (?:the )?previous|haven'?t shared|"
+    r"no prior context|cannot see (?:the )?previous|no earlier conversation|no conversation history)\b",
+    re.I,
+)
+_RESTART_INTRO_RE = re.compile(
+    r"^\s*(?:sure,|certainly,|of course,|here(?:'s| is) (?:a|an|the)\b|to create a\b|below is\b)",
+    re.I,
+)
+
+
+def validate_continuation_segment(existing: str, segment: str) -> tuple[bool, str]:
+    """Validate that a continuation segment coherently extends existing text."""
+    seg = (segment or "").strip()
+    if not seg:
+        return False, "empty_continuation"
+    if _NO_CONTEXT_CLAIM_RE.search(seg):
+        return False, "no_context_claim"
+    if len((existing or "").strip()) >= 100 and _RESTART_INTRO_RE.match(seg):
+        return False, "restarted_answer"
+    if has_repeated_paragraphs((existing or "") + "\n\n" + seg):
+        return False, "repeated_paragraph"
+    return True, ""
+
+
 def counted_prose(text):
     # Strip presentation wrappers and self-reported counts, never pad a draft.
     text = re.sub(r"(?m)^#{1,6}[ \t]+.*$", "", text)

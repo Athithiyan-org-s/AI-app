@@ -404,7 +404,10 @@ def classify_request(
         intents.append("planning")
     if needs_troubleshoot:
         intents.append("troubleshooting")
+    if re.search(r"\b(?:what did i ask|earlier|previous answer|where you stopped|continue from|make (?:it|the previous)|add another feature)\b", low):
+        is_followup = True
     if is_followup:
+        topic_change = False
         intents.append("follow_up")
     if constraints.get("detailed") and "detailed_explanation" not in intents:
         intents.append("detailed_explanation")

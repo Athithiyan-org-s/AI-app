@@ -60,7 +60,7 @@ from .response_quality import (
     is_incomplete_prompt,
     ContinuationPrefix,
     language_signal,
-    needs_bounded_continuation, continuation_window, has_unclosed_code_fence, has_repeated_paragraphs,
+    needs_bounded_continuation, continuation_window, has_unclosed_code_fence, has_repeated_paragraphs, validate_continuation_segment,
     postprocess_response,
     validate_response_quality,
 )
@@ -1574,7 +1574,6 @@ def _continue_selected(req, restart=False):
         if not context_msgs or context_msgs[-1].role != "user" or target_msg.parent_id not in (None, context_msgs[-1].id):
             raise HTTPException(409, "The original user turn is no longer selected.")
         raw_history = isolated_history(context_msgs[-98:]) + [
-            {"role":"user", "content":user_prompt},
             {"role": "assistant", "content": partial},
             {"role": "user", "content": "Continue directly from where you stopped to finish cleanly. Do not repeat earlier text."},
         ]
@@ -2321,8 +2320,58 @@ def _build_generation_response(
             yield emit({"type":"cancelled"})
             return
 
-        # Conversational Plugin Creator & Skill Creator (V8.1.2)
+        # Conversational Plugin Creator & Skill Creator + Underspecified Request Clarification (V8.1.3)
         sel_cap = getattr(req, "selected_capability", None)
+        clean_p = (prompt or "").strip()
+        low_p = clean_p.lower().rstrip(".!?")
+        if mode == "chat" and not getattr(req, "autonomous", False) and not sel_cap:
+            if re.fullmatch(r"(?:please\s+)?(?:help\s+me\s+)?(?:create|build|make)\s+(?:a\s+)?plugin", low_p):
+                sel_cap = "plugin_creator"
+            elif re.fullmatch(r"(?:please\s+)?(?:help\s+me\s+)?(?:create|build|make)\s+(?:a\s+)?skill", low_p):
+                sel_cap = "skill_creator"
+            elif not getattr(req, "temporary", False) and len(raw_history) > 1:
+                with db.session() as sess:
+                    last_asst = (
+                        sess.query(Message)
+                        .filter_by(chat_id=chat_id, role="assistant")
+                        .order_by(Message.id.desc())
+                        .first()
+                    )
+                    if last_asst:
+                        for v in _parse_versions(last_asst):
+                            cap_v = (v.get("stats") or {}).get("capability")
+                            if cap_v in ("plugin_creator", "skill_creator"):
+                                if re.search(r"\b(plugin|skill|tool|permission|feature|name|pdf|excel|csv|word|web|add|change|rename|update|remove|create|build)\b", low_p):
+                                    sel_cap = cap_v
+                                break
+
+        if mode == "chat" and not getattr(req, "autonomous", False) and not sel_cap:
+            clarify_reply = ""
+            if re.fullmatch(r"(?:please\s+)?(?:help\s+me\s+)?(?:write|create|make)\s+(?:a\s+)?python\s+function", low_p):
+                clarify_reply = (
+                    "What should the Python function do? Tell me the task, expected inputs, and return value "
+                    "(for example, *\"parse a CSV string into dicts\"* or *\"validate an email address\"*), and I'll write it."
+                )
+            elif re.fullmatch(r"(?:please\s+)?(?:create|make|generate)\s+(?:a\s+)?(?:professional\s+)?pdf(?:\s+(?:file|document))?", low_p):
+                clarify_reply = (
+                    "What topic or content should the PDF cover? Share the title, target audience, or key sections "
+                    "(and any preferred page count), and I'll generate the downloadable PDF."
+                )
+            elif re.fullmatch(r"(?:please\s+)?(?:analy[sz]e|read|summarize)\s+(?:this|the|my)\s+(?:excel|xlsx|csv|spreadsheet|file|document)", low_p) and not (doc_context or source_data or attached_res):
+                clarify_reply = (
+                    "No file is attached yet. Click **+** in the composer to upload your Excel, CSV, or document file, "
+                    "and tell me what you'd like me to analyze."
+                )
+            elif re.fullmatch(r"continue(?:\s+from\s+where\s+(?:you|we)\s+stopped)?", low_p) and not any(m.get("role") == "assistant" for m in raw_history[:-1]):
+                clarify_reply = "There isn't an earlier response in this conversation to continue yet. What would you like me to help with?"
+
+            if clarify_reply:
+                saved_info = _save_final(clarify_reply, "clarification", {"finish_reason": "stop", "intent": "clarification", "ttft_ms": elapsed()})
+                completed_cleanly = True
+                yield emit({"type": "delta", "text": clarify_reply})
+                yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "clarification"}, **saved_info})
+                return
+
         if mode == "chat" and not getattr(req, "autonomous", False) and sel_cap in ("plugin_creator", "skill_creator"):
             clean_p = (prompt or "").strip()
             low_p = clean_p.lower().rstrip(".!?")
@@ -2846,7 +2895,7 @@ def _build_generation_response(
                     cont_filter = StreamingThinkFilter()
                     overlap = ContinuationPrefix(full)
                     before_step = dict(last_stats)
-                    start_count = len(parts)
+                    cont_parts: list[str] = []
                     for ev in execution.stream(
                         cont_messages,
                         max_tokens=min(response_budget, continuation_room),
@@ -2862,9 +2911,7 @@ def _build_generation_response(
                             if guard:
                                 clean_c = guard.feed(clean_c)
                             if clean_c:
-                                parts.append(clean_c)
-                                if not defer_display:
-                                    yield emit({"type": "delta", "text": clean_c})
+                                cont_parts.append(clean_c)
                         elif ev["type"] == "stats":
                             last_stats = ev["stats"]
                         elif ev["type"] == "cancelled":
@@ -2876,15 +2923,19 @@ def _build_generation_response(
                     if guard:
                         tail_c = guard.feed(tail_c, final=True)
                     if tail_c and not user_cancelled and not stream_error:
-                        parts.append(tail_c)
-                        if not defer_display:
-                            yield emit({"type": "delta", "text": tail_c})
-                    if len(parts) == start_count:
-                        if recovery.offset == len(full):
+                        cont_parts.append(tail_c)
+                    candidate_seg = "".join(cont_parts)
+                    seg_ok, seg_reason = validate_continuation_segment(full, candidate_seg)
+                    if not seg_ok:
+                        policy.log.warning("request=%s stage=continuation_rejected reason=%s", req_id, seg_reason)
+                        if not candidate_seg.strip() and recovery.offset == len(full):
                             stream_error = True
-                            failure_event = {"type":"error","code":"stream_interrupted"}
+                            failure_event = {"type": "error", "code": "stream_interrupted"}
                         last_stats = before_step
                         break
+                    parts.append(candidate_seg)
+                    if not defer_display and not user_cancelled:
+                        yield emit({"type": "delta", "text": candidate_seg})
                     full = "".join(parts)
                     if durable_msg_id is not None and not defer_display and not user_cancelled:
                         persist(lambda: _checkpoint_assistant_message(

@@ -169,9 +169,9 @@ def pack_context_messages(
             compressed_count += 1
 
     kept_recent.reverse()
-    # Never lead with an orphaned assistant reply. Keep complete recent exchanges.
-    if len(kept_recent)>1 and kept_recent[0]["role"]=="assistant":
-        used -= count_tokens(kept_recent.pop(0)["content"], llama_url)+8
+    # Never lead with an orphaned assistant reply unless it's a continuation turn that needs the partial answer.
+    if len(kept_recent) > 1 and kept_recent[0]["role"] == "assistant" and context_strategy != "continuation":
+        used -= count_tokens(kept_recent.pop(0)["content"], llama_url) + 8
         compressed_count += 1
 
     # If older turns were dropped, summarize them preserving user requirements, overrides & decisions
