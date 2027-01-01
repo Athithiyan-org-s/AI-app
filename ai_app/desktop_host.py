@@ -38,7 +38,7 @@ def main(session, address, port):
         return
     contain_children()
     from .api import app, engine, generation_state
-    server = uvicorn.Server(uvicorn.Config(app, host=address, port=int(port), log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host=address, port=int(port), log_level="warning", timeout_graceful_shutdown=10))
     ended = threading.Event()
 
     def supervise():
@@ -69,7 +69,18 @@ def main(session, address, port):
                     if busy or not locked or not server.started:
                         last_use = time.monotonic()
                     elif stopping and generation_state.drain_when_idle():
+                        # Admission is now closed and no inference owns the worker.
+                        # A hung ASGI shutdown or non-daemon thread must not keep
+                        # the next desktop session blocked forever.
+                        def finish_drain():
+                            time.sleep(35)
+                            os._exit(0)
+                        threading.Thread(target=finish_drain, daemon=True).start()
                         server.should_exit = True
+                        try:
+                            (root / "state").write_text("draining", "ascii")
+                        except OSError:
+                            logging.warning("Could not publish drain state")
                         return
                     elif not minutes:
                         last_use = time.monotonic()

@@ -81,7 +81,8 @@ class LlamaCppEngine:
         self.telemetry.cpu_threads = max(4, min(hw.physical_cores or 8, 12))
 
     def is_running(self) -> bool:
-        if self._proc is None or self._proc.poll() is not None or self.telemetry.status == "starting":
+        worker = self._proc
+        if worker is None or worker.poll() is not None or self.telemetry.status == "starting":
             return False
         try:
             if time.monotonic() < self._healthy_until:
@@ -117,7 +118,7 @@ class LlamaCppEngine:
                 raise RuntimeError("Unavailable model")
             while policy.failures and policy.failures[0]<time.monotonic()-300:
                 policy.failures.popleft()
-            if len(policy.failures)>=3:
+            if len(policy.failures)>=len(policy.FALLBACKS):
                 raise RuntimeError("Inference recovery paused")
             try:
                 self.start(path,mmproj_path=projector,request_id=request_id,minimum=minimum)
@@ -291,7 +292,7 @@ class LlamaCppEngine:
                     err_tail = (log_dir / "llama_server.log").read_text(encoding="utf-8", errors="ignore")[-1200:]
                     self.telemetry.last_error = f"llama-server exited prematurely: {err_tail}"
                     # Auto-recovery fallback if CUDA OOM or flash-attn issue
-                    if ("out of memory" in err_tail.lower() or "cuda" in err_tail.lower()) and n_gpu_layers > 0 and not cpu_retry:
+                    if any(term in err_tail.lower() for term in ("out of memory","cuda","failed to allocate","alloc_buffer failed")) and n_gpu_layers > 0 and not cpu_retry:
                         return self.start(
                             model_path,
                             mmproj_path=mmproj_path,

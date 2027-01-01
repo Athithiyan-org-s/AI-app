@@ -418,6 +418,24 @@ class DatabaseManager:
     def session(self) -> Iterator[Session]:
         with self._write_lock:
             sess = self.SessionLocal()
+            if self.is_postgres:
+                # Only retry checkout. Never replay caller statements or commit.
+                import time
+                from sqlalchemy.exc import OperationalError, InterfaceError
+                for attempt in range(3):
+                    try:
+                        sess.connection()
+                        break
+                    except (OperationalError, InterfaceError) as exc:
+                        sess.close()
+                        code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+                        if attempt == 2 or (code and not str(code).startswith(("08", "57P0"))):
+                            raise
+                        time.sleep(0.25 * 2**attempt)
+                        sess = self.SessionLocal()
+                    except Exception:
+                        sess.close()
+                        raise
             try:
                 yield sess
                 sess.commit()

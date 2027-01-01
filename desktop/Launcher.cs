@@ -159,6 +159,9 @@ sealed class Launcher : Form {
         }catch(Exception ex){Log(ex);MessageBox.Show("Windows could not change the login setting.",App);}
         Notify();
     }
+    static bool ConversationPath(string path){
+        return System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/c/[A-Za-z0-9_-]{1,128}\z");
+    }
     static bool Local(string url){
         Uri u;return Uri.TryCreate(url,UriKind.Absolute,out u)&&u.GetLeftPart(UriPartial.Authority)==Url;
     }
@@ -202,11 +205,19 @@ sealed class Launcher : Form {
         Controls.Add(web);web.BringToFront();
         var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(Data,"WebView2"));
         await web.EnsureCoreWebView2Async(env);
-        var core=web.CoreWebView2;
+        var view=web;
+        var core=view.CoreWebView2;
         core.Settings.AreDevToolsEnabled=false;
         core.Settings.AreBrowserAcceleratorKeysEnabled=false;
         core.Settings.IsStatusBarEnabled=false;
         core.WebMessageReceived+=Message;
+        core.SourceChanged+=(s,e)=>{
+            if(view!=web||quitting||!Local(core.Source))return;
+            string path=new Uri(core.Source).AbsolutePath;
+            if(path=="/"||ConversationPath(path)){
+                try{File.WriteAllText(Path.Combine(Data,"resume-path"),path);}catch(Exception ex){Log(ex);}
+            }
+        };
         core.NavigationStarting+=(s,e)=>{
             if(!Local(e.Uri)){e.Cancel=true;if(e.IsUserInitiated)External(e.Uri);}
         };
@@ -214,6 +225,8 @@ sealed class Launcher : Form {
 
 
         core.NavigationCompleted+=(s,e)=>{
+            if(quitting||view!=web)return;
+            navigationLimit=DateTime.MaxValue;
             if(!e.IsSuccess){
                 if(e.WebErrorStatus!=CoreWebView2WebErrorStatus.OperationCanceled)
                     Fail("Could not open the local application. Check its status and retry.");
@@ -226,10 +239,18 @@ sealed class Launcher : Form {
         core.ProcessFailed+=(s,e)=>{
             if(e.ProcessFailedKind==CoreWebView2ProcessFailedKind.RenderProcessExited ||
                e.ProcessFailedKind==CoreWebView2ProcessFailedKind.BrowserProcessExited){
-                BeginInvoke((Action)(()=>{web.Dispose();web=null;Recover();}));
+                if(!quitting)BeginInvoke((Action)(()=>{
+                    if(quitting||view!=web)return;
+                    web=null;view.Dispose();ready=false;
+                    navigationLimit=DateTime.MaxValue;
+                    if(starting||restarting)Fail("The window closed unexpectedly. Reopening ThinkFrame.");
+                    else Recover();
+                }));
             }
         };
     }
+    DateTime navigationLimit=DateTime.MaxValue;
+    Task viewSetup;
     bool Healthy(){
         try{
             var r=(HttpWebRequest)WebRequest.Create(Url+"/api/health");
@@ -245,10 +266,10 @@ sealed class Launcher : Form {
     bool Owned(){return session!=null && File.Exists(FileIn("pid"))&&!File.Exists(FileIn("ended"));}
     bool Alive(){
         if(!Owned())return false;
-        int id;if(!int.TryParse(Read(FileIn("pid")),out id))return true;
+        int id;if(!int.TryParse(Read(FileIn("pid")),out id)||id<=0||id==Process.GetCurrentProcess().Id)return false;
         try{
             using(var p=Process.GetProcessById(id))
-                return !p.HasExited && p.StartTime.ToUniversalTime()<=File.GetLastWriteTimeUtc(FileIn("pid")).AddSeconds(1);
+                return !p.HasExited && p.ProcessName.StartsWith("python",StringComparison.OrdinalIgnoreCase) && p.StartTime.ToUniversalTime()<=File.GetLastWriteTimeUtc(FileIn("pid")).AddSeconds(1);
         }catch(ArgumentException){return false;}catch(InvalidOperationException){return false;}
     }
     void WriteIdle(){if(session!=null)File.WriteAllText(FileIn("idle"),pref.idle.ToString());}
@@ -269,7 +290,11 @@ sealed class Launcher : Form {
         try{
             progress.Text="Opening ThinkFrame…";
             if(!File.Exists(Path.Combine(Root,"Start-Local.ps1"))){Fail("The ThinkFrame project folder is missing.");return;}
-            await InitView();
+            if(viewSetup==null||viewSetup.IsCompleted)viewSetup=InitView();
+            if(await Task.WhenAny(viewSetup,Task.Delay(15000))!=viewSetup){
+                Fail("The desktop window is taking too long to open. Retry or check WebView2.");return;
+            }
+            await viewSetup;
             if(quitting)return;
             if(session==null){
                 Guid previous;
@@ -288,10 +313,20 @@ sealed class Launcher : Form {
                 }
             }
             if(Alive()&&File.Exists(FileIn("stop"))){
-                progress.Text="Waiting for the previous session to finish…";
-                for(int i=0;i<120&&Alive()&&!quitting;i++)await Task.Delay(500);
-                if(quitting)return;
-                if(Alive()){Fail("Finish the active response, then retry.");return;}
+                progress.Text="Closing the previous session...";
+                // A draining host rejects new work. An active response may still
+                // be viewed until its owner closes admission.
+                if(Read(FileIn("state"))=="busy" && await Task.Run((Func<bool>)Healthy)){
+                    backend=true;changed=DateTime.UtcNow;
+                }else{
+                    for(int i=0;i<80&&Alive()&&!quitting;i++)await Task.Delay(500);
+                    if(quitting)return;
+                    if(Alive()){
+                        nextStart=DateTime.MaxValue;crashes=3;
+                        Fail("Previous session still running. Retry when it closes.");
+                        return;
+                    }
+                }
             }
             if(!Alive()){
                 if(!StorageAvailable() && !await Task.Run((Func<bool>)Healthy)){
@@ -338,16 +373,24 @@ sealed class Launcher : Form {
             }
             progress.Text="Connecting…";
             if(!await Task.Run((Func<bool>)Healthy)){
-                Fail("The local service isn't ready. Check the installation and try again.");return;
+                if(Alive() && Read(FileIn("state"))=="ready" && ++failedProbes>=2)
+                    StopOwned();
+                Fail("The local service is not responding. Retry to reconnect.");return;
             }
             if(quitting)return;
+            failedProbes=0;
             if(watchers.Count==0){
                 Watch(Path.Combine(Root,"ai_app"),true);
                 Watch(Path.Combine(Root,"web"),false);
                 Watch(Root,true);
             }
             var core=web.CoreWebView2;
-            if(Local(core.Source))core.Reload();else core.Navigate(Url+"/");
+            navigationLimit=DateTime.UtcNow.AddSeconds(30);
+            if(Local(core.Source))core.Reload();
+            else{
+                string resume=Read(Path.Combine(Data,"resume-path"));
+                core.Navigate(Url+(ConversationPath(resume)?resume:"/"));
+            }
         }catch(WebView2RuntimeNotFoundException){Fail("Install Microsoft Edge WebView2 Runtime to open ThinkFrame.");}
         catch(Exception ex){Log(ex);Fail("Unable to open ThinkFrame. Check the desktop installation.");}
         finally{starting=false;}
@@ -373,7 +416,7 @@ sealed class Launcher : Form {
         if(restarting||starting||!ready)return;
         restarting=true;
         try{
-            if(Owned()&&Read(FileIn("state"))=="busy")return;
+            if(Alive()&&Read(FileIn("state"))=="busy")return;
             if(await web.CoreWebView2.ExecuteScriptAsync("window.tfaCanReload && window.tfaCanReload()")!="true")return;
             if(quitting)return;
             bool restart=backend;
@@ -385,7 +428,7 @@ sealed class Launcher : Form {
                 StopOwned();
                 for(int i=0;i<120&&Alive()&&!quitting;i++)await Task.Delay(500);
                 if(quitting)return;
-                if(Alive()){backend=true;changed=DateTime.UtcNow;return;}
+                if(Alive()){Fail("The previous session is still closing. Retry when ready.");return;}
                 ready=false; restarting=false; Start();
             }else web.CoreWebView2.Reload();
         }finally{restarting=false;}
@@ -404,9 +447,16 @@ sealed class Launcher : Form {
     async void OnPulse(object sender,EventArgs e){
         try{
             if(activate.WaitOne(0))ShowApp();
-            if(++tick%10==0 && session!=null)File.SetLastWriteTimeUtc(FileIn("lease"),DateTime.UtcNow);
+            if(++tick%10==0 && session!=null && !File.Exists(FileIn("stop")) && File.Exists(FileIn("lease")))File.SetLastWriteTimeUtc(FileIn("lease"),DateTime.UtcNow);
             if(quitting||starting||restarting||polling)return;
             if(!ready){
+                if(DateTime.UtcNow>=navigationLimit){
+                    navigationLimit=DateTime.MaxValue;
+                    Fail("The chat window did not load. Retry to reconnect.");return;
+                }
+                if(crashes>=3 && session!=null && File.Exists(FileIn("stop")) && !Alive()){
+                    session=null;crashes=0;Start();return;
+                }
                 if(waitingStorage){
                     if(tick%20==0 && StorageAvailable()){
                         waitingStorage=false;crashes=0;Start();
@@ -420,7 +470,7 @@ sealed class Launcher : Form {
                 return;
             }
             if((DateTime.UtcNow-healthySince).TotalMinutes>10)crashes=0;
-            if((Owned()&&!Alive()) || (session!=null&&File.Exists(FileIn("ended")))){
+            if((Owned()&&(!Alive()||Read(FileIn("state"))=="draining")) || (session!=null&&File.Exists(FileIn("ended")))){
                 Recover();return;
             }
             if((backend||frontend)&&(DateTime.UtcNow-changed).TotalSeconds>=2){
