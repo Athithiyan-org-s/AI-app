@@ -1,10 +1,14 @@
 {
-  "version": "4.9",
-  "phase": "quality_improvement",
-  "latest_commit": "dad2772",
-  "consecutive_unseen_rounds": 4,
-  "core_regression_passed": true,
-  "outstanding_deficiencies": [],
+  "version": "5.0",
+  "phase": "v5_adaptive_evaluation",
+  "latest_commit": "4a10402",
+  "consecutive_unseen_rounds": 0,
+  "core_regression_passed": false,
+  "verified_capabilities": [],
+  "outstanding_deficiencies": [
+    "V5.0 adaptive persona conversations not yet executed",
+    "V5.0 required_capabilities not yet independently verified"
+  ],
   "failure_queue": [],
   "regression_queue": [
     "tests/test_realtime_and_followup_v46.py",
@@ -12,106 +16,19 @@
     "tests/test_response_engine_v3.py",
     "tests/test_eval_v49_gate.py"
   ],
-  "completed_ids": [
-    "V49-01-dual-stock-amd-qcom",
-    "V49-02-weather-madrid",
-    "V49-03-math-work-rate",
-    "V49-04-strict-json-dns",
-    "V49-05-tamil-email"
-  ],
-  "results": [
-    {
-      "id": "V49-01-dual-stock-amd-qcom",
-      "category": "realtime_finance_comparison",
-      "effort": "Auto",
-      "passed": true,
-      "turns": [
-        {
-          "turn": 1,
-          "score": 100,
-          "passed": true,
-          "latency_ms": 28334,
-          "critical": [],
-          "issues": []
-        }
-      ]
-    },
-    {
-      "id": "V49-02-weather-madrid",
-      "category": "realtime_weather_time",
-      "effort": "Auto",
-      "passed": true,
-      "turns": [
-        {
-          "turn": 1,
-          "score": 100,
-          "passed": true,
-          "latency_ms": 38869,
-          "critical": [],
-          "issues": []
-        }
-      ]
-    },
-    {
-      "id": "V49-03-math-work-rate",
-      "category": "logical_reasoning",
-      "effort": "Extra High",
-      "passed": true,
-      "turns": [
-        {
-          "turn": 1,
-          "score": 100,
-          "passed": true,
-          "latency_ms": 42156,
-          "critical": [],
-          "issues": []
-        }
-      ]
-    },
-    {
-      "id": "V49-04-strict-json-dns",
-      "category": "strict_json",
-      "effort": "Auto",
-      "passed": true,
-      "turns": [
-        {
-          "turn": 1,
-          "score": 100,
-          "passed": true,
-          "latency_ms": 12818,
-          "critical": [],
-          "issues": []
-        }
-      ]
-    },
-    {
-      "id": "V49-05-tamil-email",
-      "category": "multilingual_tamil",
-      "effort": "Auto",
-      "passed": true,
-      "turns": [
-        {
-          "turn": 1,
-          "score": 100,
-          "passed": true,
-          "latency_ms": 10525,
-          "critical": [],
-          "issues": []
-        }
-      ]
-    }
-  ],
+  "completed_ids": [],
+  "results": [],
+  "adaptive_sessions": [],
   "metrics": {
-    "critical_correctness_pct": 100.0,
-    "security_privacy_pct": 100.0,
-    "core_regression_pct": 100.0,
-    "instruction_following_pct": 100.0,
-    "context_understanding_pct": 100.0,
-    "realtime_grounding_pct": 100.0,
-    "professional_quality_pct": 100.0,
-    "general_quality_pct": 100.0,
-    "overall_quality_pct": 97.7
+    "critical_correctness_pct": 0.0,
+    "security_privacy_pct": 0.0,
+    "core_regression_pct": 0.0,
+    "instruction_following_pct": 0.0,
+    "context_understanding_pct": 0.0,
+    "realtime_grounding_pct": 0.0,
+    "professional_quality_pct": 0.0,
+    "general_quality_pct": 0.0,
+    "overall_quality_pct": 0.0
   },
-  "checkpoint_note": "Initialized in repository from verified V4.8 commit dad2772 (QP4 8/8, PR5 6/6, PR6 5/5).",
-  "updated_at": "2027-01-01T05:53:04.715991+00:00"
+  "checkpoint_note": "Reset V5.0 gates so inherited V4.8/V4.9 scores cannot bypass V5.0 adaptive capability verification."
 }

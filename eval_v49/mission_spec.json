@@ -1,5 +1,5 @@
 {
-  "mission": "ThinkFrame AI V4.9 Autonomous Quality Improvement",
+  "mission": "ThinkFrame AI V5.0 Adaptive User Simulation & Intelligence Acceptance",
   "app_url": "http://127.0.0.1:8000",
   "browser_mode": "headed (headless=False)",
   "approved_models": [
@@ -21,9 +21,23 @@
     "overall_quality_pct": 95.0,
     "min_consecutive_unseen_rounds": 3
   },
+  "required_capabilities": [
+    "adaptive_multiturn_conversations",
+    "complex_professional_deliverables",
+    "advanced_software_engineering",
+    "long_context_understanding",
+    "requirement_preservation_revisions",
+    "ambiguous_intent_handling",
+    "independent_factual_verification",
+    "semantic_response_evaluation",
+    "reasoning_effort_effectiveness",
+    "user_facing_ux_stability",
+    "core_regression_security"
+  ],
   "rules": [
     "No fixed question count, batch count, or time target.",
-    "Never emit GOAL_COMPLETE while any acceptance gate or failure_queue item remains unresolved.",
+    "Never emit GOAL_COMPLETE while any acceptance gate, required capability, or failure_queue item remains unresolved.",
+    "Do not allow inherited scores from simpler rounds to establish V5.0 completion.",
     "Preserve approved Hugging Face models, llama.cpp CUDA inference, PostgreSQL/pgvector, and user data.",
     "Maintain visible browser testing (headless=False) and automatic git commit/push for verified fixes."
   ],

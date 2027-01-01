@@ -1,7 +1,8 @@
-"""Persistent V4.9 Autonomous Quality Evaluation Controller & Completion Gate."""
+"""Persistent V5.0 Adaptive User Simulation, Semantic Evaluator, and Completion Gate."""
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -52,10 +53,12 @@ def check_health(app_url: str = "http://127.0.0.1:8000", approved_models: list[s
 
 
 def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Hard completion gate: blocks GOAL_COMPLETE while any mandatory quality criterion is unmet."""
+    """Strict V5.0 completion gate: blocks GOAL_COMPLETE while any capability or quality gate is unmet."""
     state = state or load_state()
     spec = spec or load_spec()
     gates = spec["acceptance_gates"]
+    required_caps = spec.get("required_capabilities", [])
+    verified_caps = set(state.get("verified_capabilities", []))
     reasons: list[str] = []
 
     if state.get("failure_queue"):
@@ -68,6 +71,9 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
         reasons.append(
             f"insufficient_unseen_rounds:{state.get('consecutive_unseen_rounds', 0)}<{gates['min_consecutive_unseen_rounds']}"
         )
+    for cap in required_caps:
+        if cap not in verified_caps:
+            reasons.append(f"missing_capability:{cap}")
 
     metrics = state.get("metrics", {})
     for key, target in gates.items():
@@ -80,86 +86,82 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
     return {"allowed": not reasons, "reasons": reasons}
 
 
-def set_effort(page, effort_label: str) -> None:
-    stop_map = {"Instant": 0, "Low": 1, "Medium": 2, "High": 3, "Extra High": 4}
-    page.locator("#model-pill").first.click()
-    page.wait_for_timeout(200)
-    if effort_label == "Auto":
-        top_row = page.locator("#ms-top-row").first
-        if top_row.count() and top_row.is_visible():
-            top_row.click()
-            page.wait_for_timeout(150)
-        auto_btn = page.locator("button[data-mode='auto']").first
-        if auto_btn.count() and auto_btn.is_visible():
-            auto_btn.click()
-    elif effort_label in stop_map:
-        slider = page.locator("#ms-slider")
-        if slider.count():
-            slider.fill(str(stop_map[effort_label]))
-            slider.dispatch_event("input")
-            slider.dispatch_event("change")
-    page.keyboard.press("Escape")
-    page.wait_for_timeout(150)
+def generate_adaptive_followup(
+    persona: str,
+    objective: str,
+    last_response: str,
+    turn_index: int,
+    constraints: list[str] | None = None,
+) -> str:
+    """Dynamically generate the next realistic user follow-up based on the actual assistant response."""
+    resp = (last_response or "").strip()
+    low = resp.casefold()
+    constraints = constraints or []
+    constraint_tail = f" Remember to {constraints[0]}." if constraints else ""
+
+    # If the assistant asked for clarification, supply realistic missing context
+    if "?" in resp[-250:] and any(w in low for w in ("error", "log", "clarify", "which", "what type", "share", "specify")):
+        if persona == "troubleshooter":
+            return (
+                "The logs show `sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 10 reached` "
+                "under moderate traffic, and memory stays flat. Why is that happening and how do I fix it safely?"
+            )
+        return (
+            "It's a Python FastAPI service with PostgreSQL on Ubuntu 24.04 handling ~300 req/s. "
+            "Please give a concrete recommendation with trade-offs." + constraint_tail
+        )
+
+    if persona == "software_engineer":
+        if turn_index == 1:
+            if "def " in resp or "async def " in resp or "```" in resp:
+                return (
+                    "Review your code above for concurrency, replay-attack, and input-validation edge cases, "
+                    "and give the updated complete implementation while preserving the public function/endpoint contract."
+                )
+            return "Good overview. Now write the complete runnable Python implementation with proper error handling and type hints."
+        if turn_index == 2:
+            return "Add a concise pytest unit test covering both the happy path and an invalid-signature/error case, without changing the production code."
+        return "Summarize the key failure modes and how your tests verify them in 3 bullet points."
+
+    if persona == "business_owner":
+        if turn_index == 1:
+            return (
+                "Why did you recommend that option over the alternative? Explain its biggest operational disadvantage "
+                "if our customer volume triples in 6 months." + constraint_tail
+            )
+        if turn_index == 2:
+            return (
+                "Revise this into a crisp executive brief (under 140 words) for our co-founders, "
+                "keeping all concrete numbers and adding a 3-step rollout plan." + constraint_tail
+            )
+        return "Looks solid. Give a 1-sentence final go/no-go checklist."
+
+    if persona == "troubleshooter":
+        if turn_index == 1:
+            return (
+                "Wait—we already increased `pool_size` from 5 to 10 last week and it still timed out after an hour. "
+                "What else could be leaking connections, and how do we verify it in production?"
+            )
+        return "Give a safe, zero-downtime mitigation and rollback plan in 4 concise steps."
+
+    if persona == "researcher_analyst":
+        if turn_index == 1:
+            return "Compare that with its closest direct competitor in a concise table, focusing on verified metrics and recent strategy." + constraint_tail
+        return "What are the two biggest risks or uncertainties in that comparison? Keep it brief."
+
+    if persona == "tamil_professional":
+        if turn_index == 1:
+            return "இதை இன்னும் சுருக்கமாகவும் மரியாதையாகவும் 2 வாக்கியங்களில் மாற்றி எழுதுங்கள்."
+        return "நன்றி. இதே செய்தியை ஆங்கிலத்திலும் 2 வாக்கியங்களில் கொடுங்கள்."
+
+    # Generic adaptive follow-up
+    if turn_index == 1:
+        return "Can you challenge your own recommendation—what is the main trade-off or edge case where this approach fails?" + constraint_tail
+    return "Summarize the final actionable takeaway in 3 concise bullet points."
 
 
-def submit_and_wait(page, prompt: str, timeout_s: int = 180) -> dict[str, Any]:
-    stop_loc = page.locator("#stop, button[aria-label='Stop generating']").first
-    if stop_loc.is_visible():
-        stop_loc.click()
-        page.wait_for_timeout(500)
-    before_count = page.locator(".message.assistant").count()
-    box = page.locator("#prompt, textarea[placeholder*='Ask']").first
-    box.wait_for(state="visible", timeout=10000)
-    box.click()
-    box.fill(prompt)
-    box.dispatch_event("input")
-    send_btn = page.locator("#send:not([disabled]), button[aria-label='Send message']:not([disabled])").first
-    send_btn.wait_for(state="visible", timeout=15000)
-    t0 = time.perf_counter()
-    send_btn.click()
-
-    deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        if page.locator(".message.assistant").count() > before_count and page.locator(".message.user").count() > 0:
-            last_u = page.locator(".message.user").last.inner_text().strip()
-            if prompt[:20].casefold() in last_u.casefold():
-                break
-        page.wait_for_timeout(200)
-
-    timed_out = True
-    while time.perf_counter() < deadline:
-        stop_vis = page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() > 0
-        last_msg = page.locator(".message.assistant").last
-        thinking = last_msg.locator(".thinking-panel[data-state='preparing'], .thinking-panel[data-state='loading'], .thinking-panel[data-state='searching']").count() > 0
-        retry_btn = last_msg.locator("button[aria-label='Retry this response']:visible").count() > 0
-        text = (last_msg.locator(".message-text").inner_text() if last_msg.locator(".message-text").count() else "").strip()
-        if not stop_vis and not thinking and (text or retry_btn):
-            page.wait_for_timeout(350)
-            if page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() == 0:
-                timed_out = False
-                break
-        page.wait_for_timeout(300)
-
-    if timed_out and stop_loc.is_visible():
-        stop_loc.click()
-        page.wait_for_timeout(600)
-
-    latency_ms = round((time.perf_counter() - t0) * 1000)
-    last_msg = page.locator(".message.assistant").last
-    text = (last_msg.locator(".message-text").inner_text() if last_msg.locator(".message-text").count() else "").strip()
-    code_text = (last_msg.locator(".message-text pre code").first.inner_text() if last_msg.locator(".message-text pre code").count() else "").strip()
-    return {
-        "text": text,
-        "code_text": code_text,
-        "code_blocks": last_msg.locator(".message-text pre").count(),
-        "tables": last_msg.locator(".message-text table").count(),
-        "li_count": last_msg.locator(".message-text li").count(),
-        "failed_retry": last_msg.locator("button[aria-label='Retry this response']:visible").count() > 0,
-        "latency_ms": latency_ms,
-    }
-
-
-def evaluate_turn(turn_spec: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
+def evaluate_semantic(turn_spec: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate completeness, factual accuracy, code validity, and constraints—not just keywords."""
     text = obs["text"]
     issues: list[str] = []
     critical: list[str] = []
@@ -168,6 +170,29 @@ def evaluate_turn(turn_spec: dict[str, Any], obs: dict[str, Any]) -> dict[str, A
     if obs["failed_retry"] or not text:
         critical.append("generation_failed_or_empty")
         return {"passed": False, "score": 0, "critical": critical, "issues": issues}
+
+    if any(err in text for err in ("No compatible model could start", "The answer didn’t match the requested format", "Local resources are unavailable")):
+        critical.append("system_error_rendered")
+        return {"passed": False, "score": 0, "critical": critical, "issues": issues}
+
+    # Check for truncation or leftover template placeholders
+    if len(text) < 25 and not turn_spec.get("allow_short"):
+        issues.append("suspiciously_short")
+        score -= 20
+    if re.search(r"\[insert\s+[^\]]+\]", text, re.I) and not turn_spec.get("allow_template"):
+        issues.append("leftover_placeholder")
+        score -= 10
+    if re.search(r"\b(?:as an ai language model|i cannot browse the internet)\b", text, re.I):
+        issues.append("generic_ai_disclaimer")
+        score -= 10
+
+    # Validate Python syntax for any Python code blocks rendered
+    for py_code in obs.get("python_blocks", []):
+        if py_code.strip() and not py_code.strip().startswith("#"):
+            try:
+                ast.parse(py_code)
+            except SyntaxError as exc:
+                critical.append(f"python_syntax_error:{exc.msg}")
 
     checks = turn_spec.get("checks", {})
     if checks.get("no_code") and obs["code_blocks"] > 0:
@@ -220,7 +245,146 @@ def evaluate_turn(turn_spec: dict[str, Any], obs: dict[str, Any]) -> dict[str, A
     return {"passed": not critical and score >= 80, "score": max(0, score), "critical": critical, "issues": issues}
 
 
-def run_queue(scenarios_path: Path) -> None:
+def set_effort(page, effort_label: str) -> None:
+    stop_map = {"Instant": 0, "Low": 1, "Medium": 2, "High": 3, "Extra High": 4}
+    page.locator("#model-pill").first.click()
+    page.wait_for_timeout(200)
+    if effort_label == "Auto":
+        top_row = page.locator("#ms-top-row").first
+        if top_row.count() and top_row.is_visible():
+            top_row.click()
+            page.wait_for_timeout(150)
+        auto_btn = page.locator("button[data-mode='auto']").first
+        if auto_btn.count() and auto_btn.is_visible():
+            auto_btn.click()
+    elif effort_label in stop_map:
+        slider = page.locator("#ms-slider")
+        if slider.count():
+            slider.fill(str(stop_map[effort_label]))
+            slider.dispatch_event("input")
+            slider.dispatch_event("change")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(150)
+
+
+def submit_and_wait(page, prompt: str, timeout_s: int = 180) -> dict[str, Any]:
+    stop_loc = page.locator("#stop, button[aria-label='Stop generating']").first
+    if stop_loc.is_visible():
+        stop_loc.click()
+        page.wait_for_timeout(500)
+    before_count = page.locator(".message.assistant").count()
+    box = page.locator("textarea[placeholder*='Ask'], #prompt").first
+    box.wait_for(state="visible", timeout=10000)
+    box.click()
+    box.fill(prompt)
+    box.dispatch_event("input")
+    send_btn = page.locator("#send:not([disabled]), button[aria-label='Send message']:not([disabled])").first
+    send_btn.wait_for(state="visible", timeout=15000)
+    t0 = time.perf_counter()
+    send_btn.click()
+
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        if page.locator(".message.assistant").count() > before_count and page.locator(".message.user").count() > 0:
+            last_u = page.locator(".message.user").last.inner_text().strip()
+            if prompt[:20].casefold() in last_u.casefold():
+                break
+        page.wait_for_timeout(200)
+
+    timed_out = True
+    while time.perf_counter() < deadline:
+        stop_vis = page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() > 0
+        last_msg = page.locator(".message.assistant").last
+        thinking = last_msg.locator(".thinking-panel[data-state='preparing'], .thinking-panel[data-state='loading'], .thinking-panel[data-state='searching']").count() > 0
+        retry_btn = last_msg.locator("button[aria-label='Retry this response']:visible").count() > 0
+        text = (last_msg.locator(".message-text").inner_text() if last_msg.locator(".message-text").count() else "").strip()
+        if not stop_vis and not thinking and (text or retry_btn):
+            page.wait_for_timeout(350)
+            if page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() == 0:
+                timed_out = False
+                break
+        page.wait_for_timeout(300)
+
+    if timed_out and stop_loc.is_visible():
+        stop_loc.click()
+        page.wait_for_timeout(600)
+
+    latency_ms = round((time.perf_counter() - t0) * 1000)
+    last_msg = page.locator(".message.assistant").last
+    text = (last_msg.locator(".message-text").inner_text() if last_msg.locator(".message-text").count() else "").strip()
+    code_text = (last_msg.locator(".message-text pre code").first.inner_text() if last_msg.locator(".message-text pre code").count() else "").strip()
+    py_blocks = [
+        el.inner_text()
+        for el in last_msg.locator(".message-text pre code.language-python").all()
+    ]
+    return {
+        "text": text,
+        "code_text": code_text,
+        "python_blocks": py_blocks,
+        "code_blocks": last_msg.locator(".message-text pre").count(),
+        "tables": last_msg.locator(".message-text table").count(),
+        "li_count": last_msg.locator(".message-text li").count(),
+        "failed_retry": last_msg.locator("button[aria-label='Retry this response']:visible").count() > 0,
+        "latency_ms": latency_ms,
+    }
+
+
+DEFAULT_PERSONAS = [
+    {
+        "id": "V5-P1-software-engineer",
+        "persona": "software_engineer",
+        "effort": "High",
+        "turns_max": 3,
+        "objective": "Build and harden an async FastAPI webhook receiver with HMAC-SHA256 verification and idempotency.",
+        "initial_prompt": "Design and implement an async FastAPI POST `/webhooks/stripe` endpoint that verifies an HMAC-SHA256 `X-Signature` header using `hmac.compare_digest` and rejects duplicate `event_id` payloads.",
+        "constraints": [],
+        "capabilities": ["adaptive_multiturn_conversations", "advanced_software_engineering"],
+    },
+    {
+        "id": "V5-P2-business-owner",
+        "persona": "business_owner",
+        "effort": "Medium",
+        "turns_max": 3,
+        "objective": "Decide pricing and infrastructure strategy for a B2B SaaS launch with strict constraints.",
+        "initial_prompt": "We have 4 engineers, $15k/month infra budget, and 12 enterprise pilot customers. Should we offer self-hosted Docker deployments or single-tenant cloud VPCs first? Give a short comparison table and a clear recommendation. No code.",
+        "constraints": ["do not include any code examples"],
+        "capabilities": ["adaptive_multiturn_conversations", "complex_professional_deliverables", "requirement_preservation_revisions"],
+    },
+    {
+        "id": "V5-P3-troubleshooter",
+        "persona": "troubleshooter",
+        "effort": "Auto",
+        "turns_max": 3,
+        "objective": "Diagnose an ambiguous database connection timeout and establish a zero-downtime mitigation.",
+        "initial_prompt": "our production python api keeps timing out after 20 minutes under load, any idea why?",
+        "constraints": [],
+        "capabilities": ["adaptive_multiturn_conversations", "ambiguous_intent_handling"],
+    },
+    {
+        "id": "V5-P4-researcher-live",
+        "persona": "researcher_analyst",
+        "effort": "Auto",
+        "turns_max": 3,
+        "objective": "Research live financial status of Snowflake and compare with Datadog without code.",
+        "initial_prompt": "What is Snowflake's (SNOW) current stock price and latest news? Keep it brief, no code.",
+        "constraints": ["do not include any code examples"],
+        "stock_entity": "SNOW",
+        "capabilities": ["adaptive_multiturn_conversations", "independent_factual_verification", "requirement_preservation_revisions"],
+    },
+    {
+        "id": "V5-P5-tamil-professional",
+        "persona": "tamil_professional",
+        "effort": "Auto",
+        "turns_max": 3,
+        "objective": "Draft and refine a polite Tamil client update, then produce an English equivalent.",
+        "initial_prompt": "ஒரு வாடிக்கையாளருக்கு சர்வர் பராமரிப்பு காரணமாக இன்று இரவு 11 மணிக்கு 15 நிமிடம் சேவை நிறுத்தப்படும் என்பதை தமிழில் மரியாதையாக எழுதுங்கள்.",
+        "constraints": [],
+        "capabilities": ["adaptive_multiturn_conversations", "semantic_response_evaluation"],
+    },
+]
+
+
+def run_adaptive_sessions(sessions: list[dict[str, Any]] | None = None, continuous: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
     spec = load_spec()
@@ -229,11 +393,11 @@ def run_queue(scenarios_path: Path) -> None:
     if not health["ok"]:
         raise RuntimeError(f"Health check failed: {health}")
 
-    scenarios = json.loads(scenarios_path.read_text(encoding="utf-8"))
-    done = set(state.get("completed_ids", []))
-    pending = [s for s in scenarios if s["id"] not in done]
+    queue = list(sessions or DEFAULT_PERSONAS)
+    done = {s["id"] for s in state.get("adaptive_sessions", [])}
+    pending = [s for s in queue if s["id"] not in done]
     if not pending:
-        print("All scenarios in queue already completed.")
+        print("All queued adaptive persona sessions already completed.")
         return
 
     with sync_playwright() as p:
@@ -243,7 +407,6 @@ def run_queue(scenarios_path: Path) -> None:
         page.bring_to_front()
         page.wait_for_timeout(600)
 
-        round_passed = True
         for sc in pending:
             new_chat = page.locator("button:has-text('New chat'), [aria-label='New chat']").first
             if new_chat.count():
@@ -254,54 +417,76 @@ def run_queue(scenarios_path: Path) -> None:
 
             effort = sc.get("effort", "Auto")
             set_effort(page, effort)
-            sc_turns = []
-            sc_passed = True
-            for idx, turn in enumerate(sc["turns"], 1):
-                obs = submit_and_wait(page, turn["prompt"], timeout_s=sc.get("timeout_s", 180))
-                ev = evaluate_turn(turn, obs)
+            prompt = sc["initial_prompt"]
+            transcript = []
+            session_passed = True
+
+            for t_idx in range(1, int(sc.get("turns_max", 3)) + 1):
+                obs = submit_and_wait(page, prompt, timeout_s=180)
+                checks: dict[str, Any] = {}
+                if "no code" in " ".join(sc.get("constraints", [])).casefold():
+                    checks["no_code"] = True
+                if t_idx == 1 and sc.get("stock_entity"):
+                    checks["stock_entity"] = sc["stock_entity"]
+                ev = evaluate_semantic({"checks": checks}, obs)
                 if not ev["passed"]:
-                    sc_passed = False
-                    round_passed = False
+                    session_passed = False
                     state["failure_queue"].append({
                         "scenario_id": sc["id"],
-                        "turn": idx,
-                        "category": sc["category"],
-                        "prompt": turn["prompt"],
+                        "turn": t_idx,
+                        "category": sc["persona"],
+                        "prompt": prompt,
                         "critical": ev["critical"],
                         "issues": ev["issues"],
                         "score": ev["score"],
-                        "response_preview": obs["text"][:600],
+                        "response_preview": obs["text"][:800],
                     })
-                sc_turns.append({
-                    "turn": idx,
+                transcript.append({
+                    "turn": t_idx,
+                    "prompt": prompt,
+                    "response": obs["text"][:2000],
+                    "latency_ms": obs["latency_ms"],
                     "score": ev["score"],
                     "passed": ev["passed"],
-                    "latency_ms": obs["latency_ms"],
                     "critical": ev["critical"],
                     "issues": ev["issues"],
                 })
-                print(f"[{sc['id']} T{idx}] ({sc['category']} | {effort}) score={ev['score']} passed={ev['passed']} {obs['latency_ms']}ms crit={ev['critical']} issues={ev['issues']}", flush=True)
+                print(f"[{sc['id']} T{t_idx}] ({sc['persona']} | {effort}) score={ev['score']} passed={ev['passed']} {obs['latency_ms']}ms crit={ev['critical']} issues={ev['issues']}", flush=True)
+                if t_idx < int(sc.get("turns_max", 3)):
+                    prompt = generate_adaptive_followup(
+                        sc["persona"], sc["objective"], obs["text"], t_idx, sc.get("constraints")
+                    )
 
             if effort != "Auto":
                 set_effort(page, "Auto")
-            state["results"].append({"id": sc["id"], "category": sc["category"], "effort": effort, "passed": sc_passed, "turns": sc_turns})
-            state["completed_ids"].append(sc["id"])
+            state.setdefault("adaptive_sessions", []).append({
+                "id": sc["id"],
+                "persona": sc["persona"],
+                "effort": effort,
+                "passed": session_passed,
+                "transcript": transcript,
+            })
+            if session_passed:
+                for cap in sc.get("capabilities", []):
+                    if cap not in state.setdefault("verified_capabilities", []):
+                        state["verified_capabilities"].append(cap)
             save_state(state)
+            if not continuous and not session_passed:
+                print(f"Stopping after failure in {sc['id']} for root-cause diagnosis.")
+                break
 
-        state["consecutive_unseen_rounds"] = (state.get("consecutive_unseen_rounds", 0) + 1) if round_passed else 0
-        save_state(state)
         browser.close()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run", help="Run scenarios JSON in visible Chromium")
-    parser.add_argument("--gate", action="store_true", help="Check completion gate")
+    parser.add_argument("--continuous", action="store_true", help="Run adaptive persona user simulation in visible Chromium")
+    parser.add_argument("--gate", action="store_true", help="Check V5.0 completion gate")
     parser.add_argument("--status", action="store_true", help="Check server health & approved models")
     args = parser.parse_args()
     if args.status:
         print(json.dumps(check_health(load_spec()["app_url"], load_spec()["approved_models"]), indent=2))
     elif args.gate:
         print(json.dumps(check_completion_gate(), indent=2))
-    elif args.run:
-        run_queue(Path(args.run))
+    elif args.continuous:
+        run_adaptive_sessions(continuous=True)
