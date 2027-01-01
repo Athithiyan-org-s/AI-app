@@ -129,7 +129,8 @@ _DETAILED_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCISE_RE = re.compile(
-    r"\b(?:briefly|short|concise|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number)\b",
+    r"\b(?:brief|briefly|short|concise|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number|surukkamaga|simple\s+ah)\b"
+    r"|(?:சுருக்கமாக)",
     re.IGNORECASE,
 )
 _FOLLOWUP_RE = re.compile(
@@ -390,6 +391,8 @@ def classify_request(
             r.max_tokens = multi_floor
             if r.reasoning_effort == "fast":
                 r.reasoning_effort = "standard"
+        if constraints.get("concise") and not constraints.get("sectioned"):
+            r.max_tokens = min(r.max_tokens, 800 if constraints.get("target_language") == "Tamil" else 640)
         if (needs_debug and len(text) > 600 or len(subtasks) >= 3 and needs_math) and not r.is_pure_arithmetic:
             r.model_role = "ministral-reasoning"
             r.reasoning_effort = "deep"

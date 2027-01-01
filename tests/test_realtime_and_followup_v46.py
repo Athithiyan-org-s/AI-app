@@ -107,6 +107,8 @@ def test_fetch_market_quote_and_weather_mocked(monkeypatch, tmp_path):
     assert qt["symbol"] == "NVDA"
     assert qt["price"] == 142.5
     assert qt["currency"] == "USD"
+    assert "Current/Latest Price: 142.5 USD" in qt["summary"]
+    assert "Previous Close: 140.0 USD" in qt["summary"]
     assert "finance.yahoo.com/quote/NVDA" in qt["url"]
 
     wt = eng.fetch_weather_and_time("Tokyo", include_weather=True, include_time=True)

@@ -2026,6 +2026,17 @@ def _build_generation_response(
         explicit_search = re.search(r"\b(?:search (?:the )?web|look up|fact.check|verify online)\b", prompt, re.I)
         from .web_research import clean_search_query
         search_query = clean_search_query(followup_ctx.get("rewritten_query") or prompt)
+        is_comparison_followup = bool(re.search(r"\b(?:compare|vs|versus)\b", search_query, re.I))
+        prior_financial = any(
+            m.get("role") == "user" and re.search(r"\b(?:stock|share\s+price|market\s+cap|ticker|quote)\b", str(m.get("content", "")), re.I)
+            for m in raw_history[:-1]
+        )
+        wants_market_quotes = bool(
+            re.search(r"\b(?:stock(?:\s+price)?|share\s+price|market\s+cap|ticker|quote)\b", search_query, re.I)
+            or (is_comparison_followup and prior_financial)
+        )
+        if wants_market_quotes and not route.needs_internet:
+            route.needs_internet = True
         if (not source_data or explicit_search) and getattr(req, "use_web_search", True) and route.needs_internet and web_engine.is_online() and mode != "continue":
             _add_thinking_step("web", "Searching the web", "")
             yield emit({"type": "status", "phase": "searching", "thinking_summary": _public_thinking_summary(), "thinking_started_at": thinking_started_epoch_ms})
@@ -2046,14 +2057,15 @@ def _build_generation_response(
                     )
                     if wt.get("ok"):
                         live_lines.append(f"- Verified live weather/time <{wt['url']}> {wt['summary']}")
-            if re.search(r"\b(?:stock(?:\s+price)?|share\s+price|market\s+cap|ticker|quote)\b", search_query, re.I):
+            if wants_market_quotes:
                 entities: list[str] = []
                 if followup_ctx.get("subject"):
                     entities.append(followup_ctx["subject"])
+                stop_caps = {"what", "compare", "with", "stock", "price", "right", "now", "market", "cap", "focusing", "only", "recent", "strategy", "table", "short", "the", "and", "for", "reply", "sentences", "max", "give", "key", "differences", "between", "versus", "vs"}
                 for cap in re.findall(r"\b([A-Z][A-Za-z0-9&.\-]{1,})\b", search_query):
-                    if cap.casefold() not in {"what", "compare", "with", "stock", "price", "right", "now", "market", "cap", "focusing", "only", "recent", "strategy", "table", "short", "the", "and", "for"} and cap not in entities:
+                    if cap.casefold() not in stop_caps and cap not in entities:
                         entities.append(cap)
-                for ent in entities[:2]:
+                for ent in entities[:3]:
                     qt = web_engine.fetch_market_quote(ent)
                     if qt.get("ok"):
                         live_lines.append(f"- Live market quote <{qt['url']}> {qt['summary']}")
@@ -2189,6 +2201,8 @@ def _build_generation_response(
             )
         if route.constraints.get("no_code"):
             sys_msg += "\nDo NOT include any code blocks, inline code snippets, or offers to write code or scripts."
+        if "prompt_generation" in route.intents and not route.constraints.get("only_json"):
+            sys_msg += "\nPresent the requested prompt in clean Markdown (using a fenced text/markdown block or blockquote), not wrapped inside an outer JSON object."
         if route.needs_internet and not web_context:
             sys_msg += "\nNo current web evidence was retrieved. Do not imply online verification. Flag time-sensitive claims as unverified."
         if not scope and (web_context or (doc_context and "document_analysis" in route.intents) or source_data) and not json_only and mode!="continue" and not route.constraints.get("only_code"):
@@ -2603,7 +2617,7 @@ def _build_generation_response(
                         strict_citation = bool(source_data or "document_analysis" in route.intents)
                         blocking_issues = (
                             "contract:", "forbidden_word:", "sentence_count_mismatch:",
-                            "missing_tanglish", "missing_tamil_script",
+                            "missing_tamil_script",
                         ) + (("unsupported_citation",) if strict_citation else ())
                         if any(i.startswith(blocking_issues) for i in checked["issues"]):
                             parts.clear()

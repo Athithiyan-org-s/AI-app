@@ -309,15 +309,15 @@ class WebResearchEngine:
             from datetime import datetime, timezone
             ts_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ts else ""
             quote_url = f"https://finance.yahoo.com/quote/{symbol}"
-            summary = f"{name} ({symbol}, {exchange}): {price} {currency}"
+            summary = f"{name} ({symbol}, {exchange}) | Current/Latest Price: {price} {currency}"
             if prev:
                 diff = price - prev
                 pct = (diff / prev) * 100.0
-                summary += f" ({diff:+.2f}, {pct:+.2f}% vs previous close {prev})"
+                summary += f" | Previous Close: {prev} {currency} | Change: {diff:+.2f} ({pct:+.2f}%)"
             if market_state:
-                summary += f" | Market state: {market_state}"
+                summary += f" | Market State: {market_state}"
             if ts_str:
-                summary += f" | Quote time: {ts_str}"
+                summary += f" | Quote Time: {ts_str}"
             out = {
                 "ok": True,
                 "symbol": symbol,

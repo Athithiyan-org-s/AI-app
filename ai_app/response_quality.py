@@ -42,7 +42,8 @@ def language_signal(language, text):
     return bool(re.search(
         r"\b(?:idhu|ithu|oru|naama|namma|neenga|unga|irukku|iruku|pannum|pannunga|aagum|"
         r"madhiri|maari|nu|la|dhaan|thaan|enna|eppadi|romba|sollalaam|vanakkam|"
-        r"na|adhu|indha|intha|athu|apdi|mudiyum|venum|pannalaam|ungal?ukku|irukkum|panra|pannudhu|kathukittu|kathukkum|seyyum|moolama|padikka|theriyum|kudutha|panni|dhan|aana|irundhu|irunthu|epdi|pola|athula|namakku)\b", text, re.I))
+        r"na|adhu|indha|intha|athu|apdi|mudiyum|venum|pannalaam|ungal?ukku|irukkum|panra|pannudhu|kathukittu|kathukkum|seyyum|moolama|padikka|theriyum|kudutha|panni|dhan|aana|irundhu|irunthu|epdi|pola|athula|namakku|"
+        r"appo|ippo|panna|vechu|varum|kidaikkum|kooda|matrum|illa|sollanumna|theriyuma|puriyudha|velai|seiyum|kudukkum|edukkum|anuppum|vaangum|panrathu)\b", text, re.I))
 
 
 def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
@@ -212,7 +213,7 @@ def build_system_prompt(
 
     # Explicit user constraints
     if c.get("only_json"):
-        task_notes.append("STRICT OUTPUT CONSTRAINT: Output ONLY valid JSON. Do not include markdown fences, labels, or prose. Apply modifications in order. Merge compatible quantities, preserve units, omit deleted entries and use unique keys.")
+        task_notes.append("STRICT OUTPUT CONSTRAINT: Output ONLY valid JSON. Do not include markdown fences, labels, or prose. Apply modifications in order. Merge compatible quantities, preserve units, omit deleted entries and use unique keys. Use accurate factual values; never substitute the current date or year for historical facts.")
     elif c.get("only_code"):
         lang = c.get("code_language") or "the requested language"
         task_notes.append(f"STRICT OUTPUT CONSTRAINT: Output ONLY {lang} code inside a single fenced code block (or raw code). Do not include explanations, extra test-runner commentary, or prose.")

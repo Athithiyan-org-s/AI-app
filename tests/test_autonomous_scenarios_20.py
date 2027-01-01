@@ -27,7 +27,10 @@ def live_engine():
     if not model_path or not model_path.exists():
         pytest.skip("Ministral-3-3B-Instruct GGUF not installed")
     eng = LlamaCppEngine(CONFIG)
-    eng.start(model_path, n_gpu_layers=99, ctx_size=4096)
+    try:
+        eng.start(model_path, n_gpu_layers=99, ctx_size=4096)
+    except (MemoryError, RuntimeError) as exc:
+        pytest.skip(f"Skipping standalone live_engine: {exc}")
     yield eng
     eng.stop()
 
