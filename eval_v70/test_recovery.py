@@ -178,3 +178,19 @@ def test_scalar_context_and_csv_boundaries():
     assert csv_export(intent,request+"Item,Units\nPen,3,1") is None
     assert csv_export(intent,request+"Item,Units\nPen,3\n\nFile: b.csv\nName,Count") is None
     assert csv_export(intent,"Summarize this CSV:\na,b\n1,2") is None
+
+
+def test_csv_export_literal_round_trip(tmp_path):
+    from openpyxl import load_workbook
+    from ai_app.artifact_engine import build_xlsx
+    from ai_app.artifact_pipeline import csv_export
+    from ai_app.artifact_intent import ArtifactIntent
+    intent = ArtifactIntent("create", "xlsx", "data.xlsx", "Data")
+    spec = csv_export(intent, "Create an Excel spreadsheet from this CSV.\n\nFile: stock.csv\n"
+                      "**ID**,Units,Note\n0003,4,=2+3\n123456789012345678,2,**Pen**")
+    path = tmp_path / "data.xlsx"
+    build_xlsx(spec, path)
+    sheet = load_workbook(path).active
+    assert list(sheet.values) == [("**ID**", "Units", "Note"), ("0003", 4, "=2+3"),
+                                  ("123456789012345678", 2, "**Pen**")]
+    assert sheet["C2"].data_type == "s"

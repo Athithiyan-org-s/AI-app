@@ -500,7 +500,7 @@ def csv_export(intent, prompt):
                     for i in range(0,len(rows),5)]
     else:
         sections = [{"heading":"Records", "table":{"headers":headers,"rows":rows}}]
-    return {"title":title,"sections":sections}
+    return {"title":title,"sections":sections,"literal_table":True}
 
 
 def iter_artifact_pipeline(

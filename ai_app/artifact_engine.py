@@ -857,14 +857,21 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
         ws = wb.active if s_idx == 0 else wb.create_sheet()
         ws.title = str(sh.get("name") or f"Sheet{s_idx + 1}")[:31]
         ws.freeze_panes = "A2"
-        headers = [strip_markdown_syntax(str(h)) for h in (sh.get("headers") or ["Item", "Value"])]
+        headers = sh.get("headers") or ["Item", "Value"]
+        if not spec.get("literal_table"):
+            headers = [strip_markdown_syntax(str(h)) for h in headers]
         rows = sh.get("rows") or []
         all_rows = [headers] + rows
         widths = [12] * len(headers)
         for r_idx, row in enumerate(all_rows, 1):
             for c_idx, val in enumerate(row[:len(headers)], 1):
                 cell = ws.cell(r_idx, c_idx)
-                if isinstance(val, str) and val.startswith("="):
+                if spec.get("literal_table") and isinstance(val,str) and (
+                        r_idx==1 or not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?",val)
+                        or len(val)>15):
+                    cell.value = val
+                    cell.data_type = "s"
+                elif isinstance(val, str) and val.startswith("="):
                     cell.value = val
                     cell.data_type = "s"
                 elif isinstance(val, (int, float)):
@@ -890,7 +897,7 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
             for r_i in range(2, len(all_rows) + 1)
             for c_i in range(1, len(headers) + 1)
         )
-        if not has_any_formula and len(rows) >= 2:
+        if not spec.get("literal_table") and not has_any_formula and len(rows) >= 2:
             last_data_row = len(all_rows)
             first_col_val = str(ws.cell(last_data_row, 1).value or "").strip().lower()
             target_row = last_data_row if first_col_val in ("total", "totals", "sum", "grand total") else last_data_row + 1
