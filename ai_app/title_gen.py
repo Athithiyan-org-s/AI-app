@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from .database import Chat, DatabaseManager
+from .database import Chat, DatabaseManager, Message
 from .model_policy import ACTIVE_FILES
 from .response_quality import strip_thinking_tags
 
@@ -239,10 +239,12 @@ class TitleGenerationQueue:
             engine.workload.release()
         return None
 
-    def _process(self, chat_id, prompt, reply):
+    def _process(self, chat_id, prompt, reply, restoring=False):
         with self.db.session() as session:
             row = session.query(Chat.title, Chat.title_state).filter_by(id=chat_id).first()
         if not row or row.title_state not in ("open","generic","draft"):
+            return
+        if restoring and row.title_state not in ("open","draft"):
             return
         if is_greeting_only(prompt) or _GENERIC.fullmatch(prompt.strip()):
             if row.title_state != "open":
@@ -256,7 +258,7 @@ class TitleGenerationQueue:
             if not title:
                 fallback = topic_fallback(prompt)
                 if not reply:
-                    title, state = fallback, "draft"
+                    title, state = fallback, "generic" if restoring else "draft"
                 else:
                     title = (None if fallback == "Private Conversation" else self._suggest(prompt,reply)) or fallback
                     if title == "New chat":
@@ -267,7 +269,28 @@ class TitleGenerationQueue:
             session.query(Chat).filter_by(id=chat_id, title=row.title, title_state=row.title_state).update(
                 {Chat.title:title, Chat.title_state:state}, synchronize_session=False)
 
+    def _restore_titles(self):
+        """Recover only unfinished title jobs, never reissue a chat or start a model."""
+        from sqlalchemy import func
+        with self.db.session() as session:
+            first_ids = (session.query(func.min(Message.id).label("first_id"))
+                .join(Chat, Chat.id==Message.chat_id)
+                .filter(Chat.classification=="user", Chat.title_state.in_(("open","draft")),
+                        Message.role=="user", Message.branch_id=="main")
+                .group_by(Message.chat_id).subquery())
+            rows = (session.query(Message.chat_id, func.substr(Message.content,1,600))
+                .join(first_ids, Message.id==first_ids.c.first_id)
+                .order_by(Message.id.desc()).limit(64).all())
+        for chat_id, prompt in rows:
+            if self._stop.is_set():
+                break
+            self._process(chat_id, prompt.partition("\n\nFile: ")[0], "", restoring=True)
+
     def _run(self):
+        try:
+            self._restore_titles()
+        except Exception as exc:
+            log.warning("Title reconciliation unavailable (%s)",type(exc).__name__)
         while not self._stop.is_set():
             try:
                 item = self._q.get(timeout=.25)

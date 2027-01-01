@@ -110,3 +110,22 @@ def test_manual_rename_during_model_suggestion(tmp_path):
     with db.session() as sess:
         assert sess.get(Chat,"a").title == "My overview"
     db.close()
+
+
+
+def test_restore_queued_title_without_inference(tmp_path):
+    from ai_app.database import Chat, Message, DatabaseManager
+    db = DatabaseManager(tmp_path/"restart.sqlite")
+    with db.session() as session:
+        for cid,state in (("new","open"),("named","manual")):
+            session.add(Chat(id=cid,title="New chat",title_state=state))
+            session.flush()
+            session.add(Message(chat_id=cid,role="user",content="What is 51 + 301?"))
+    engine = MagicMock()
+    TitleGenerationQueue(db,engine)._restore_titles()
+    with db.session() as session:
+        assert session.get(Chat,"new").title == "Simple Addition"
+        assert session.get(Chat,"named").title == "New chat"
+        assert session.query(Message).count()==2
+    engine.complete_sync.assert_not_called()
+    db.close()

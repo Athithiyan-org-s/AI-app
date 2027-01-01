@@ -2228,6 +2228,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
   closeFloatingMenus();
   closeRespMenus();
   const list = chat.messages || [];
+  if (list.length && state.chats.find(c=>c.id === chat.id)?.title_pending) _pollAutoTitle(chat.id);
   const {liveAnswer, liveUser, liveText} = options;
   const reuse = liveAnswer?.article.isConnected && liveUser?.article.isConnected &&
     list.length === messages.querySelectorAll("article.message").length &&

@@ -89,7 +89,8 @@ def main():
     if os.getenv("V8_BORROW"):
         idle = attach_idle(api)
     api.db.init_schema()
-    api.title_queue.start()
+    if os.getenv("V8_TITLES") != "interrupted":
+        api.title_queue.start()
     server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=18048,
                                          lifespan="off", log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
@@ -193,7 +194,23 @@ def main():
                     assert page.title().startswith(title), title
                     print(label, ascii(page.inner_text("#conv-title")), ascii(page.title()),
                           ascii(page.locator("main").inner_text()[-350:]),flush=True)
-                if os.getenv("V8_TITLES")=="languages":
+                if os.getenv("V8_TITLES")=="interrupted":
+                    click("new-chat")
+                    page.fill("#message","What is 663 + 294?")
+                    click("send")
+                    page.get_by_text("957",exact=True).wait_for()
+                    shot("pending-title")
+                elif os.getenv("V8_TITLES")=="reconcile":
+                    page.keyboard.press("Control+k")
+                    page.fill("#search-modal-input","663")
+                    page.wait_for_timeout(800)
+                    page.keyboard.press("Enter")
+                    page.wait_for_timeout(700)
+                    shot("reconciled-title")
+                    assert page.inner_text("#conv-title")=="Simple Addition"
+                    assert page.get_by_text("957",exact=True).count()==1
+                    print("Restored title, one saved answer",flush=True)
+                elif os.getenv("V8_TITLES")=="languages":
                     for label,question,result in [
                         ("tamil","91 + 53 \u0b8e\u0bb5\u0bcd\u0bb5\u0bb3\u0bb5\u0bc1?","144"),
                         ("tanglish","125 - 39 evlo?","86"),
