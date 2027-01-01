@@ -1704,6 +1704,18 @@ def _build_generation_response(
         if getattr(req, "temporary", False) and (route.needs_image_gen or route.needs_dev_agent):
             yield emit({"type": "error", "message": "Temporary chats support text conversation only."})
             return
+        if (mode!="continue" and not (source_data or scope or image_paths or json_only)
+                and not getattr(req,"use_web_search",True) and not route.constraints.get("instruction_artifact")
+                and re.search(r"(?i)\b(?:look up|search the web|browse|verify online|cite the official|live quote)\b", prompt)):
+            reply = ("Web search is off in temporary chats. I can check a source you paste here, or you can use a regular chat with web search enabled."
+                     if getattr(req,"temporary",False) else
+                     "Web search is disabled. Enable it or paste the source so I can verify the answer.")
+            if engine.cancelled(req_id):
+                raise InterruptedError
+            saved = _save_final(reply,"local-capability",{"finish_reason":"stop"})
+            yield emit({"type":"delta","text":reply})
+            yield emit({"type":"done",**saved})
+            return
         if media_action in ("code_capability","document_capability","image_capability","mesh","clarify",
                             "generate","edit","download","regenerate"):
             reply = {
@@ -2319,7 +2331,7 @@ def _build_generation_response(
         failure_event = None
         retry_count = 0
         exact = mode != "continue" and not json_only and any(route.constraints.get(key) for key in (
-            "instruction_artifact","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
+            "assert_count","instruction_artifact","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
         validate_before_display = bool(json_only or source_data or exact)
@@ -2331,7 +2343,8 @@ def _build_generation_response(
         try:
             # Streaming helper that emits live deltas while filtering <think> tags
             parts: list[str] = []
-            guard = DraftGuard("\n".join(draft_evidence)) if route.constraints.get("professional") else None
+            guard = DraftGuard("\n".join(draft_evidence), writing=bool(
+                route.constraints.get("deliverable") and not route.constraints.get("plain_output"))) if route.constraints.get("professional") else None
             language = route.constraints.get("target_language")
             check_opening = (language in ("Tamil", "Tanglish") and not guard and not continue_base
                              and not defer_display and not route.constraints.get("only_code")

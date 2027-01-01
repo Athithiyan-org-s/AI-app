@@ -207,3 +207,51 @@ def profile_intro(facts):
     if "Interests" in facts:
         parts.append("I'm interested in "+facts["Interests"]+".")
     return " ".join(parts)
+
+
+# Structured schedule changes have two distinct time roles. Translate only
+# unambiguous slots. Retain numbers and meridiems rather than guessing AM/PM.
+DAYS = (
+    ("திங்கட்கிழமை","Thingatkizhamai"), ("செவ்வாய்க்கிழமை","Sevvaikizhamai"),
+    ("புதன்கிழமை","Budhankizhamai"), ("வியாழக்கிழமை","Viyaazhakizhamai"),
+    ("வெள்ளிக்கிழமை","Vellikizhamai"), ("சனிக்கிழமை","Sanikizhamai"),
+    ("ஞாயிற்றுக்கிழமை","Nyaayitrukizhamai"),
+)
+
+
+def schedule_notice(text, languages):
+    if not languages or not re.search(r"(?i)\b(?:notice|announcement|reminder|notify|inform|message)\b",text):
+        return None
+    if re.search(r"(?i)\b(?:location|venue|cancel|bring|link|also mention|include|except|because|only if|room|date|deadline)\b",text):
+        return None
+    clock = r"((?:[01]?\d|2[0-3])(?::[0-5]\d)?(?:\s*(?:am|pm))?)"
+    day_names = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+    event = re.search(r"(?i)\b("+"|".join(day_names)+r")(?:['’]s)?\s+(?:(\w+)\s+)?(class|lesson|meeting|workshop|training|session|practice|exam|rehearsal)\s+",text)
+    if not event or len(re.findall(r"(?i)\b(?:"+"|".join(day_names)+r")\b",text))!=1:
+        return None
+    tail=text[event.end():]
+    start=re.match(r"(?i)(?:starts?|begins?|will start|will begin|is|is now) at "+clock+r" (?:instead of|rather than|not) "+clock+r"(?=[.!?,]|$)",tail)
+    moved=re.match(r"(?i)(?:moves?|has moved|is moving|moved|is rescheduled) from "+clock+" to "+clock+r"(?=[.!?,]|$)",tail)
+    if not (start or moved):
+        return None
+    new,old = start.groups() if start else moved.groups()[::-1]
+    if old==new or bool(re.search("[ap]m",new,re.I))!=bool(re.search("[ap]m",old,re.I)):
+        return None
+    subjects={"music":"இசை","art":"ஓவிய","dance":"நடன","math":"கணித","science":"அறிவியல்","yoga":"யோகா","english":"ஆங்கில"}
+    activities={"class":"வகுப்பு","lesson":"பாடம்","meeting":"கூட்டம்","workshop":"பயிலரங்கம்","training":"பயிற்சி",
+                "session":"அமர்வு","practice":"பயிற்சி","exam":"தேர்வு","rehearsal":"ஒத்திகை"}
+    day, subject, kind = event.groups()
+    if subject and subject.lower() not in subjects:
+        return None
+    extra = tail[(start or moved).end():].strip(". !")
+    if extra and not re.match(r"(?i)^(?:then |also |give |translate |in |provide |write |no english|and (?:in|give))",extra):
+        return None
+    ta,latin = DAYS[day_names.index(day.title())]
+    title = " ".join(filter(None,(subject,kind)))
+    translated = " ".join(filter(None,(subjects.get((subject or "").lower(),subject),activities[kind.lower()])))
+    notices={
+        "Tamil":f"வணக்கம்! {ta} நடைபெறும் {translated} {old} மணிக்குப் பதிலாக {new} மணிக்குத் தொடங்கும்.",
+        "Tanglish":f"Vanakkam! {latin} nadakkura {title} {old} manikku illa, {new} manikku aarambikkum.",
+        "English":f"Hello! The {title} on {day.title()} will start at {new} instead of {old}.",
+    }
+    return "\n\n".join(f"**{lang}**\n\n{notices[lang]}" for lang in languages)

@@ -16,7 +16,7 @@ from .router import extract_constraints, classify_request
 from . import model_policy as policy
 from .task_planner import section_scope
 from .response_quality import counted_prose, word_count
-from .section_support import (mask_nested, language_list, language_variant, LIST, heading, profile,
+from .section_support import (mask_nested, language_list, language_variant, schedule_notice, LIST, heading, profile,
                               personal_request, relevance, limitation, profile_intro)
 
 HEADER = re.compile(r"(?m)^[ \t]{0,3}(\d{1,2})[.)][ \t]+([^\n]+)")
@@ -284,6 +284,12 @@ def run_sections(plan, engine, route, request_id, resources="", stats=None, exec
             if not chosen or re.search(r"(?i)\b(?:all|details|information|about me|profile)\b",objective):
                 chosen = list(task.facts)
             answer = "\n".join(f"- **{k}:** {task.facts[k]}" for k in chosen)
+        if languages and not (task.change or json_mode or source or answer) and not any(
+                constraints.get(k) for k in ("exact_words","exact_paragraphs","only_code","required_headings","require_table","forbidden_words")):
+            formatted = schedule_notice(objective,languages)
+            if formatted and constraints.get("sentence_count",2)==2:
+                answer = formatted
+                constraints.pop("sentence_count",None)  # two sentences per language
         if answer and not json_mode and contract_errors(answer,constraints):
             answer = None
         if not answer:

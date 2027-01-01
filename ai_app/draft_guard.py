@@ -27,12 +27,26 @@ def professional_draft(prompt, constraints):
         prompt, re.I)))
 
 
+def delivery_balances(evidence):
+    """Keep derived counts scoped to the supplied noun and quantity relationship."""
+    balances = {}
+    for match in re.finditer(
+        r"\b(?:received|delivered|shipped|fulfilled|supplied)\s+(?:only\s+)?(\d{1,9})\s+"
+        r"(?:out\s+)?of\s+(?:the\s+)?(\d{1,9})\s+(?:ordered\s+)?([a-z]+s)\b", evidence, re.I):
+        done, total = map(int, match.group(1, 2))
+        if done <= total:
+            balances.setdefault(match[3].casefold(), set()).add(total-done)
+    return {unit:next(iter(counts)) for unit,counts in balances.items() if len(counts)==1}
+
+
 class DraftGuard:
     """Check complete sentences before sending or checkpointing any part of a claim."""
-    def __init__(self, evidence):
+    def __init__(self, evidence, *, writing=False):
+        self.first_line = writing
         self.evidence = " ".join(evidence.casefold().split())
         self.words = set(re.findall(r"[a-z]+",self.evidence))
         self.facts = {self.key(m[0]) for pattern in (_NUMBER, _DATE) for m in pattern.finditer(evidence)}
+        self.balances = delivery_balances(evidence)
         self.pending = ""
         self.seen = set()
 
@@ -41,6 +55,10 @@ class DraftGuard:
         return re.sub(r"[\s,]", "", value.casefold()).replace("percent", "%")
 
     def clean(self, sentence):
+        if self.first_line and sentence.strip():
+            self.first_line = False
+            if re.fullmatch(r"`{3}(?:md|markdown|text|txt|plaintext)?", sentence.strip(), re.I):
+                return "```writing"
         line = " ".join(sentence.casefold().split())
         if not line or line in ("```", "```writing", "~~~", "~~~writing"):
             return sentence
@@ -53,6 +71,12 @@ class DraftGuard:
                 return "[Add a verified achievement or qualification here.]"
         def replace(match):
             value = match[0]
+            if value.isdigit() and self.balances:
+                unit = re.match(r"[*_]*\s+[*_]*([a-z]+)\b", sentence[match.end():], re.I)
+                if unit and re.search(r"\b(?:missing|remaining|outstanding)[*_]*\s+[*_]*$", sentence[:match.start()], re.I):
+                    balance = self.balances.get(unit[1].casefold())
+                    if balance is not None:
+                        return str(balance)
             if self.key(value) in self.facts:
                 return value
             if _DATE.fullmatch(value) or re.fullmatch(r"(?:19|20)\d\d", value):
@@ -62,7 +86,8 @@ class DraftGuard:
             if value.isdigit() and match.start() == 0 and sentence[len(value):].startswith((". ", ") ")):
                 return value
             return "[verified figure]"
-        return _NUMBER.sub(replace, _DATE.sub(replace, sentence))
+        guarded = _NUMBER.sub(replace, _DATE.sub(replace, sentence))
+        return re.sub(r"(?i)\b((?:mon|tues|wednes|thurs|fri|satur|sun)day),?\s*\[date\]", r"\1", guarded)
 
     def feed(self, delta, final=False):
         self.pending += delta

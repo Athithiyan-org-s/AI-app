@@ -42,3 +42,52 @@ def test_outer_prompt_takes_precedence_over_embedded_code():
     route=classify_request("Consolidate the failures into one Codex implementation prompt to fix the Python worker.")
     assert "prompt_generation" in route.intents
     assert "contract:instructions_only" in contract_errors("def run(): pass",route.constraints)
+
+
+def test_schedule_slot_order():
+    from ai_app.section_support import schedule_notice
+    text = "Send a notice: Friday practice moves from 15:30 to 16:00. In Tamil and Tanglish."
+    notice = schedule_notice(text, ["Tamil","Tanglish"])
+    assert "வெள்ளிக்கிழமை" in notice and "Vellikizhamai" in notice
+    assert notice.count("15:30")==notice.count("16:00")==2
+    assert notice.endswith("16:00 manikku aarambikkum.")
+    assert schedule_notice(text+" Include venue details.",["Tamil","Tanglish"]) is None
+
+
+def test_email_data_is_not_a_professional_draft():
+    from ai_app.router import classify_request
+    from ai_app.response_quality import adapt_delivery
+    query = "Write a Python function to sort email addresses. Include two assert statements."
+    route=classify_request(query)
+    adapt_delivery(route,query,[])
+    assert not route.constraints.get("professional")
+    assert "contract:missing_python_assertions" in contract_errors("assert True",route.constraints)
+    assert not contract_errors("assert f([])==[]\nassert f(['b','a'])==['a','b']",route.constraints)
+
+
+def test_code_only_keeps_separate_assertions():
+    from ai_app.response_quality import postprocess_response
+    constraints = dict(only_code=True, assert_count=2, code_language="python")
+    raw = "```python\ndef double(n):\n    return n*2\n```\nExamples\n```py\nassert double(2)==4\nassert double(0)==0\n```"
+    result = postprocess_response("Code only", raw, constraints=constraints)
+    assert result.count("```")==2 and "def double" in result
+    assert not contract_errors(result,constraints)
+
+def test_derived_facts_are_scoped_to_unit_and_relationship():
+    from ai_app.draft_guard import DraftGuard
+    guard = DraftGuard("Received 19 of 25 cartons.")
+    assert guard.clean("Please deliver the remaining 6 cartons.") == "Please deliver the remaining 6 cartons."
+    assert guard.clean("The remaining **6 cartons** by Monday, [date].") == "The remaining **6 cartons** by Monday."
+    assert guard.clean("The missing 9 cartons.") == "The missing 6 cartons."
+    assert "[verified figure]" in guard.clean("We paid 6 dollars.")
+
+def test_brief_as_adjective_does_not_force_exact_visual_exclusions():
+    from ai_app.router import classify_request
+    assert not classify_request("Write a brief email to a vendor, no threats.").constraints.get("visual_exclusions")
+
+
+def test_draft_stream_uses_editor_and_removes_unverified_calendar_suffix():
+    from ai_app.draft_guard import DraftGuard
+    guard = DraftGuard("Delivery by Friday.", writing=True)
+    assert guard.feed("```mark") == ""
+    assert guard.feed("down\nBy Friday, March 12.\n```",final=True) == "```writing\nBy Friday.\n```"

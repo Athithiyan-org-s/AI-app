@@ -111,9 +111,11 @@ def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
         and not re.search(r"\x60{3}|~{3}|\b(?:no|without|avoid|don't|do not|skip)\b.{0,40}\b(?:code|examples?|implement\w*)\b|\b(?:conceptual|theory|questions?|explanation|hints?) only\b|ask\b.*\bfirst\b", text)
     ):
         c["example_first"] = True
-    if professional_draft(prompt, c) or (revision and any(
+    software = any(intent in route.intents for intent in ("code_generation","code_debugging","code_review","prompt_generation")) or bool(
+        re.search(r"(?i)\b(?:python|javascript|typescript|sql)\s+(?:function|script|code|query|method|program)\b",prompt))
+    if not software and (professional_draft(prompt, c) or (revision and any(
         professional_draft(m["content"], {}) for m in history[-8:] if m["role"] == "user"
-    )):
+    ))):
         c["professional"] = True
     if c.get("deliverable") and not c.get("concise"):
         route.max_tokens = max(route.max_tokens, 1536)
@@ -156,6 +158,8 @@ def build_system_prompt(
         task_notes.append("Resolve references against the latest relevant exchange. Preserve unchanged requirements. Continue from the last completed step without repeating it.")
     if "max_words" in c:
         task_notes.append(f"Use at most {c['max_words']} words.")
+    if c.get("assert_count"):
+        task_notes.append(f"Include at least {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
     if c.get("bullet_count"):
         task_notes.append("Use exactly "+str(c["bullet_count"])+" short Markdown bullets. No sub-bullets or separate headings.")
     if c.get("release_safety"):
@@ -179,6 +183,10 @@ def build_system_prompt(
     if c.get("plain_language"):
         task_notes.append("Use everyday words in the requested language. Avoid jargon, acronyms and technical terminology. Explain the idea through a familiar example.")
     if c.get("professional"):
+        from .draft_guard import delivery_balances
+        for unit, amount in delivery_balances(prompt).items():
+            task_notes.append(f"Confirmed remaining quantity: {amount} {unit}. Retain delivery deadlines exactly. Do not substitute dispatch for delivery.")
+        task_notes.append("Use the requested draft directly, without invented extensions, invented project details, or optional contact placeholders.")
         task_notes.append("Use only facts the user supplied for this draft. Never invent employers, roles, experience, qualifications, achievements, dates, financial amounts or performance figures. Prior generated examples are not evidence. Omit optional unknowns. Use a clear bracketed field for a missing essential fact or ask one focused question if it determines the entire draft.")
     if c.get("deliverable") or "prompt_generation" in intent_list:
         if not c.get("plain_output") and not (c.get("only_code") or c.get("only_json")):
@@ -597,6 +605,15 @@ def contract_errors(text, c):
             errors.append(f"contract:{key}={c[key]}")
     if "max_words" in c and word_count(text)>c["max_words"]:
         errors.append("contract:maximum_word_count")
+    if c.get("assert_count"):
+        snippets = [b for lang,b in _CODE_BLOCK_RE.findall(text) if lang.lower() in ("python","py","")]
+        try:
+            tree = ast.parse("\n".join(snippets) if snippets else text)
+            count = sum(isinstance(node,ast.Assert) for node in ast.walk(tree))
+            if count<c["assert_count"]:
+                errors.append("contract:missing_python_assertions")
+        except (SyntaxError,ValueError,RecursionError):
+            errors.append("contract:invalid_python")
     if c.get("only_code"):
         blocks = _CODE_BLOCK_RE.findall(text)
         requested=c.get("code_language","").lower()
@@ -879,6 +896,11 @@ def postprocess_response(
                         break
             if chosen is None:
                 chosen = blocks[0]
+            if c.get("assert_count") and target_lang in ("", "python", "py"):
+                pieces = dict.fromkeys(body.strip("\n") for language, body in blocks
+                                       if language.lower() in ("python", "py", "") and body.strip())
+                if pieces:
+                    chosen = ("python", "\n\n".join(pieces))
             lang_label = chosen[0] or target_lang or "python"
             return f"```{lang_label}\n{chosen[1].strip()}\n```"
 
@@ -897,6 +919,11 @@ def postprocess_response(
     # Remove dangling empty trailing heading (e.g., "### Example" with no body)
     out = _TRAILING_HEADING_RE.sub("", out).rstrip()
 
+    if c.get("instruction_artifact"):
+        # Normalize the outer envelope, leaving content and nested examples alone.
+        wrapped = re.fullmatch(r"(?is)\s*\x60{3}(?:markdown|md|text|plaintext|writing)\s*\n(.*?)\n\x60{3}\s*",out)
+        if wrapped and chr(96)*3 not in wrapped[1]:
+            out = re.sub(r"(?i)^writing\s*\n","",wrapped[1].strip(),count=1)
     if c.get("deliverable") and not c.get("plain_output") and not c.get("only_json") and not c.get("only_code"):
         out = re.sub(r"(?im)^\s*Edit\s*Copy\s*Download\s*\.md\s*DOCX\s*PDF\s*$", "", out).strip()
         # A drafted message can end in a question. Keep standalone clarifications in chat.

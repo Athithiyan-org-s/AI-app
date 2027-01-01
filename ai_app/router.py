@@ -186,10 +186,14 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         constraints[{"word":"exact_words","paragraph":"exact_paragraphs","sentence":"sentence_count"}[count[2].rstrip("s")]] = n
     if re.search(r"\b(?:rollback|backup|restore|disaster recovery)\b",low) and re.search(r"\b(?:release|go.live|launch|deploy|migration|schema|go or no.go|recovery target)\b",low):
         constraints["release_safety"]={"prospective":bool(re.search(r"\b(?:goes live|planned|proposed|scheduled|tomorrow|tonight)\b",low)), "supplied":re.findall(r"\b\d+(?:\.\d+)?\s*(?:%|minutes?\b|hours?\b|seconds?\b)",low)}
+    assertions=re.search(r"\b(?:include|add|give|provide|with|show)\s+(?:at least )?(an?|one|two|three|four|five|\d{1,2})\s+(?:python )?assert(?:ion)?s?\b",low)
+    if assertions and re.search(r"\b(?:python|pytest)\b",low):
+        count=assertions[1]
+        constraints["assert_count"]=int(count) if count.isdigit() else word_to_num.get(count,1)
     size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
     if size and not re.search(r"\b(?:up to|at most|no more than|maximum|approximately)\s+(?:a )?$",low[:size.start()]):
         constraints.setdefault("exact_words",int(size[1]))
-    if re.search(r"\b(?:prompt|brief|description|illustration|render|poster|visual)\b",low):
+    if re.search(r"\b(?:visual|illustration|render|poster|image prompt|art direction|photograph|logo design|concept art|design brief|depicting)\b",low):
         exclusions = re.findall(r"\bno ([a-z]+(?: [a-z]+)?)(?=[”\".,;!]| and no |$)",low)
         if exclusions and not re.search(r"\b(?:explain|summari[sz]e|review|translate)\b",low):
             constraints["visual_exclusions"] = list(dict.fromkeys("no "+x for x in exclusions))
@@ -349,6 +353,7 @@ def classify_request(
         r"^(?:give (?:me )?(?:another |an )?example|more examples?|simplify|now explain|innum|athai|adha|அடுத்து|மேலும்|next|continue|update|revise|refine|improve it|make this|expand|shorten|rewrite|translate|same|go on|what about)\b|\b(?:that answer|the previous|the above|make it)\b", low))
 
     if needs_prompt_gen:
+        constraints.pop("assert_count",None)
         constraints.pop("release_safety",None)
         constraints.pop("bullet_count",None)
         constraints["instruction_artifact"]=True
