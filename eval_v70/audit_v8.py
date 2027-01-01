@@ -1,4 +1,4 @@
-"""Headed product audit with isolated data and no model launch capability."""
+"""Headed product audit with isolated data and opt-in exclusive GPU validation."""
 import os
 import threading
 import time
@@ -84,7 +84,31 @@ def main(private_pg=None):
         raise RuntimeError("Requires isolated local audit configuration")
     root.mkdir(parents=True, exist_ok=True)
     from ai_app import api
-    if api.CONFIG.llama_server_exe() is not None:
+    exclusive = os.getenv("V8_EXCLUSIVE") == "1"
+    if exclusive:
+        import psutil
+        def idle():
+            for proc in psutil.process_iter(["name"]):
+                try:
+                    if proc.name() == "llama-server.exe" and proc.ppid() != os.getpid():
+                        return False
+                    if proc.name() in ("python.exe", "pythonw.exe"):
+                        cmd = " ".join(proc.cmdline()).lower()
+                        if "eval_v70" in cmd and "runner" in cmd:
+                            return False
+                except psutil.NoSuchProcess:
+                    continue
+            return True
+        if not idle() or os.getenv("V8_BORROW"):
+            raise RuntimeError("GPU unavailable")
+        api.CONFIG.bin_root = Path(r"E:\ThinkFrame-AI\Binaries")
+        suggest = api.title_queue._suggest
+        def observed(*args):
+            result = suggest(*args)
+            print("Title suggestion", ascii(result), flush=True)
+            return result
+        api.title_queue._suggest = observed
+    elif api.CONFIG.llama_server_exe() is not None:
         raise RuntimeError("Concurrent inference disabled during the audit")
     if os.getenv("V8_BORROW"):
         idle = attach_idle(api)
@@ -155,17 +179,25 @@ def main(private_pg=None):
                 print("PASS PostgreSQL chat title and response",flush=True)
                 browser.close()
                 return
-            if os.getenv("V8_BORROW"):
+            if exclusive or os.getenv("V8_BORROW"):
                 for i, question in enumerate([
                     "Explain why a steel spoon feels colder than a wooden spoon in the same room. Use two short sentences.",
                     "Now explain that to a seven-year-old in one sentence.",
                     "Draft a short email asking a museum curator for permission to photograph an exhibit for class.",
                     "Write a Python function that groups a list of words by their first letter. Skip empty strings.",
+                    "In one sentence, why does bread dough rise?",
                 ]):
                     if not idle():
                         break
                     if i!=1:
                         click("new-chat")
+                    click("model-pill")
+                    slider = page.locator("#ms-slider")
+                    slider.press("Home")
+                    for _ in range(((0, 0, 2, 3, 4) if exclusive else (2, 2, 3, 4, 4))[i]):
+                        slider.press("ArrowRight")
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(350)
                     page.fill("#message",question)
                     start=time.monotonic()
                     if not idle():
@@ -176,6 +208,18 @@ def main(private_pg=None):
                     page.wait_for_timeout(1700)
                     shot(f"live-{i}-done")
                     print(i,round(time.monotonic()-start,1),ascii(page.locator("main").inner_text()[-950:]),flush=True)
+                browser.close()
+                return
+            if os.getenv("V8_FAILURE"):
+                click("new-chat")
+                page.fill("#message", "Explain heat transfer in cold weather.")
+                click("send")
+                page.locator(".response-failure").wait_for(timeout=45000)
+                shot("single-failure")
+                text = page.locator("main").inner_text()
+                print(ascii(text[-450:]), flush=True)
+                assert "Local resources are unavailable" not in text
+                assert text.count("Retry response") == 1
                 browser.close()
                 return
             if os.getenv("V8_MOBILE"):
@@ -473,6 +517,8 @@ def main(private_pg=None):
         api.title_queue.stop()
         server.should_exit = True
         thread.join(3)
+        if exclusive:
+            api.engine.stop()
 
 
 if __name__ == "__main__":

@@ -127,7 +127,7 @@ function describeIncompleteStats(stats) {
     return {
       isIncomplete: true,
       canContinue: true,
-      label: "Reached the generation token limit before finishing. Click Continue response to complete the rest."
+      label: "This answer is incomplete."
     };
   }
   if (stats.cancelled) return {isIncomplete:true, canContinue:true, label:"Response stopped."};
@@ -244,7 +244,7 @@ function sanitizeServerError(message) {
   }
   // Context window exceeded
   if (/context|context length|context window|token limit|too many tokens/i.test(lower)) {
-    return "Context window exceeded. Please start a new chat or shorten your message.";
+    return "This request is too long to process in full.";
   }
   // Timeout
   if (/timeout|timed out|504/i.test(lower)) {
@@ -252,7 +252,7 @@ function sanitizeServerError(message) {
   }
   // GPU memory
   if (/gpu|vram|out of memory|memory exhausted|cuda/i.test(lower)) {
-    return "GPU memory exhausted. Please try again with a shorter message.";
+    return "There is not enough memory to finish this request.";
   }
   // Generic fallback - never expose raw server details
   return "Something went wrong while generating the response.";
@@ -269,7 +269,7 @@ function getFriendlyErrorMessage(error, context = "") {
   if (error.httpStatus === 429 || /busy|concurrent|rate limit/i.test(lower)) return "Server is busy. Please wait and try again.";
   if (Object.hasOwn(modelErrors, code)) return modelErrors[code];
   if (/cancelled|stopped/i.test(code)) return "Generation stopped.";
-  if (code === "token_budget_exhausted") return "Response reached the generation token limit. Click Continue response to finish.";
+  if (code === "token_budget_exhausted") return "The answer is incomplete.";
   if (code === "model_warming_up") return "Model is still warming up. Please try again in a moment.";
   if (code === "model_not_found") return "Model unavailable. Please check Settings → Models.";
   if (context === "retry") return "Couldn't regenerate this response. Try again.";
@@ -2310,7 +2310,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         note.setAttribute("role","status");
         const reason = savedStats?.failure_code;
         note.textContent = message.generation_status === "cancelled" ? "Generation stopped."
-          : reason === "model_initialization_failed" ? "The local model could not start."
+          : reason === "model_initialization_failed" ? "This response could not start. Please try again shortly."
           : reason === "image_failed" ? "Image creation failed. Check available memory and try again."
           : reason === "invalid_json" || reason === "format_mismatch"
           ? "The answer didn’t match the requested format. Try generating it again."
@@ -4195,7 +4195,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       const panelFailLabel = abortedByUser
         ? "Generation stopped."
         : failureCode === "token_budget_exhausted"
-          ? "Token limit reached · partial answer saved."
+          ? "The answer is incomplete."
           : failureCode === "timeout"
             ? "Generation timed out."
             : (failureCode === "auth_failed" || failureCode === "model_not_found")
@@ -4239,7 +4239,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       note.setAttribute("role","status");
       note.textContent = failureCode === "cancelled" ? "Generation stopped."
         : failureCode === "format_mismatch" ? "The response didn’t meet the requested format."
-        : failureCode === "model_initialization_failed" ? "The local model could not start."
+        : failureCode === "model_initialization_failed" ? "This response could not start. Please try again shortly."
         : "The response couldn’t be completed.";
       const retryTurn = makeActionBtn("Retry response","Retry temporary response",()=>{
         if (state.busy || !state.temporaryChat || !answer.article.isConnected || !userEntry?.article.isConnected) return;
@@ -4409,7 +4409,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         : messages.lastElementChild)?.querySelector(".response-failure, .msg-inline-error, .msg-incomplete-note")) {
       state.lastOutcome = "interrupted";
       state.interruptedReason = failureCode;
-      status("",false,failure);
+      status(historyWarning, Boolean(historyWarning));
     } else if (failure && Object.hasOwn(modelErrors, failureCode)) {
       state.lastOutcome = "";
       state.interruptedReason = "";
