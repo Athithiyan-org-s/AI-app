@@ -56,3 +56,14 @@ def test_document_tables_and_presentation_text_are_available(tmp_path):
     deck.slides.add_slide(deck.slide_layouts[1]).shapes.title.text="Delivery rules"
     deck.save(tmp_path/"rules.pptx")
     assert "Slide 1:\nDelivery rules" in extract_text_from_file(tmp_path/"rules.pptx")
+
+def test_ephemeral_images_stay_in_memory():
+    import base64
+    from PIL import Image
+    from ai_app.vision import temporary_images, prepare_image_base64
+    buf=io.BytesIO()
+    Image.new("RGB",(40,20)).save(buf,"PNG")
+    image,=temporary_images([dict(kind="image",base64=base64.b64encode(buf.getvalue()).decode())])
+    assert prepare_image_base64(image)[1] == "40x20"
+    with pytest.raises(ValueError):
+        temporary_images([dict(kind="image",path="local.jpg")])

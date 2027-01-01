@@ -543,7 +543,11 @@ def iter_artifact_pipeline(
                     spec["references"] = list(spec.get("references") or []) + list(spec2["references"])
             else:
                 yield ("status", "Generating content")
-                desired_tok = 1150 if (intent.target_pages and intent.target_pages[0] >= 5) else (950 if effort in ("standard", "deep", "extra_high") else 700)
+                desired_tok = (
+                    550 if intent.format in ("xlsx", "csv", "json")
+                    else (1150 if (intent.target_pages and intent.target_pages[0] >= 5)
+                    else (950 if effort in ("standard", "deep", "extra_high") else 700))
+                )
                 max_tok = max(512, min(desired_tok, ctx_len - 650))
                 messages = (
                     _build_markdown_planner_prompt(intent, parent_spec=parent_spec, uploaded_text=uploaded_text)

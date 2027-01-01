@@ -189,3 +189,11 @@ def test_small_gpu_profile_preserves_reserve(tmp_path):
         policy.admission(spec, resources(3100, 0), 9000)
     with pytest.raises(MemoryError):
         policy.admission(spec, resources(2600, 0), 3200)
+
+def test_projector_cpu_placement_is_bounded(tmp_path):
+    model=policy.manifest(configuration(tmp_path))[policy.INSTANT]
+    settings=policy.admission(model,resources(4350,2660),6200,2048,1060)
+    assert settings["cpu_projector"] and settings["ctx_size"]==2048
+    for ram,commit in [(3000,6000),(4400,2000),(4500,None)]:
+        with pytest.raises(MemoryError):
+            policy.admission(model,resources(ram,2660),commit,2048,1060)

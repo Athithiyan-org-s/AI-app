@@ -11,14 +11,32 @@ from PIL import Image
 from .inference import LlamaCppEngine
 
 
-def prepare_image_base64(image_path: Path, max_dim: int = 1280) -> tuple[str, str]:
+def temporary_images(uploads):
+    """Decode only request-owned image data. Do not accept paths or persist source bytes."""
+    if len(uploads)>4:
+        raise ValueError("Choose up to four images.")
+    images = []
+    for upload in uploads:
+        encoded = upload.get("base64")
+        if upload.get("kind")!="image" or not isinstance(encoded,str) or len(encoded)>14_000_000:
+            raise ValueError("Expected an uploaded image.")
+        raw = base64.b64decode(encoded,validate=True)
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format not in ("JPEG","PNG","WEBP") or image.width*image.height>16_000_000:
+                raise ValueError("Unsupported image size or format.")
+            image.verify()
+        images.append(raw)
+    return images
+
+
+def prepare_image_base64(image_path: Path | bytes, max_dim: int = 1280) -> tuple[str, str]:
     """Validate, resize if oversized, and encode image as base64 data URI."""
-    with Image.open(image_path) as img:
+    with Image.open(io.BytesIO(image_path) if isinstance(image_path,bytes) else image_path) as img:
         img = img.convert("RGB")
         w, h = img.size
         if max(w, h) > max_dim:
             scale = max_dim / float(max(w, h))
-            img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+            img = img.resize((max(1,int(w * scale)), max(1,int(h * scale))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=88)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -27,7 +45,7 @@ def prepare_image_base64(image_path: Path, max_dim: int = 1280) -> tuple[str, st
 
 def analyze_image_with_engine(
     engine: LlamaCppEngine,
-    image_path: Path | list[Path],
+    image_path: Path | list[Path | bytes],
     prompt: str = "Analyze this image in detail. If it shows a UI or error screenshot, extract all error messages and identify the affected component.",
     *, request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -37,7 +55,7 @@ def analyze_image_with_engine(
     content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     dims_list: list[str] = []
     for p in paths[:4]:
-        if not p.exists():
+        if not isinstance(p,bytes) and not p.exists():
             return {"ok": False, "error": f"Image not found: {p}"}
         data_uri, dims = prepare_image_base64(p)
         dims_list.append(dims)
