@@ -41,11 +41,11 @@ MIME_TYPES = {
 
 _DOCUMENT_STYLES: dict[str, dict[str, Any]] = {
     "educational": {
-        "tag": "EDUCATIONAL GUIDE",
-        "primary": "#1E3A8A",
-        "accent": "#2563EB",
-        "tint": "#EFF6FF",
-        "row_alt": "#F8FAFC",
+        "tag": "FOUNDATIONS / GUIDE",
+        "primary": "#0F172A",
+        "accent": "#0F766E",
+        "tint": "#F0FDFA",
+        "row_alt": "#F1F5F9",
         "border": "#CBD5E1",
         "ink": "#1E293B",
         "muted": "#64748B",
@@ -416,8 +416,9 @@ def build_pdf(
     s_cover_title = ParagraphStyle("TFACoverTitle", parent=styles["Title"], fontName=bold_font, fontSize=25, leading=31, textColor=c_primary, spaceAfter=10, alignment=0)
     s_cover_sub = ParagraphStyle("TFACoverSub", parent=styles["Normal"], fontName=base_font, fontSize=12.5, leading=18, textColor=c_muted, spaceAfter=16)
     s_toc_title = ParagraphStyle("TFATocTitle", fontName=bold_font, fontSize=16, leading=21, textColor=c_primary, spaceBefore=4, spaceAfter=10)
-    s_h1 = ParagraphStyle("TFAH1", parent=styles["Heading1"], fontName=bold_font, fontSize=14.5, leading=19, textColor=c_primary, spaceBefore=16 if is_long_guide else 14, spaceAfter=7, keepWithNext=True)
-    s_h2 = ParagraphStyle("TFAH2", parent=styles["Heading2"], fontName=bold_font, fontSize=11.5, leading=15.5, textColor=c_ink, spaceBefore=10, spaceAfter=4, keepWithNext=True)
+    s_h1 = ParagraphStyle("TFAH1", parent=styles["Heading1"], fontName=bold_font, fontSize=15.5, leading=20, textColor=c_primary, spaceBefore=2, spaceAfter=7, keepWithNext=True)
+    s_chapter_tag = ParagraphStyle("TFAChapTag", fontName=bold_font, fontSize=8.5, leading=11, textColor=c_accent, spaceBefore=14 if is_long_guide else 12, spaceAfter=2, keepWithNext=True)
+    s_h2 = ParagraphStyle("TFAH2", parent=styles["Heading2"], fontName=bold_font, fontSize=11.5, leading=15.5, textColor=c_accent, spaceBefore=10, spaceAfter=4, keepWithNext=True)
     s_body = ParagraphStyle("TFABody", parent=styles["Normal"], fontName=base_font, fontSize=body_size, leading=body_lead, textColor=c_ink, spaceAfter=body_after)
     s_bullet = ParagraphStyle("TFABullet", parent=s_body, leftIndent=14, bulletIndent=4, spaceAfter=4)
     s_callout = ParagraphStyle("TFACallout", parent=s_body, fontSize=9.8, leading=14.5, spaceAfter=0)
@@ -545,6 +546,7 @@ def build_pdf(
         for idx, sec in enumerate(sections):
             heading = strip_markdown_syntax(str(sec.get("heading") or f"Section {idx + 1}"))
             h_flow = Paragraph(_rl(heading), s_h1)
+            chap_tag = Paragraph(f"CHAPTER {idx + 1:02d}", s_chapter_tag) if is_long_guide else None
             sec_blocks: list[Any] = []
 
             for p_text in (sec.get("paragraphs") or []):
@@ -586,11 +588,12 @@ def build_pdf(
                 sec_blocks.append(code_tbl)
                 sec_blocks.append(Spacer(1, 6))
 
+            head_pair = [chap_tag, h_flow] if chap_tag is not None else [h_flow]
             if sec_blocks:
-                story.append(KeepTogether([h_flow, sec_blocks[0]]))
+                story.append(KeepTogether(head_pair + [sec_blocks[0]]))
                 story.extend(sec_blocks[1:])
             else:
-                story.append(h_flow)
+                story.append(KeepTogether(head_pair))
 
             for sub in (sec.get("subsections") or []):
                 sub_h = strip_markdown_syntax(str(sub.get("heading") or ""))
