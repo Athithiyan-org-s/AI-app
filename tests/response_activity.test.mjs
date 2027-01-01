@@ -83,7 +83,7 @@ test("reattaching removes stale continuation notice and actions without clearing
 
 test("reply replay isolates ownership and ignores duplicate UTF-8 frames", async () => {
   const start = app.indexOf("async function readStream(");
-  const read = runInNewContext("(" + app.slice(start, app.indexOf("\n}", start)+2) + ")", { TextDecoder });
+  const read = runInNewContext("(" + app.slice(start, app.indexOf("\n}", start)+2) + ")", { TextDecoder, setTimeout, clearTimeout });
   const owner = {chatId:"chat",requestId:"run",targetId:7};
   const stream = values => {
     const raw = new TextEncoder().encode(values.map(event=>JSON.stringify({
@@ -101,4 +101,36 @@ test("reply replay isolates ownership and ignores duplicate UTF-8 frames", async
   assert.equal(text,"தமிழ்");
   await assert.rejects(invoke([{...first,target_message_id:8}],()=>{}),/target changed/);
   await assert.rejects(invoke([{...first,sequence:2}],()=>{}),/Missing response event/);
+});
+
+test("validated sections can resume progress without losing the open disclosure", () => {
+  const p=panel();
+  const [button,body]=p.element.children;
+  const label=button.children[1];
+  const summary=[{title:"Processing multiple questions",detail:"Question 2"}];
+  p.update({phase:"streaming"});
+  p.update({phase:"sections",thinking_summary:summary});
+  assert.equal(p.element.hidden,false);
+  assert.equal(label.textContent,"Processing question 2…");
+  assert.equal(button.disabled,true);
+  p.update({phase:"reasoning",reasoning_active:true,
+    thinking_summary:[...summary,{title:"Reasoning model active"}]});
+  button.click();
+  assert.equal(label.textContent,"Thinking…");
+  p.update({phase:"validating"});
+  assert.equal(body.hidden,false);
+  assert.equal(label.textContent,"Validating results…");
+  p.update({phase:"streaming"});
+  p.complete({measured:true,thoughtDurationS:4});
+  p.update({phase:"recovering"});
+  assert.equal(label.textContent,"Thought for 4 seconds");
+  assert.equal(body.hidden,false);
+});
+
+test("Image generation exposes one genuine waiting phase and finishes on first answer",()=>{
+  const p=panel();
+  p.update({phase:"creating_image"});
+  assert.equal(p.element.dataset.state,"creating_image");
+  p.update({phase:"streaming"});
+  assert.equal(p.element.hidden,true);
 });

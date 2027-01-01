@@ -2,6 +2,16 @@
 (() => {
   const host = window.chrome?.webview;
   if (!host || location.origin !== "http://127.0.0.1:8000") return;
+  // WebView2 browser accelerators are disabled by the native shell.
+  window.addEventListener("keydown",event=>{
+    if (event.ctrlKey && !event.altKey && event.key.toLowerCase()==="r") {
+      event.preventDefault();
+      if (!event.repeat && !attachmentReading) {
+        rememberChatView();
+        location.reload();
+      }
+    }
+  });
   const send = key => host.postMessage("desktop:" + key);
   window.tfaCanReload = () => {
     const clear = () => !state.busy && !state.controller && !attachment && !attachmentReading && !recovery && !activeInlineEditor && !(state.temporaryChat && document.querySelector("article.message")) &&

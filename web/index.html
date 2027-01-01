@@ -6,15 +6,16 @@
   <meta name="description" content="ThinkFrame AI workspace">
   <title>ThinkFrame AI</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <script src="/theme-init.js"></script>
+  <script src="/theme-init.js?v=2"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=55">
+  <link rel="stylesheet" href="/styles.css?v=58">
   <script src="/vendor/katex/katex.min.js" defer></script>
   <script src="/vendor/prism.min.js" defer></script>
-  <script src="/markdown.js?v=13" defer></script>
+  <script src="/snippet-preview.js?v=1" defer></script>
+  <script src="/markdown.js?v=15" defer></script>
   <script src="/widgets.js?v=5" defer></script>
-  <script src="/app.js?v=79" defer></script>
-  <script src="/desktop.js?v=3" defer></script>
+  <script src="/app.js?v=86" defer></script>
+  <script src="/desktop.js?v=4" defer></script>
 </head>
 <body>
   <div class="shell" id="shell">
@@ -216,6 +217,10 @@
       </header>
 
       <section id="transcript" class="transcript" aria-label="Conversation">
+        <div id="chat-restore" role="status" aria-label="Restoring conversation">
+          <span></span><span></span><span></span>
+          <button type="button" id="retry-chat-load">Retry connection</button>
+        </div>
         <div id="welcome" class="welcome">
           <h1 id="greeting">What can I help with?</h1>
         </div>

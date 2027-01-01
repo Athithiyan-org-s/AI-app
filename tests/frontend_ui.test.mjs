@@ -265,7 +265,7 @@ test('KaTeX handles spaced dollar math, INR currency, list continuation math, an
   assert.ok(!container.innerHTML?.includes('equation-fallback') || collectNodes(container, n => String(n.className).includes('equation-fallback')).length === 0);
 });
 
-test('PrismJS tokenizes core programming languages with line gutter and copy support', () => {
+test('PrismJS tokenizes core programming languages with compact source-only copy controls', () => {
   const { sandbox, document } = loadMarkdownSandbox();
   const langs = ['python', 'javascript', 'typescript', 'sql', 'json', 'bash', 'powershell', 'html', 'css', 'java', 'c', 'cpp'];
   for (const lang of langs) {
@@ -284,7 +284,7 @@ test('PrismJS tokenizes core programming languages with line gutter and copy sup
 
   sandbox.renderMarkdown(container, md, txt => copied.push(txt));
   const gutters = collectNodes(container, n => String(n.className).includes('code-gutter'));
-  assert.equal(gutters.length, 1, 'expected line-number gutter for >=3 line code block');
+  assert.equal(gutters.length, 0, 'ordinary snippets have no number gutter');
   const kwTokens = collectNodes(container, n => String(n.className).includes('tok-keyword'));
   assert.ok(kwTokens.length >= 2, 'expected Prism keyword tokens for def/return');
 
@@ -292,7 +292,8 @@ test('PrismJS tokenizes core programming languages with line gutter and copy sup
   assert.ok(copyBtn);
   copyBtn.click();
   assert.equal(copied.length, 1);
-  assert.ok(copied[0].includes('def solve(n: int) -> int:'));
+  assert.equal(copied[0],md.split('\n').slice(1,-1).join('\n'));
+  assert.equal(copyBtn.textContent.trim(), '');
 });
 
 test('ThinkFrame AI branding, design tokens, accessibility controls, and dist secret safety hold', () => {
@@ -325,7 +326,8 @@ test('ThinkFrame AI branding, design tokens, accessibility controls, and dist se
   }
   assert.ok(html.includes('id="artifact-preview"'));
   assert.ok(css.includes('.artifact-card'));
-  assert.ok(appJs.includes('TFM-8B'));
+  assert.ok(!appJs.includes('TFM-8B'));
+  for (const label of ['TFA 1.1 Instant','TFA 1.1 Thinking']) assert.ok(appJs.includes(label));
 
   const webText = ['index.html', 'app.js', 'markdown.js', 'theme-init.js', 'widgets.js']
     .filter(f => fs.existsSync(path.join(root, 'web', f)))
@@ -348,4 +350,28 @@ test('ThinkFrame AI branding, design tokens, accessibility controls, and dist se
       assert.ok(!forbidden.test(distText), `secret marker leaked in dist bundle: ${forbidden}`);
     }
   }
+});
+
+test("a conversation URL gates the welcome view before the application loads",()=>{
+  const theme=fs.readFileSync(path.join(root,"web/theme-init.js"),"utf8");
+  const html=fs.readFileSync(path.join(root,"web/index.html"),"utf8");
+  assert.ok(html.indexOf("theme-init.js")<html.indexOf('id="welcome"'));
+  for(const pathname of ["/","/c/chat-17","/c/chat-17/"]){
+    const document={documentElement:{dataset:{}}};
+    vm.runInNewContext(theme,{document,location:{pathname},history:{},localStorage:{getItem:()=>"dark"}});
+    assert.equal(document.documentElement.dataset.chatBoot,pathname==="/"?undefined:"loading");
+  }
+});
+
+test("rendering source does not invoke the preview",()=>{
+  const {sandbox,document}=loadMarkdownSandbox();
+  let opened=0;
+  sandbox.openSnippet=()=>{opened++;};
+  const box=document.createElement("div");
+  sandbox.renderMarkdown(box,"~~~html\n<script>throw Error()</script>\n~~~");
+  assert.equal(opened,0);
+  assert.equal(collectNodes(box,n=>n.tagName==="SCRIPT").length,0);
+  const button=collectNodes(box,n=>String(n.className).includes("snippet-run"))[0];
+  button.click();
+  assert.equal(opened,1);
 });

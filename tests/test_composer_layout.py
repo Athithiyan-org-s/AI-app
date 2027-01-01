@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("width,height", [(1366, 830), (390, 844), (320, 660), (844, 390)])
 def test_home_composer(width, height):
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page(viewport={"width": width, "height": height})
         page.goto("http://127.0.0.1:8000/")
         page.locator("#welcome-suggestions").wait_for()
@@ -63,7 +63,7 @@ def test_home_composer(width, height):
 
 def test_audit_storage_plugins_and_stream_ownership():
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page()
         page.goto("http://127.0.0.1:8000/")
         page.route("**/api/library", lambda r: r.fulfill(status=403, json={}))
@@ -99,7 +99,7 @@ def test_preference_migration_contract_recovery_and_cold_selection():
     reasoning = "Ministral-3-3B-Reasoning-2512-Q4_K_M.gguf"
     registry = {"models": [instruct, reasoning], "loaded_models": [], "engine_running": False}
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page()
         page.add_init_script("""localStorage.setItem("tf-model-preference-v2",
             JSON.stringify({choice:"instant", previous:"high"}))""")
@@ -152,7 +152,7 @@ def test_effort_pointer_touch_keyboard_and_request(width, height):
                 "model_selection_contract": 1, "efforts": ["auto", *keys],
                 "effort_models": {k: reasoning if i else instruct for i, k in enumerate(keys)}}
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page(viewport={"width": width, "height": height}, has_touch=True)
         page.route("**/api/models", lambda r: r.fulfill(json=registry))
         page.goto("http://127.0.0.1:8000/")
@@ -247,7 +247,7 @@ def test_effort_pointer_touch_keyboard_and_request(width, height):
 @pytest.mark.parametrize("width,height", [(1366, 768), (844, 390), (390, 844), (320, 660)])
 def test_code_and_scroll_ownership(width, height):
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page(viewport={"width": width, "height": height})
         page.goto("http://127.0.0.1:8000/")
         page.locator("#welcome-suggestions").wait_for()
@@ -268,13 +268,13 @@ def test_code_and_scroll_ownership(width, height):
             const boxes = [".code-lang", ".code-copy", ".artifact-export"].map(s =>
                 el.querySelector(s).getBoundingClientRect());
             const r = el.getBoundingClientRect();
-            return el.scrollWidth <= el.clientWidth + 1 && boxes[2].width >= 80 &&
+            return el.scrollWidth <= el.clientWidth + 1 && boxes[2].width >= 24 && boxes[2].width <= 44 &&
                 boxes.every((b,i) => b.width && b.left >= r.left && b.right <= r.right + 1 &&
                     boxes.slice(i+1).every(c => b.right <= c.left || b.bottom <= c.top));
         }""")
         body = page.locator(".code-body").last
         assert body.evaluate("""el => el.scrollWidth > el.clientWidth &&
-            el.scrollHeight <= el.clientHeight + 1 && !!el.querySelector(".code-gutter") &&
+            el.scrollHeight <= el.clientHeight + 1 && !el.querySelector(".code-gutter") &&
             el.querySelector("pre code").textContent.includes("print")""")
         page.locator("#transcript").evaluate("el => el.scrollTop = 110")
         jump = page.locator("#jump")
@@ -286,9 +286,11 @@ def test_code_and_scroll_ownership(width, height):
                 r.bottom <= c.top && Math.abs(r.left + r.right - c.left - c.right) < 3;
         }""")
         body.evaluate("el => el.scrollLeft = 72")
+        anchor = page.locator("#transcript").evaluate("el => el.scrollTop")
+        assert anchor > 0
         page.evaluate("extendExample(100)")
         assert body.evaluate("el => el.scrollLeft") == 72
-        assert page.locator("#transcript").evaluate("el => el.scrollTop") == 110
+        assert page.locator("#transcript").evaluate("el => el.scrollTop") == anchor
         jump.click()
         jump.wait_for(state="hidden")
         assert page.locator("#transcript").evaluate("""el =>
@@ -300,7 +302,7 @@ def test_code_and_scroll_ownership(width, height):
 
 def test_incremental_code_table_and_continuation_replay():
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page(viewport={"width": 1024, "height": 768}, reduced_motion="reduce")
         page.goto("http://127.0.0.1:8000/")
         page.locator("#welcome-suggestions").wait_for()
@@ -308,7 +310,7 @@ def test_incremental_code_table_and_continuation_replay():
             const a = addMessage("assistant", "", {messageId: 17, thinking: true});
             const dot = a.thinking.element;
             a.thinking.update({phase:"loading", text:"Loading model..."});
-            if (dot.textContent || getComputedStyle(dot,"::before").animationName !== "none")
+            if (/Loading model|CUDA/i.test(dot.textContent) || !dot.querySelector(".thinking-dot")?.getClientRects().length)
                 throw Error("Unexpected loading presentation");
             a.thinking.update({phase:"streaming"});
             const fence = String.fromCharCode(96).repeat(3);
@@ -318,7 +320,7 @@ def test_incremental_code_table_and_continuation_replay():
             draw(start);
             const code = a.text.querySelector("code");
             draw(start + append);
-            if (a.text.querySelector("code") !== code || dot.isConnected) throw Error("Rebuilt code");
+            if (a.text.querySelector("code") !== code || (dot.isConnected && !dot.hidden)) throw Error("Rebuilt code");
             a.text.querySelector(".code-copy").click();
             draw(start + append + "\n" + fence + "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |");
             if (!a.text.querySelector("td")) throw Error("Missing table");
@@ -327,10 +329,12 @@ def test_incremental_code_table_and_continuation_replay():
             const selected = state.selected;
             try {
                 state.selected = "example";
+                setChatGenState("example", {requestId:"run", state:"streaming"});
                 window.workspaceFetch = async () => new Response(
                     '{"type":"delta","text":"Original continued"}\n{"type":"reconcile"}\n');
                 await followReply("example", "run", 17);
             } finally {
+                clearChatGenState("example", "run");
                 window.workspaceFetch = original;
                 state.selected = selected;
             }
@@ -349,7 +353,7 @@ def test_incremental_code_table_and_continuation_replay():
 ])
 def test_terminal_stream_ownership(terminal, partial, expected):
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
+        browser = pw.chromium.launch(headless=False)
         page = browser.new_page()
         page.goto("http://127.0.0.1:8000/")
         page.locator("#welcome-suggestions").wait_for()

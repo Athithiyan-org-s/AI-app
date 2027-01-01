@@ -80,7 +80,7 @@ const input = $("message");
 let activeMenu = null;
 let openStatsAnchor = null;
 let lastModalTrigger = null;
-const activeThinkingTimers = new Set();
+
 let toastTimer = 0;
 const deleteDialogState = {
   chat: null,
@@ -687,7 +687,7 @@ function renderHistory() {
       if (cg && (cg.state === "preparing" || cg.state === "generating" || cg.state === "cancelling")) {
         const dot = document.createElement("span");
         dot.className = "chat-activity-dot";
-        dot.title = "Generating response…";
+        dot.title = "Conversation active";
         selectBtn.append(dot);
       }
 
@@ -1284,11 +1284,6 @@ function createStatsWidget(stats) {
   return anchor;
 }
 
-function clearAllThinkingTimers() {
-  for (const id of activeThinkingTimers) clearTimeout(id);
-  activeThinkingTimers.clear();
-}
-
 function createThinkingPanel(initial = null) {
   const element = document.createElement("div");
   element.className = "thinking-panel";
@@ -1332,13 +1327,19 @@ function createThinkingPanel(initial = null) {
     searching: "Searching the web",
     processing_document: "Reading document",
     analyzing_image: "Analyzing image",
-    calculating: "Calculating",
+    calculating: "Checking calculations",
+    sections: "Processing multiple questions",
+    validating: "Validating results",
+    constraints: "Checking requirements",
+    context: "Reviewing context",
+    recovering: "Trying again",
+    queued: "Queued",
     creating_file: "Creating file",
     creating_image: "Creating image"
   };
 
   let phase = initial?.completed ? "completed" : "submitted";
-  const safeTitles = new Set(["Reasoning model active","Searching the web","Reviewing documents"]);
+  const safeTitles = new Set(["Reasoning model active","Searching the web","Reviewing documents","Processing multiple questions","Checking calculations","Checking requirements","Validating results"]);
   let userPinnedState = null;
   let disclosureKey = "";
   function bindRequest(requestId) {
@@ -1355,7 +1356,7 @@ function createThinkingPanel(initial = null) {
     if (!nextSteps.some(s => s?.title === "Reasoning model active")) return;
     const normalized = nextSteps
       .filter(s => safeTitles.has(s?.title) && !/^0 /.test(s.detail || ""))
-      .map(s => ({title:s.title, detail:/^\d{1,3} (web results|document excerpts)$/.test(s.detail) ? s.detail : ""}));
+      .map(s => ({title:s.title, detail:/^(?:\d{1,3} (web results|document excerpts)|Question \d{1,2})$/.test(s.detail) ? s.detail : ""}));
     if (normalized.length === 0) return;
     const same = normalized.length === steps.length &&
       normalized.every((s, i) => s.title === steps[i].title && s.detail === steps[i].detail);
@@ -1410,40 +1411,41 @@ function createThinkingPanel(initial = null) {
   });
 
   function describe(label) {
+    if (labelEl.textContent === label) return;
     labelEl.textContent = label;
     toggle.setAttribute("aria-label", label || "Preparing response");
   }
-  let prolonged = false;
-  const slow = setTimeout(() => {
-    activeThinkingTimers.delete(slow);
-    prolonged = true;
-    if (!labelEl.textContent && !element.hidden) describe("Still waiting for a response…");
-  }, 30000);
-  activeThinkingTimers.add(slow);
-  const stopWait = () => { clearTimeout(slow); activeThinkingTimers.delete(slow); };
+  let section = "";
   const panel = {
     element,
     bindRequest,
     update(event = {}) {
       if (["completed","failed","cancelled"].includes(phase)) return;
+      const next = event.phase;
+      if (!next) return;
+      const question = event.thinking_summary?.find?.(s => s.title === "Processing multiple questions")?.detail;
+      if (/^Question [0-9]{1,2}$/.test(question)) section = question;
       renderSteps(event.thinking_summary);
-      if (["streaming","generating"].includes(event.phase)) {
-        stopWait();
+      if (next === "streaming" || next === "generating") {
+        if (phase === "streaming" && !event.thinking_summary) return;
         phase = element.dataset.state = "streaming";
         element.hidden = !steps.length;
         describe(steps.length ? "Reasoning activity" : "");
         return;
       }
-      if (phase === "streaming") return;
-      phase = element.dataset.state = event.phase || phase;
-      if (phase === "reasoning" && (event.reasoning_active === true || !event.phase)) describe("Thinking…");
-      else if (phase === "reconnecting") describe("Reconnecting…");
-      else if (phase === "validating" && steps.length) describe("Reasoning activity");
-      else if (tools[phase]) describe(tools[phase] + "…");
-      else describe(prolonged ? "Still waiting for a response…" : "");
+      if (phase === "streaming" && !section && !["reconnecting","recovering"].includes(next)) return;
+      phase = element.dataset.state = next;
+      element.hidden = false;
+      const activity = tools[next];
+      if (next === "reasoning" && event.reasoning_active === true) describe("Thinking…");
+      else if (next === "reconnecting") describe("Reconnecting…");
+      else if (next === "loading") describe("Getting ready…");
+      else if (section && next === "sections") describe("Processing " + section.toLowerCase() + "…");
+      else if (next === "validating" && !section && !steps.length) describe("");
+      else if (activity) describe(activity + "…");
+      else describe(section ? "Processing " + section.toLowerCase() + "…" : steps.length ? "Preparing answer…" : "");
     },
     complete(opts = {}) {
-      stopWait();
       if (["failed","cancelled"].includes(phase)) return;
       renderSteps(opts.thinkingSummary);
       phase = element.dataset.state = "completed";
@@ -1453,13 +1455,11 @@ function createThinkingPanel(initial = null) {
       if (userPinnedState !== "open") setExpanded(false);
     },
     fail(_, code) {
-      stopWait();
       if (phase === "completed") return;
       phase = code === "cancelled" ? "cancelled" : "failed";
       element.remove();
     },
     destroy() {
-      stopWait();
       if (phase !== "completed") element.remove();
     }
   };
@@ -1470,7 +1470,7 @@ function createThinkingPanel(initial = null) {
 function syncWelcomeState() {
   const mainEl = document.querySelector(".main");
   const w = $("welcome");
-  if (mainEl && w) mainEl.classList.toggle("is-welcome", !w.hidden);
+  if (mainEl && w) mainEl.classList.toggle("is-welcome", !w.hidden && !getChatIdFromUrl());
 }
 
 function addMessage(role, content, options = {}) {
@@ -2089,7 +2089,6 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
     rafId = requestAnimationFrame(() => {
       rafId = 0;
       if (!answer.article.isConnected || !editGenerating) return;
-      answer.thinking?.update({phase:"streaming"});
       answer.text.classList.add("is-streaming");
       if (window.renderMarkdownIncremental) window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
       else answer.text.textContent = pending;
@@ -2127,12 +2126,15 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
       resp,
       d => {
         if (stoppingEdit) return;
-        if (d.trim()) editGenerating = true;
+        if (d.trim()) {
+          editGenerating = true;
+          answer.thinking?.update({phase:"streaming"});
+        }
         pending += d;
         scheduleRender();
       },
       (_, phase, event) => {
-        if (!stoppingEdit && !editGenerating && phase !== "generating" && phase !== "streaming") answer.thinking?.update({...event, phase});
+        if (!stoppingEdit && phase !== "generating" && phase !== "streaming") answer.thinking?.update({...event, phase});
       },
       value => { editStats = value; },
       () => { pending = ""; delete answer.text._tfBlockCache; },
@@ -2170,13 +2172,64 @@ async function runInlineEditGeneration(messageId, editedContent, sourceVersionId
   }
 }
 
+function renderGeneratedImage(entry, media, latest = false) {
+  if (!media || !/^[a-f0-9]{32}$/.test(media.id) || media.chat_id !== state.selected) return;
+  const existing = entry.article.querySelector(".generated-media");
+  if (existing?.dataset.imageId === media.id) return;
+  existing?.remove();
+  const figure = document.createElement("figure");
+  figure.className = "generated-media";
+  figure.dataset.imageId = media.id;
+  const img = new Image();
+  img.alt = media.alt || "Generated image";
+  img.src = "/api/images/file/" + media.id + ".png";
+  if (media.width && media.height) { img.width = media.width; img.height = media.height; }
+  const view = document.createElement("button");
+  view.type = "button";
+  view.title = "Open full-size image";
+  view.append(img);
+  view.onclick = () => openImageViewer(img.src, img.alt);
+  const bar = document.createElement("figcaption");
+  const action = (icon,label,handler) => bar.append(makeIconActionBtn(icon,label,handler));
+  action(["M12 3v12m-5-5 5 5 5-5","M4 16v5h16v-5"],"Download image",() => {
+    const link = document.createElement("a");
+    link.href = img.src;
+    link.download = "ThinkFrame-" + media.id + ".png";
+    link.click();
+  });
+  if (navigator.clipboard?.write && window.ClipboardItem) action(ICONS.copy,"Copy image",async () => {
+    try {
+      const response = await fetch(img.src);
+      if (!response.ok) throw new Error();
+      await navigator.clipboard.write([new ClipboardItem({"image/png":await response.blob()})]);
+      showToast("Image copied");
+    } catch { showToast("Couldn’t copy the image. Use Download image instead."); }
+  });
+  if (latest) action(ICONS.edit,"Describe an edit",() => {
+    if (!input.value.trim()) {
+      input.value = "Edit this image: ";
+      input.dispatchEvent(new Event("input"));
+    }
+    input.focus();
+  });
+  action(["M5 12h.1M12 12h.1M19 12h.1"],"Image details",() =>
+    showToast(img.naturalWidth + " × " + img.naturalHeight + " · PNG"));
+  img.onerror = () => {
+    figure.replaceChildren(makeActionBtn("Image unavailable · Retry","Reload saved image",()=>{
+      figure.remove();
+      renderGeneratedImage(entry,media,latest);
+    }));
+  };
+  figure.append(view,bar);
+  entry.article.insertBefore(figure,entry.actions);
+}
+
 function showChat(chat, preserveScroll = false, interrupted = false, options = {}) {
   detachRecovery();
   stopPlayback();
   const prevTop = preserveScroll ? transcript.scrollTop : 0;
   closeFloatingMenus();
   closeRespMenus();
-  clearAllThinkingTimers();
   const list = chat.messages || [];
   const {liveAnswer, liveUser, liveText} = options;
   const reuse = liveAnswer?.article.isConnected && liveUser?.article.isConnected &&
@@ -2184,13 +2237,13 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     list.at(-1)?.role === "assistant" && list.at(-2)?.role === "user" &&
     list.at(-1).content === liveText && !list.at(-1).artifacts?.length;
   if (!reuse) messages.replaceChildren();
-  $("welcome").hidden = Boolean(list.length);
+  $("welcome").hidden = Boolean(state.selected || list.length);
   syncWelcomeState();
 
   list.forEach((message, idx) => {
     const isLast = idx === list.length - 1;
     const statsKey = chat.id + ":" + (message.id || idx);
-    const savedStats = message.stats || message.metadata || state.statsMap.get(statsKey) || null;
+    const savedStats = {...(state.statsMap.get(statsKey) || {}), ...message.stats, ...message.metadata};
     const visibleContent = message.role === "user" ? displayImageMessage(message.content) : message.content;
     const savedAtts = Array.isArray(savedStats?.attachments) ? savedStats.attachments : [];
     if (reuse && idx < list.length - 2) return;
@@ -2202,6 +2255,11 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     if (reuse) {
       entry.article.dataset.messageId = String(message.id);
       entry.actions.replaceChildren();
+    }
+    if (message.role === "assistant" && options.liveGeneration && ["preparing","generating"].includes(message.generation_status)) {
+      entry.article.dataset.generationId = message.generation_id;
+      entry.actions.replaceChildren();
+      return;
     }
     if (message.role === "user") {
       const uNav = buildVersionNav(message.versions, message.selected_version || 0, message.id, "Message versions");
@@ -2248,12 +2306,15 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         interrupted: Boolean(savedStats?.interrupted || message.generation_status === "interrupted"),
         cancelled: Boolean(savedStats?.cancelled || message.generation_status === "cancelled")
       };
-      if (!message.content?.trim() && message.generation_status === "failed") {
+      if (!message.content?.trim() && ["failed","interrupted","cancelled"].includes(message.generation_status)) {
         const note = document.createElement("div");
         note.className = "msg-incomplete-note response-failure";
         note.setAttribute("role","status");
         const reason = savedStats?.failure_code;
-        note.textContent = reason === "invalid_json" || reason === "format_mismatch"
+        note.textContent = message.generation_status === "cancelled" ? "Generation stopped."
+          : reason === "model_initialization_failed" ? "No compatible model could start. Free some memory and try again."
+          : reason === "image_failed" ? "Image creation failed. Check available memory and try again."
+          : reason === "invalid_json" || reason === "format_mismatch"
           ? "The answer didn’t match the requested format. Try generating it again."
           : reason === "stalled" || reason === "timeout"
           ? "Generation timed out before an answer could be saved."
@@ -2267,6 +2328,7 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         return;
       }
       const incompleteInfo = describeIncompleteStats(effectiveStats);
+      renderGeneratedImage(entry, message.metadata?.generated_image, isLast);
       const incomplete = Boolean(incompleteInfo?.isIncomplete || (isLast && interrupted));
       attachAssistantToolbar(entry, message.content, {
         source: message,
@@ -2281,13 +2343,13 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
     }
   });
 
-  if (list.length && list[list.length - 1].role !== "assistant") {
+  if (!options.liveGeneration && list.length && list[list.length - 1].role !== "assistant") {
     const retryWrap = document.createElement("div");
     retryWrap.className = "msg-actions";
     const pendingUser = list.at(-1);
     const note = document.createElement("span");
     note.className = "response-failure";
-    note.textContent = "No reply was saved for this message.";
+    note.textContent = "The response didn’t finish. You can retry this message.";
     retryWrap.append(note,makeActionBtn("Retry response", "Retry response generation", () =>
       runGeneration(null, {mode:"retry", pendingUser}), "action-btn retry retry-emphasis"));
     messages.append(retryWrap);
@@ -2303,12 +2365,43 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
   updateControls();
 }
 
+let restoreTimer = 0;
+const chatBoot = phase => {
+  clearTimeout(restoreTimer);
+  document.documentElement.dataset.chatBoot = phase;
+  const loading = phase==="loading" || phase==="offline";
+  transcript.setAttribute("aria-busy",String(loading));
+  document.querySelector(".composer-region").inert = loading;
+  if (loading) {
+    $("welcome").hidden = true;
+    syncWelcomeState();
+  }
+};
+function retryChatLoad() {
+  const id=getChatIdFromUrl();
+  if (id && document.documentElement.dataset.chatBoot==="offline")
+    void selectChat(id,{skipPush:true});
+}
+$("retry-chat-load").onclick=retryChatLoad;
+window.addEventListener("online",retryChatLoad);
+
 function rememberChatView() {
   if (!state.selected || state.temporaryChat || state.selected !== getChatIdFromUrl()) return;
   try {
+    const rect=transcript.getBoundingClientRect();
+    const anchor=Array.from(messages.querySelectorAll("article[data-message-id]"))
+      .find(el=>el.getBoundingClientRect().bottom>rect.top);
+    const left=Array.from(messages.querySelectorAll(".code-body,.table-scroll"),el=>el.scrollLeft);
+    const replay=replayCheckpoint?.chatId===state.selected ? replayCheckpoint : null;
     sessionStorage.setItem("tfa:resume:" + state.selected, JSON.stringify({
+      anchor:anchor?.dataset.messageId, offset:anchor?.getBoundingClientRect().top-rect.top, left,
+      sidebar:$("sidebar").classList.contains("open"),
+      resources:state.attachedResources.map(({id,provider,title})=>({id,provider,title})),
       draft: input.value, top: transcript.scrollTop, follow: getMaxScrollTop() - transcript.scrollTop < 48
     }));
+    const extraKey="tfa:pending:"+state.selected;
+    sessionStorage.removeItem(extraKey);
+    if (attachment || replay) sessionStorage.setItem(extraKey,JSON.stringify({attachment,replay}));
   } catch {}
 }
 window.addEventListener("pagehide", rememberChatView);
@@ -2334,7 +2427,8 @@ function restoreDraft(chatId) {
 
 function getChatIdFromUrl() {
   const m = String(window.location.pathname || "").match(/^\/c\/([^/]+)\/?$/);
-  return m ? decodeURIComponent(m[1]) : null;
+  if (!m) return null;
+  try {return decodeURIComponent(m[1]);} catch {return m[1];}
 }
 
 function updateUrlForChat(id, replace = false) {
@@ -2352,9 +2446,18 @@ async function selectChat(id, opts = {}) {
   saveCurrentDraft();
   cancelAudioSession();
   const loadId = ++state.loadId;
+  const restoring=getChatIdFromUrl()===id && (skipPush || document.documentElement.dataset.chatBoot==="offline");
+  if (restoring) chatBoot("loading");
   try {
-    const chat = await api("/api/chats/" + id);
-    if (loadId !== state.loadId) return;
+    const load = new AbortController();
+    const deadline=setTimeout(()=>load.abort(),20000);
+    const chat = await api("/api/chats/" + encodeURIComponent(id),{signal:load.signal,cache:"no-store"})
+      .finally(()=>clearTimeout(deadline));
+    if (loadId!==state.loadId || (restoring && getChatIdFromUrl()!==id)) return;
+    if (!Array.isArray(chat.messages) || String(chat.id)!==String(id)) throw Error("Conversation unavailable.");
+    const live = chat.messages?.at(-1)?.role==="user" ?
+      await api("/api/generation-state").catch(()=>null) : null;
+    if (loadId !== state.loadId || (restoring && getChatIdFromUrl()!==id)) return;
     resetTemporaryChat();
     state.selected = id;
     state.fork = null;
@@ -2364,32 +2467,60 @@ async function selectChat(id, opts = {}) {
     let resumeView = null;
     try {
       resumeView = JSON.parse(sessionStorage.getItem("tfa:resume:" + id));
-      sessionStorage.removeItem("tfa:resume:" + id);
+      const extra=JSON.parse(sessionStorage.getItem("tfa:pending:"+id));
+      if (extra?.replay?.chatId===id) replayCheckpoint=extra.replay;
+      if (extra?.attachment?.name) {attachment=extra.attachment;renderTFMAttachment();}
+      if (Array.isArray(resumeView?.resources)) resumeView.resources.forEach(addAttachedResource);
     } catch {}
     if (!state.drafts.has(id) && typeof resumeView?.draft === "string") state.drafts.set(id,resumeView.draft);
     restoreDraft(id);
     if (!skipPush) updateUrlForChat(id, replaceUrl);
     renderHistory();
-    showChat(chat);
-    if (resumeView && !resumeView.follow && Number.isFinite(resumeView.top)) {
-      requestAnimationFrame(() => {
+    document.title=chat.title ? chat.title+" · ThinkFrame AI" : "ThinkFrame AI";
+    chatBoot("restored");
+    showChat(chat,false,false,{liveGeneration:live?.chat_id===id && !!live.request_id});
+    if (resumeView) {
+      const position = () => {
         if (loadId !== state.loadId || state.selected !== id) return;
-        transcript.scrollTop = resumeView.top;
-        lastTranscriptTop = transcript.scrollTop;
-        userScrolledUp = getMaxScrollTop() - transcript.scrollTop > 48;
+        messages.querySelectorAll(".code-body,.table-scroll").forEach((node,i)=>{
+          if (resumeView.left?.[i]) node.scrollLeft=resumeView.left[i];
+        });
+        if (!resumeView.follow && Number.isFinite(resumeView.top)) {
+          const anchor=resumeView.anchor && messages.querySelector('article[data-message-id="'+CSS.escape(resumeView.anchor)+'"]');
+          transcript.scrollTop=anchor && Number.isFinite(resumeView.offset)
+            ? transcript.scrollTop + anchor.getBoundingClientRect().top-transcript.getBoundingClientRect().top-resumeView.offset : resumeView.top;
+          lastTranscriptTop=transcript.scrollTop;
+          userScrolledUp=getMaxScrollTop()-transcript.scrollTop>48;
+        }
         updateJumpButton();
-      });
+      };
+      position();
+      requestAnimationFrame(position);
     }
     void syncBackendGenerationState();
     status("");
-    if (window.matchMedia("(max-width: 900px)").matches) setSidebar(false);
+    if (window.matchMedia("(max-width: 900px)").matches) setSidebar(Boolean(restoring && resumeView?.sidebar));
   } catch (error) {
     if (loadId !== state.loadId) return;
-    const is404 = error?.httpStatus === 404 || error?.status === 404 || /404|not found|chat not found/i.test(String(error?.message || ""));
-    if (is404) {
+    const is404 = error?.httpStatus === 404 || error?.status === 404;
+    if (is404 || [401,403].includes(error?.httpStatus || error?.status)) {
+      try {
+        sessionStorage.removeItem("tfa:resume:"+id);
+        sessionStorage.removeItem("tfa:pending:"+id);
+      } catch {}
+      state.drafts.delete(id);
       updateUrlForChat(null, true);
       newChat(true, { skipPush: true });
       status("Conversation not found.", true);
+      return;
+    }
+    if (restoring && getChatIdFromUrl()===id) {
+      chatBoot("offline");
+      const retries=opts.retries||0;
+      restoreTimer=setTimeout(()=>{
+        if (loadId===state.loadId && getChatIdFromUrl()===id) void selectChat(id,{...opts,retries:retries+1});
+      },Math.min(30000,1000*2**Math.min(retries,5)));
+      status("Unable to reach this conversation. Reconnecting…",true);
       return;
     }
     status(error.message, true);
@@ -2397,13 +2528,14 @@ async function selectChat(id, opts = {}) {
 }
 
 function newChat(force = false, opts = {}) {
+  chatBoot("empty");
+  document.title="ThinkFrame AI";
   detachRecovery();
   cancelAudioSession();
   const { skipPush = false, replaceUrl = false } = opts;
   closePluginsPage({ skipPush: true });
   saveCurrentDraft();
   resetTemporaryChat();
-  clearAllThinkingTimers();
   state.loadId++;
   state.selected = null;
   state.fork = null;
@@ -2739,16 +2871,13 @@ async function followReply(chatId, requestId, targetId) {
     const text = article.querySelector(".message-text");
     clearPreviousOutcome(article);
     article.querySelector(".response-wait, .thinking-panel")?.remove();
-    if (!text.textContent.trim()) {
-      waiting = createThinkingPanel({requestId});
-      waiting.update({ phase: "reconnecting" });
-      article.prepend(waiting.element);
-    }
+    waiting = createThinkingPanel({requestId});
+    waiting.update({ phase: "reconnecting" });
+    article.prepend(waiting.element);
     let content = resume?.content || "";
     const paint = () => {
       frame = 0;
       if (!current() || !article.isConnected || article.dataset.generationId !== requestId || !content.trim()) return;
-      waiting?.update({ phase: "generating" });
       text.classList.add("is-streaming");
       window.renderMarkdownIncremental(text, content, txt => copyText(txt));
       handleAutoScroll();
@@ -2757,11 +2886,12 @@ async function followReply(chatId, requestId, targetId) {
     await readStream(response, (delta,event) => {
       if (!current()) return;
       content += delta;
+      if (delta.trim()) waiting?.update({phase:"streaming"});
       if (Number.isInteger(event.cursor) && Number.isInteger(event.revision))
         replayCheckpoint = {chatId,requestId,targetId,content,cursor:event.cursor,revision:event.revision};
       if (!frame) frame = requestAnimationFrame(paint);
     }, (_, phase, event) => {
-      waiting?.update(event);
+      if (current()) waiting?.update(event);
     }, null, () => { if (current()) {content = ""; replayCheckpoint = null;} }, null, null, null, {requestId,chatId,targetId});
     if (frame) {
       cancelAnimationFrame(frame);
@@ -3508,7 +3638,15 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
 
   try {
     while (!done) {
-      const { value, done: ended } = await reader.read();
+      // Heartbeats renew transport liveness without changing the visible phase.
+      let wireTimeout;
+      const packet = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          wireTimeout = setTimeout(() => reject(new TypeError("Response connection timed out.")), 45000);
+        })
+      ]).finally(() => clearTimeout(wireTimeout));
+      const { value, done: ended } = packet;
       if (ended) break;
       buffer += decoder.decode(value, { stream: true });
       let index;
@@ -3530,7 +3668,7 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
 
 async function submit(event) {
   event.preventDefault();
-  if (isCurrentChatGenerating()) return;
+  if (isCurrentChatGenerating() || ["loading","offline"].includes(document.documentElement.dataset.chatBoot)) return;
   let message = input.value.trim();
   if (!message && !attachment && !state.attachedResources?.length) return;
   if (!message && !attachment && state.attachedResources?.length) message = "Summarize the attached resources.";
@@ -3616,21 +3754,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let generationChatId = state.selected;
   let retryPrevSnapshot = null;
   let generationTerminal = false;
-  let lastVisibleDeltaAt = Date.now();
-  let longNoticeShown = false;
-  const tick = () => {
-    if (generationTerminal || !state.busy) {
-      clearInterval(timer);
-      return;
-    }
-    const elapsedSec = Math.floor((performance.now() - start) / 1000);
-    if (elapsedSec >= 30 && !longNoticeShown && !receivingDeltas) {
-      longNoticeShown = true;
-      announceSr("This is taking longer than expected.");
-    }
-  };
-  const timer = setInterval(tick, 1000);
-
   let pending = "";
   let continueBaseText = "";
   let stats = {};
@@ -3638,6 +3761,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   let failureCode = "";
   let sent = false;
   let attempted = false;
+  const idempotencyKey = globalThis.crypto?.randomUUID?.();
   let receivingDeltas = false;
   let streamCompleted = false;
   let rafId = 0;
@@ -3658,7 +3782,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
   state.cancelCurrentGeneration = () => {
     stopRequestedByUser = true;
     generationTerminal = true;
-    clearInterval(timer);
     status("Stopping generation…", "warning");
     if (!activeRequestId) {
       // The HTTP request may have reached the producer before its metadata arrived.
@@ -3686,7 +3809,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         ({kind: "image", name: f.name, url: "data:image/jpeg;base64," + f.base64}));
       userEntry = addMessage("user", message, { attachments: liveAtts });
       state.drafts.delete(state.selected);
-      try { sessionStorage.removeItem("tfa:resume:" + state.selected); } catch {}
+      try { sessionStorage.removeItem("tfa:resume:" + state.selected); sessionStorage.removeItem("tfa:pending:"+state.selected); } catch {}
       state.drafts.delete("__new__");
       input.value = "";
       resizeInput();
@@ -3793,7 +3916,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         if (!answer?.article.isConnected || !receivingDeltas) return;
-        answer.thinking?.update({phase:"streaming"});
         answer.text.classList.add("is-streaming");
         if (window.renderMarkdownIncremental) {
           window.renderMarkdownIncremental(answer.text, pending, txt => copyText(txt));
@@ -3806,7 +3928,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     };
 
     const runStreamAttempt = async (reqType) => {
-      const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : undefined;
       const payload = {
         chat_id: temporary ? "temporary" : generationChatId,
         temporary_history: temporary ? state.temporaryTurns.slice(-8) : [],
@@ -3859,28 +3980,24 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         response,
         delta => {
           if (stopRequestedByUser || signal.aborted) return;
-          if (delta && delta.trim()) {
-            lastVisibleDeltaAt = Date.now();
-          }
-          if (!receivingDeltas && delta.trim()) {
+          if (delta.trim()) answer.thinking?.update({phase:"streaming"});
+          if (delta.trim() && (!receivingDeltas || state.generationPhase !== "generating")) {
             receivingDeltas = true;
             state.generationPhase = "generating";
             state.generationState = "generating";
             setChatGenState(generationChatId, {state:"generating", phase:"streaming"});
-            answer.thinking?.update({phase: "generating"});
             syncIndicators();
             status("");
 
           }
           pending += delta;
           cursor++;
+          if (generationChatId && activeRequestId && !temporary)
+            replayCheckpoint={chatId:generationChatId,requestId:activeRequestId,targetId:targetMessageId??null,content:pending,cursor,revision};
           scheduleRender();
         },
         (_, phase, ev) => {
-          if (ev?.thinking_summary || ev?.thinking_started_at) {
-            answer.thinking?.update(ev);
-          }
-          if (receivingDeltas || generationTerminal || phase === "generating" || phase === "streaming") return;
+          if (generationTerminal || stopRequestedByUser || phase === "generating" || phase === "streaming") return;
           state.generationPhase = phase || "preparing";
           setChatGenState(generationChatId, {phase:state.generationPhase});
           answer.thinking?.update({...(ev || {}), phase: state.generationPhase, reasoning_active: ev?.reasoning_active});
@@ -3944,6 +4061,28 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       attemptError = err;
     }
 
+    // A dropped response can precede the meta frame. Match the accepted submission
+    // by its digest, never by similar prompt text or the last assistant on screen.
+    if (!retry && !temporary && !activeRequestId && attempted && idempotencyKey &&
+        !signal.aborted && !stopRequestedByUser && (attemptError instanceof TypeError || !attemptError)) {
+      try {
+        const data = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(idempotencyKey));
+        const digest = Array.from(new Uint8Array(data), n => n.toString(16).padStart(2,"0")).join("");
+        for (let lookup=0; lookup<3 && !signal.aborted && !stopRequestedByUser; lookup++) {
+          if (lookup) await new Promise(resolve=>setTimeout(resolve,300*lookup));
+          const chat = await api("/api/chats/" + encodeURIComponent(generationChatId),{signal});
+          const user = chat.messages.find(m=>m.role==="user" && m.metadata?.submission===digest);
+          if (!user) continue;
+          sent = true;
+          const match = chat.messages.find(m=>m.role==="assistant" && m.parent_id===user.id);
+          if (!match?.generation_id) continue;
+          activeRequestId = match.generation_id;
+          setChatGenState(generationChatId,{requestId:activeRequestId,cancelFn:state.cancelCurrentGeneration});
+          break;
+        }
+      } catch (error) { if (signal.aborted) attemptError=error; }
+    }
+
     // Rejoin only an interrupted transport. Explicit cancellation and model errors are terminal.
     if (!streamCompleted && !temporary && activeRequestId && !signal.aborted &&
         !stopRequestedByUser && (!attemptError || attemptError instanceof TypeError)) {
@@ -3958,11 +4097,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           await readStream(replay, delta => {
             if (stopRequestedByUser || signal.aborted) return;
             received += delta;
+            if (delta.trim()) answer.thinking?.update({phase:"streaming"});
             if (received.trim()) {
               if (!receivingDeltas) {
                 receivingDeltas = true;
                 state.generationState = "generating";
-                answer.thinking?.update({ phase: "generating" });
               }
               pending = received;
               scheduleRender();
@@ -4020,6 +4159,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     } else {
       state.tunnelStatus = "online";
       state.generationState = "completed";
+      renderGeneratedImage(answer,stats?.generated_image);
       answer.thinking?.complete({
         thinkingMs: stats?.thinking_ms,
         measured: stats?.reasoning_measured,
@@ -4086,7 +4226,6 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
   } finally {
     generationTerminal = true;
-    clearInterval(timer);
     clearTimeout(cancelTimeout);
     const deletedDuringRun = state.cancelReason === "deleted";
 
@@ -4095,7 +4234,27 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     answer?.thinking?.destroy();
     let historyWarning = "";
 
-    if (temporary && state.temporaryChat && pending && answer?.article.isConnected) {
+    if (temporary && state.temporaryChat && failure && !pending && answer?.article.isConnected) {
+      answer.thinking?.element?.remove();
+      const note = document.createElement("div");
+      note.className = "response-failure";
+      note.setAttribute("role","status");
+      note.textContent = failureCode === "cancelled" ? "Generation stopped."
+        : failureCode === "format_mismatch" ? "The response didn’t meet the requested format."
+        : failureCode === "model_initialization_failed" ? "No compatible model could start with the available memory."
+        : "The response couldn’t be completed.";
+      const retryTurn = makeActionBtn("Retry response","Retry temporary response",()=>{
+        if (state.busy || !state.temporaryChat || !answer.article.isConnected || !userEntry?.article.isConnected) return;
+        if (messages.lastElementChild !== answer.article || input.value.trim()) {
+          status("Retry the latest turn with an empty composer.",true);
+          return;
+        }
+        userEntry.article.remove();
+        answer.article.remove();
+        runGeneration(message,false);
+      });
+      answer.actions.replaceChildren(note,retryTurn);
+    } else if (temporary && state.temporaryChat && pending && answer?.article.isConnected) {
       if (streamCompleted) state.temporaryTurns = [...state.temporaryTurns, {role:"user", content:message}, {role:"assistant", content:pending}].slice(-8);
       attachAssistantToolbar(answer, pending, { stats });
     } else if (!temporary && state.selected && state.selected === generationChatId && !state.deletedChatIds.has(state.selected) && sent) {
@@ -4104,7 +4263,17 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         const shouldPreserveScroll = true;
 
         
-        const saved = await api("/api/chats/" + generationChatId);
+        let saved;
+        for (let read = 0; read < 3; read++) {
+          try {
+            saved = await api("/api/chats/" + encodeURIComponent(generationChatId));
+            break;
+          } catch (error) {
+            if (read === 2 || [401,403,404].includes(error.status) || signal.aborted || generationChatId !== state.selected) throw error;
+            if (answer?.article.isConnected && !streamCompleted) answer.thinking?.update({phase:"reconnecting"});
+            await new Promise(resolve => setTimeout(resolve, 250 * (read + 1)));
+          }
+        }
         // Never replace visible output with an empty checkpoint from this same generation.
         if (activeRequestId && pending.trim() && state.selected === generationChatId) {
           const checkpoint = saved.messages?.find(m => m.role === "assistant" &&
@@ -4165,7 +4334,19 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             liveAnswer: answer,
             liveUser: streamCompleted && !retry ? userEntry : null, liveText: pending
           });
-          if (failure && lastToolData && !streamedArtifacts.length) {
+          if (failure && targetMessageId != null && !stopRequestedByUser &&
+              lastMsg && lastMsg.generation_id !== activeRequestId && lastMsg.content?.trim()) {
+            const owner = messages.querySelector('.message.assistant[data-message-id="' + CSS.escape(String(targetMessageId)) + '"]');
+            if (owner && !owner.querySelector(".msg-inline-error")) {
+              const note = document.createElement("div");
+              note.className = "msg-inline-error";
+              note.setAttribute("role","status");
+              note.append("Couldn’t finish the new version. Your previous answer is preserved. ",
+                makeActionBtn("Retry","Retry this message",()=>runGeneration(null,{mode:reqKind,targetMessageId,source:lastMsg})));
+              owner.append(note);
+            }
+          }
+          if (failure && lastToolData && !streamedArtifacts.length && !messages.querySelector(".response-failure,.msg-inline-error")) {
             const failedHolder = addMessage("assistant", failure, { render: false });
             failedHolder.addArtifactCard({
               ...lastToolData,
@@ -4193,9 +4374,11 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       }).catch(error => {
         if (!historyWarning && !failure && !state.busy && state.selected === generationChatId) status(error.message, true);
       });
-    } else if (!sent && retry && retryPrevSnapshot && generationChatId === state.selected) {
-      if (answer?.text) answer.text.replaceChildren(...retryPrevSnapshot.nodes);
-      answer?.actions?.replaceChildren(...retryPrevSnapshot.actionsNodes);
+    } else if (!sent && retry && generationChatId === state.selected) {
+      if (retryPrevSnapshot) {
+        answer?.text?.replaceChildren(...retryPrevSnapshot.nodes);
+        answer?.actions?.replaceChildren(...retryPrevSnapshot.actionsNodes);
+      } else answer?.article.remove();
       const saved = await api("/api/chats/" + encodeURIComponent(generationChatId)).catch(() => null);
       if (saved && state.selected === generationChatId) showChat(saved, true);
     } else if (!sent && failure && userEntry) {
@@ -4223,6 +4406,12 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       state.lastOutcome = "";
       state.interruptedReason = "";
       status("");
+    } else if (failure && (targetMessageId != null
+        ? messages.querySelector('.message.assistant[data-message-id="' + CSS.escape(String(targetMessageId)) + '"]')
+        : messages.lastElementChild)?.querySelector(".response-failure, .msg-inline-error, .msg-incomplete-note")) {
+      state.lastOutcome = "interrupted";
+      state.interruptedReason = failureCode;
+      status("",false,failure);
     } else if (failure && Object.hasOwn(modelErrors, failureCode)) {
       state.lastOutcome = "";
       state.interruptedReason = "";
@@ -5471,7 +5660,7 @@ function openImageViewer(src, name = "Image preview") {
   const img = $("img-viewer-img");
   if (!dlg || !img) return;
   const allImgs = [...messages.querySelectorAll("img.msg-attachment-img")].map(el => ({ src: el.src, name: el.alt || "Image" }));
-  if (allImgs.length > 1) {
+  if (allImgs.length > 1 && allImgs.some(x => x.src === src)) {
     imgViewerGallery = allImgs;
     const found = allImgs.findIndex(x => x.src === src);
     imgViewerIndex = found >= 0 ? found : 0;
@@ -6171,7 +6360,9 @@ async function openWorkspaceModal() {
       el.alt = img.prompt || "Generated image";
       el.title = img.prompt || "";
       el.style.cssText = "width:96px;height:96px;object-fit:cover;border-radius:6px;border:1px solid var(--border);";
-      galEl.appendChild(el);
+      const preview = makeActionBtn("","Preview image",()=>openImageViewer(el.src,el.alt));
+      preview.append(el);
+      galEl.appendChild(preview);
     });
   } catch {
     $("ws-file-list").textContent = "Failed to load workspace.";
@@ -7718,7 +7909,7 @@ async function loadLibraryItems() {
         img.className = "library-thumb";
         img.src = item.url;
         img.alt = item.name;
-        card.append(img);
+        card.append(makeActionBtn("Preview","Open full-size image",()=>openImageViewer(img.src,img.alt)),img);
       }
       const title = document.createElement("strong");
       title.style.fontSize = "13px";
@@ -8437,7 +8628,7 @@ function applyRouteFromLocation() {
     $("side-projects-toggle")?.setAttribute("aria-expanded", "true");
     return;
   }
-  if (state.selected) {
+  if (state.selected || ["loading","offline"].includes(document.documentElement.dataset.chatBoot)) {
     newChat(true, { skipPush: true });
   }
 }

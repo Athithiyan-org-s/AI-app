@@ -1,4 +1,8 @@
 (function () {
+  if (/^\/c\/[^/]+\/?$/.test(location.pathname)) {
+    document.documentElement.dataset.chatBoot = "loading";
+    if ("scrollRestoration" in history) history.scrollRestoration="manual";
+  }
   try {
     var saved = localStorage.getItem("ai-app-theme") || "system";
     var theme = (saved === "light" || saved === "dark")

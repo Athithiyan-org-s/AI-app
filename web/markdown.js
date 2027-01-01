@@ -71,7 +71,7 @@
       });
     } catch {
       node.className = (node.className ? node.className + " " : "") + "equation-fallback";
-      node.textContent = display ? `$$\n${source}\n$$` : `$${source}$`;
+      node.textContent = source;
     }
   }
 
@@ -208,8 +208,10 @@
     const normalized = LANG_ALIASES[String(lang || "").trim().toLowerCase()] || "";
     const prism = root.ThinkFramePrism || root.Prism;
     if (prism && normalized && prism.languages && prism.languages[normalized]) {
-      const tokens = prism.tokenize(code, prism.languages[normalized]);
-      appendPrismTokens(node, tokens);
+      try {
+        appendPrismTokens(node,prism.tokenize(code,prism.languages[normalized]));
+        if (node.textContent!==code) node.textContent=code;
+      } catch {node.textContent=code;}
       return;
     }
     if (!/^(python|py|javascript|js|typescript|ts|json)$/i.test(lang || "")) {
@@ -230,7 +232,45 @@
     node.append(document.createTextNode(code.slice(offset)));
   }
 
-  function exportControl(parent, formats, getContent, getTitle) {
+  const icons = {
+    copy:"M8 8h12v12H8z M15 5V3H3v12h2",
+    check:"M4 12l5 5L20 6", expand:"M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7",
+    run:"M7 4l13 8-13 8z", more:"M4 12h.1m7.8 0h.1m7.8 0h.1"
+  };
+  function symbol(name) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg","svg");
+    const path = document.createElementNS(svg.namespaceURI,"path");
+    for (const [k,v] of Object.entries({viewBox:"0 0 24 24",width:17,height:17,fill:"none",stroke:"currentColor","stroke-width":name==="more"?3:1.75,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"})) svg.setAttribute(k,v);
+    path.setAttribute("d",icons[name]);
+    svg.append(path);
+    return svg;
+  }
+  function action(name,label,handler) {
+    const b=el("button");
+    b.type="button";
+    b.className="snippet-action";
+    b.title=label;
+    b.setAttribute("aria-label",label);
+    b.append(symbol(name));
+    b.addEventListener("click",handler);
+    return b;
+  }
+  function copyAction(label,read,copy) {
+    let timer;
+    const b=action("copy",label,async ()=>{
+      let ok=false;
+      try { ok=await copy(read()); } catch {}
+      clearTimeout(timer);
+      b.replaceChildren(symbol(ok?"check":"copy"));
+      b.title=ok?"Copied":"Clipboard unavailable. Select the text to copy.";
+      b.setAttribute("aria-label",b.title);
+      timer=setTimeout(()=>{b.replaceChildren(symbol("copy"));b.title=label;b.setAttribute("aria-label",label);},1800);
+    });
+    b.classList.add("code-copy");
+    return b;
+  }
+
+  function exportControl(parent, formats, getContent, getTitle, compact=false) {
     if (!root.ThinkFrameExport || !formats.length) return;
     const options = root.ThinkFrameExportOptions();
     const select = el("select");
@@ -259,7 +299,12 @@
         select.disabled = false;
       }
     };
-    parent.append(select);
+    if (!compact) {parent.append(select);return;}
+    const menu=el("label");
+    menu.className="snippet-options";
+    menu.title="Download or save";
+    menu.append(symbol("more"),select);
+    parent.append(menu);
   }
 
   function codeBlock(container, lines, language, copy) {
@@ -271,39 +316,34 @@
     body.setAttribute("role", "region");
     body.setAttribute("aria-label", (language || "Plain text") + " code");
     let source = lines.join("\n");
-    const btn = el("button", "Copy code");
-    btn.type = "button";
-    btn.className = "code-copy";
-    btn.title = "Copy code to clipboard";
-    btn.setAttribute("aria-live", "polite");
-    btn.addEventListener("click", async () => {
-      const copied = await copy(source);
-      btn.textContent = copied === true ? "Copied" : "Select code to copy";
-      setTimeout(() => { btn.textContent = "Copy code"; }, 1800);
-    });
-    const langLabel = el("span", language || "text");
-    langLabel.className = "code-lang";
-    header.append(langLabel, btn);
     const lang = String(language || "txt").toLowerCase();
+    const names={py:"Python",python:"Python",js:"JavaScript",javascript:"JavaScript",ts:"TypeScript",typescript:"TypeScript",sql:"SQL",css:"CSS",html:"HTML",json:"JSON",txt:"Text",bash:"Bash"};
+    const langLabel=el("span",Object.hasOwn(names,lang)?names[lang]:language);
+    langLabel.className="code-lang";
+    header.append(langLabel);
+    if (root.openSnippet) header.append(action("expand","Expand code",()=>root.openSnippet(source,lang,false)));
+    header.append(copyAction("Copy code",()=>source,copy));
+    if (root.openSnippet && ["html","css","js","javascript"].includes(lang)) {
+      const preview=action("run",["html","css"].includes(lang)?"Preview":"Run JavaScript with console and basic body output",()=>root.openSnippet(source,lang,true));
+      preview.classList.add("snippet-run");
+      preview.append(el("span",["html","css"].includes(lang)?"Preview":"Run"));
+      header.append(preview);
+    }
     const extension = new Map([["python","py"], ["javascript","js"], ["typescript","ts"], ["c++","cpp"],
       ["rust","rs"], ["bash","sh"], ["powershell","ps1"], ["markdown","md"]]).get(lang) || lang;
     const supported = ["py","js","ts","jsx","tsx","html","css","sql","java","c","cpp","rs","go","sh","ps1","yaml","xml","json","md","txt"];
     const formats = ["csv","tsv"].includes(lang) ? ["csv","xlsx"] : [supported.includes(extension) ? extension : "txt"];
-    exportControl(header, formats, () => source, () => "snippet");
-
-    if (lines.length >= 3) {
-      const gutter = el("div");
-      gutter.className = "code-gutter";
-      gutter.setAttribute("aria-hidden", "true");
-      gutter.textContent = lines.map((_, idx) => String(idx + 1)).join("\n");
-      body.append(gutter);
-    }
+    exportControl(header, formats, () => source, () => "snippet", true);
     highlight(code, source, language);
     pre.append(code);
     body.append(pre);
     // Keep the toolbar, selection and horizontal viewport alive as a fence grows.
-    let lineCount = lines.length;
     box.appendSource = next => {
+      if (next + "\n" === source && code.lastChild?.nodeType===Node.TEXT_NODE && code.lastChild.data.endsWith("\n")) {
+        code.lastChild.deleteData(code.lastChild.length-1,1);
+        source=next;
+        return true;
+      }
       if (!next.startsWith(source)) return false;
       const tail = next.slice(source.length);
       if (!tail) return true;
@@ -318,19 +358,6 @@
         body.scrollLeft = left;
         delete box.finishHighlight;
       };
-      const count = lineCount + tail.split("\n").length - 1;
-      if (count >= 3 && count !== lineCount) {
-        let gutter = body.querySelector(".code-gutter");
-        if (!gutter) {
-          gutter = el("div");
-          gutter.className = "code-gutter";
-          gutter.setAttribute("aria-hidden", "true");
-          body.prepend(gutter);
-          lineCount = 0;
-        }
-        for (let n = lineCount + 1; n <= count; n++) gutter.append((n > 1 ? "\n" : "") + n);
-      }
-      lineCount = count;
       return true;
     };
     box.append(header, body);
@@ -371,7 +398,7 @@
     return /\|/.test(line || "") && cells(line).every(s => /^:?-{3,}:?$/.test(s));
   }
 
-  function table(container, headers, rows) {
+  function table(container, headers, rows, copy) {
     const wrapper = el("div"), t = el("table"), head = el("thead"), row = el("tr"), body = el("tbody");
     wrapper.className = "table-scroll";
     wrapper.tabIndex = 0;
@@ -386,10 +413,22 @@
     }
     t.append(head, body);
     wrapper.append(t);
-    exportControl(wrapper, ["csv", "xlsx"], () =>
-      [headers, ...rows].map(row => row.map(v => '"' + String(v).replaceAll('"','""') + '"').join(",")).join("\r\n"),
-      () => "table");
-    container.append(wrapper);
+    for (let i=0;i<headers.length;i++) {
+      if (rows.length && rows.every(r=>/^[$€£₹]?[+-]?\d[\d,.]*(?:%| ?[a-zA-Z]{1,4})?$/.test(r[i]||""))) {
+        for (const tr of t.rows || []) tr.cells[i].classList.add("numeric");
+      }
+    }
+    const group=el("div"), actions=el("div");
+    group.className="table-group";
+    actions.className="table-actions";
+    const values=()=>Array.from(t.rows,r=>Array.from(r.cells,c=>c.textContent));
+    actions.append(copyAction("Copy table",()=>values().map(row=>row.join("\t")).join("\n"),copy));
+    exportControl(actions, ["csv","xlsx"],()=>values().map(row=>row.map(v=>{
+      const safe=/^\s*[=+@-]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v) ? "'"+v : v;
+      return '"'+safe.replaceAll('"','""')+'"';
+    }).join(",")).join("\r\n"),()=>"table",true);
+    group.append(actions,wrapper);
+    container.append(group);
   }
 
   function matchListLine(line) {
@@ -539,6 +578,8 @@
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
+      if (/^(?:#{1,6}\s+|\*\*)?(?:solution code|example table output|here are the calculations|here is a structured comparison)[:* ]*$/i.test(line.trim()) &&
+          /^\s*(?:\x60{3}|~{3}|\|)/.test(lines.slice(i+1,i+4).join("\n"))) { i++; continue; }
       // Preserve an unfenced JSON document as data, including Markdown-like strings.
       if (/^\s*[\[{]/.test(line)) {
         let end = i + 1;
@@ -718,14 +759,13 @@
         }
         while (i < lines.length && !closeRe.test(lines[i])) code.push(lines[i++]);
         if (i < lines.length) i++;
-        if (!fence[2] && !code.join("").trim()) continue;
         codeBlock(container, code, fence[2], copy);
         continue;
       }
       if (line.includes("|") && divider(lines[i + 1])) {
         const headers = cells(line), rows = []; i += 2;
         while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(cells(lines[i++]));
-        table(container, headers, rows);
+        table(container, headers, rows, copy);
         continue;
       }
       const heading = line.match(/^\s*(#{1,6})\s+(.+)$/);
@@ -798,6 +838,10 @@
           const openFence = line.match(/^\s*(\x60{3,}|~{3,})\s*([a-zA-Z0-9_+-]{0,32})\s*$/);
           if (openFence) {
             const lang = (openFence[2] || "").toLowerCase();
+            if (current.length && !/^\s*(?:[-*+]|\d+[.)])\s/.test(current[0])) {
+              blocks.push(current.join("\n"));
+              current=[];
+            }
             fenceChar = openFence[1][0];
             fenceLen = openFence[1].length;
             fenceIsWriting = lang === "writing" || lang === "thinkframe-writing" || lang === "prompt";
@@ -820,6 +864,10 @@
             }
           }
           current.push(line);
+          if (!fenceChar) {
+            blocks.push(current.join("\n"));
+            current=[];
+          }
           continue;
         }
       }
@@ -868,6 +916,19 @@
     while (prefixMatch < stableCount && cache[prefixMatch]?.raw === blocks[prefixMatch]) {
       cache[prefixMatch++].stable = true;
     }
+    // A closing fence and the following paragraph can arrive in one packet.
+    // Seal the existing card before diffing the sibling blocks.
+    if (prefixMatch<stableCount && cache[prefixMatch]) {
+      const next=blocks[prefixMatch], old=cache[prefixMatch].raw;
+      const card=container.children[prefixMatch]?.firstChild;
+      const selected=globalThis.getSelection?.();
+      const fenced=next.match(/^[ \t]*(\x60{3,}|~{3,})[ \t]*[\w+-]*[ \t]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/);
+      if (card?.appendSource && fenced && old.includes("\n") && next.startsWith(old)
+          && (!selected || selected.isCollapsed || !selected.containsNode(card,true)) && card.appendSource(fenced[2])) {
+        card.finishHighlight?.();
+        cache[prefixMatch++]={raw:next,stable:true};
+      }
+    }
     // Append simple paragraph tails in place, preserving selection and stable siblings.
     if (prefixMatch === blocks.length - 1 && cache.length === blocks.length) {
       const old = cache[prefixMatch].raw, next = blocks[prefixMatch];
@@ -880,7 +941,11 @@
           const raw = next.slice(opening[0].length);
           const marker = opening[1][0];
           const end = new RegExp("^\\s*" + marker + "{" + opening[1].length + ",}\\s*$", "m");
-          if (!end.test(raw) && p.appendSource(raw.replace(/\n[ \t]*(?:\x60{1,2}|~{1,2})$/, ""))) {
+          const closing = end.exec(raw);
+          const bodyText = closing ? raw.slice(0,closing.index).replace(/\n$/,"") : raw.replace(/(?:^|\n)[ \t]*(?:\x60{1,2}|~{1,2})$/, "");
+          const selection = globalThis.getSelection?.();
+          if ((!closing || !selection || selection.isCollapsed || !selection.containsNode(p,true)) && p.appendSource(bodyText)) {
+            if (closing) p.finishHighlight?.();
             cache[prefixMatch].raw = next;
             return;
           }
