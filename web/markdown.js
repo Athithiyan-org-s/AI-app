@@ -329,11 +329,6 @@
       preview.append(el("span",["html","css"].includes(lang)?"Preview":"Run"));
       header.append(preview);
     }
-    const extension = new Map([["python","py"], ["javascript","js"], ["typescript","ts"], ["c++","cpp"],
-      ["rust","rs"], ["bash","sh"], ["powershell","ps1"], ["markdown","md"]]).get(lang) || lang;
-    const supported = ["py","js","ts","jsx","tsx","html","css","sql","java","c","cpp","rs","go","sh","ps1","yaml","xml","json","md","txt"];
-    const formats = ["csv","tsv"].includes(lang) ? ["csv","xlsx"] : [supported.includes(extension) ? extension : "txt"];
-    exportControl(header, formats, () => source, () => "snippet", true);
     highlight(code, source, language);
     pre.append(code);
     body.append(pre);
@@ -423,10 +418,6 @@
     actions.className="table-actions";
     const values=()=>Array.from(t.rows,r=>Array.from(r.cells,c=>c.textContent));
     actions.append(copyAction("Copy table",()=>values().map(row=>row.join("\t")).join("\n"),copy));
-    exportControl(actions, ["csv","xlsx"],()=>values().map(row=>row.map(v=>{
-      const safe=/^\s*[=+@-]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v) ? "'"+v : v;
-      return '"'+safe.replaceAll('"','""')+'"';
-    }).join(",")).join("\r\n"),()=>"table",true);
     group.append(actions,wrapper);
     container.append(group);
   }
@@ -748,10 +739,6 @@
             setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
           });
           actions.append(editBtn, cancelBtn, copyBtn);
-          const formats = ["md","txt","docx","pdf"];
-          if (root.ThinkFrameExportOptions?.().slides) formats.push("pptx");
-          if (/^\s*\|.*\|/m.test(rawBody)) formats.push("csv","xlsx");
-          exportControl(actions, formats, () => editor.value, () => title);
           header.append(titleEl, actions);
           card.append(header, bodyView, editor);
           container.append(card);
