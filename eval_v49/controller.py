@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import re
 import sys
 import time
@@ -34,7 +35,9 @@ def load_state() -> dict[str, Any]:
 
 def save_state(state: dict[str, Any]) -> None:
     state["updated_at"] = datetime.now(timezone.utc).isoformat()
-    STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    pending = STATE_PATH.with_suffix(".pending")
+    pending.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    pending.replace(STATE_PATH)
 
 
 def check_health(app_url: str = "http://127.0.0.1:8000", approved_models: list[str] | None = None) -> dict[str, Any]:
@@ -54,13 +57,16 @@ def check_health(app_url: str = "http://127.0.0.1:8000", approved_models: list[s
 
 def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Strict V5.0 completion gate: blocks GOAL_COMPLETE while any capability or quality gate is unmet."""
-    state = state or load_state()
+    if state is None:
+        state = load_state()
     spec = spec or load_spec()
     gates = spec["acceptance_gates"]
     required_caps = spec.get("required_capabilities", [])
     verified_caps = set(state.get("verified_capabilities", []))
     reasons: list[str] = []
 
+    if state.get("regression_queue"):
+        reasons.append("regression_queue_nonempty")
     if state.get("failure_queue"):
         reasons.append(f"failure_queue_nonempty:{len(state['failure_queue'])}")
     if state.get("outstanding_deficiencies"):
@@ -80,9 +86,43 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
         if key == "min_consecutive_unseen_rounds":
             continue
         actual = float(metrics.get(key, 0.0))
-        if actual < float(target):
+        if not math.isfinite(actual) or actual < float(target):
             reasons.append(f"gate_below_target:{key}={actual}<{target}")
 
+    n = int(gates["min_consecutive_unseen_rounds"])
+    rounds = state.get("reviewed_rounds", [])[-n:]
+    if len(rounds) != n:
+        reasons.append("missing_reviewed_rounds")
+    used = set()
+    for idx, review in enumerate(rounds):
+        prefix = f"round_{idx}:"
+        if not all(review.get(k) is True for k in ("unseen","headed","independent_review")):
+            reasons.append(prefix+"unreviewed")
+        if not review.get("revision") or review.get("revision") != state.get("evaluated_revision"):
+            reasons.append(prefix+"stale_revision")
+        cases = review.get("cases", [])
+        covered = set()
+        for case in cases:
+            digest = case.get("objective_digest","")
+            if not re.fullmatch("[a-f0-9]{64}",digest) or digest in used:
+                reasons.append(prefix+"duplicate_or_missing_objective")
+            used.add(digest)
+            if not case.get("assessment") or not case.get("evidence_id") or case.get("critical_failure"):
+                reasons.append(prefix+"missing_or_failed_review")
+            if case.get("adaptive") and len(case.get("turns",[])) >= 2:
+                covered.add("adaptive_multiturn_conversations")
+            covered.update(set(case.get("capabilities",[]))-{"adaptive_multiturn_conversations"})
+        if not any({"Instant","Medium","High","Extra High"} <= set(c.get("matched_efforts",[])) for c in cases):
+            reasons.append(prefix+"missing_effort_comparison")
+        for missing in sorted(set(required_caps)-covered):
+            reasons.append(prefix+"missing:"+missing)
+        for key,target in gates.items():
+            if key=="min_consecutive_unseen_rounds":
+                continue
+            scores=[c["scores"][key] for c in cases if key in c.get("scores",{})]
+            if (not scores or any(type(x) not in (float,int) or not 0<=x<=100 for x in scores)
+                    or sum(scores)/len(scores)<target):
+                reasons.append(prefix+"missing_or_below:"+key)
     return {"allowed": not reasons, "reasons": reasons}
 
 
@@ -270,10 +310,9 @@ def set_effort(page, effort_label: str) -> None:
 def submit_and_wait(page, prompt: str, timeout_s: int = 180) -> dict[str, Any]:
     stop_loc = page.locator("#stop, button[aria-label='Stop generating']").first
     if stop_loc.is_visible():
-        stop_loc.click()
-        page.wait_for_timeout(500)
+        raise RuntimeError("Another generation is active. Do not cancel it.")
     before_count = page.locator(".message.assistant").count()
-    box = page.locator("textarea[placeholder*='Ask'], #prompt").first
+    box = page.locator("#message")
     box.wait_for(state="visible", timeout=10000)
     box.click()
     box.fill(prompt)
@@ -295,15 +334,20 @@ def submit_and_wait(page, prompt: str, timeout_s: int = 180) -> dict[str, Any]:
     while time.perf_counter() < deadline:
         stop_vis = page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() > 0
         last_msg = page.locator(".message.assistant").last
-        thinking = last_msg.locator(".thinking-panel[data-state='preparing'], .thinking-panel[data-state='loading'], .thinking-panel[data-state='searching']").count() > 0
+        thinking = last_msg.locator(".thinking-panel[data-state='preparing'], .thinking-panel[data-state='loading'], .thinking-panel[data-state='searching'], .thinking-panel[data-state='validating']").count() > 0
         retry_btn = last_msg.locator("button[aria-label='Retry this response']:visible").count() > 0
         text = (last_msg.locator(".message-text").inner_text() if last_msg.locator(".message-text").count() else "").strip()
         if not stop_vis and not thinking and (text or retry_btn):
-            page.wait_for_timeout(350)
-            if page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() == 0:
+            page.wait_for_timeout(400)
+            try:
+                gs = httpx.get("http://127.0.0.1:8000/api/generation-state", timeout=2.0).json()
+                gs_idle = not gs.get("request_id")
+            except Exception:
+                gs_idle = True
+            if gs_idle and page.locator("#stop:visible, button[aria-label='Stop generating']:visible").count() == 0:
                 timed_out = False
                 break
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(350)
 
     if timed_out and stop_loc.is_visible():
         stop_loc.click()
@@ -384,6 +428,15 @@ DEFAULT_PERSONAS = [
 ]
 
 
+def begin_temporary_chat(page):
+    page.locator("#new-chat").click()
+    button = page.locator("#temp-chat-btn")
+    if button.get_attribute("aria-pressed") != "true":
+        button.click()
+    page.wait_for_function("""() => document.querySelector('#temp-chat-btn')?.getAttribute('aria-pressed') === 'true'
+                            && !document.querySelector('.message.assistant,.message.user')""", timeout=8000)
+
+
 def run_adaptive_sessions(sessions: list[dict[str, Any]] | None = None, continuous: bool = False) -> None:
     from playwright.sync_api import sync_playwright
 
@@ -408,13 +461,7 @@ def run_adaptive_sessions(sessions: list[dict[str, Any]] | None = None, continuo
         page.wait_for_timeout(600)
 
         for sc in pending:
-            new_chat = page.locator("button:has-text('New chat'), [aria-label='New chat']").first
-            if new_chat.count():
-                new_chat.click()
-                page.wait_for_timeout(400)
-                page.wait_for_function("() => document.querySelectorAll('.message.assistant').length === 0 && (location.pathname === '/' || location.pathname === '')", timeout=8000)
-                page.wait_for_timeout(200)
-
+            begin_temporary_chat(page)
             effort = sc.get("effort", "Auto")
             set_effort(page, effort)
             prompt = sc["initial_prompt"]
@@ -468,8 +515,8 @@ def run_adaptive_sessions(sessions: list[dict[str, Any]] | None = None, continuo
             })
             if session_passed:
                 for cap in sc.get("capabilities", []):
-                    if cap not in state.setdefault("verified_capabilities", []):
-                        state["verified_capabilities"].append(cap)
+                    if cap not in state.setdefault("provisional_capabilities", []):
+                        state["provisional_capabilities"].append(cap)
             save_state(state)
             if not continuous and not session_passed:
                 print(f"Stopping after failure in {sc['id']} for root-cause diagnosis.")
@@ -478,15 +525,43 @@ def run_adaptive_sessions(sessions: list[dict[str, Any]] | None = None, continuo
         browser.close()
 
 
+def send_single_turn(prompt: str, chat_url: str = "", effort: str = "Auto") -> dict[str, Any]:
+    """Send one real-user turn in visible Chromium and return the complete rendered response."""
+    from playwright.sync_api import sync_playwright
+
+    spec = load_spec()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=False, args=["--start-maximized"])
+        page = browser.new_context(no_viewport=True).new_page()
+        if chat_url:
+            raise ValueError("Use live_review for follow-ups in an isolated session")
+        target = spec["app_url"]
+        page.goto(target, wait_until="networkidle", timeout=30000)
+        page.bring_to_front()
+        page.wait_for_timeout(600)
+        begin_temporary_chat(page)
+        if effort != "Auto":
+            set_effort(page, effort)
+        obs = submit_and_wait(page, prompt, timeout_s=180)
+        out = {"chat_url": page.url, "latency_ms": obs["latency_ms"], "text": obs["text"], "code_blocks": obs["code_blocks"], "tables": obs["tables"]}
+        browser.close()
+        return out
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--continuous", action="store_true", help="Run adaptive persona user simulation in visible Chromium")
     parser.add_argument("--gate", action="store_true", help="Check V5.0 completion gate")
     parser.add_argument("--status", action="store_true", help="Check server health & approved models")
+    parser.add_argument("--prompt", help="Send a single real-user turn in visible Chromium")
+    parser.add_argument("--chat-url", default="", help="Existing chat URL for follow-up turn")
+    parser.add_argument("--effort", default="Auto", help="Reasoning effort for --prompt")
     args = parser.parse_args()
     if args.status:
         print(json.dumps(check_health(load_spec()["app_url"], load_spec()["approved_models"]), indent=2))
     elif args.gate:
         print(json.dumps(check_completion_gate(), indent=2))
+    elif args.prompt:
+        print(json.dumps(send_single_turn(args.prompt, args.chat_url, args.effort), indent=2, ensure_ascii=False))
     elif args.continuous:
         run_adaptive_sessions(continuous=True)

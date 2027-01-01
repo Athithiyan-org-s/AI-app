@@ -1,5 +1,5 @@
 {
-  "mission": "ThinkFrame AI V5.0 Adaptive User Simulation & Intelligence Acceptance",
+  "mission": "ThinkFrame AI V6.0 Adaptive User Simulation & Intelligence Acceptance",
   "app_url": "http://127.0.0.1:8000",
   "browser_mode": "headed (headless=False)",
   "approved_models": [
@@ -25,6 +25,13 @@
     "adaptive_multiturn_conversations",
     "complex_professional_deliverables",
     "advanced_software_engineering",
+    "implementation_prompt_writing",
+    "multilingual_tamil_tanglish",
+    "research_and_source_reliability",
+    "quantitative_reasoning",
+    "responsive_rendering",
+    "conversation_restoration",
+    "failure_recovery",
     "long_context_understanding",
     "requirement_preservation_revisions",
     "ambiguous_intent_handling",

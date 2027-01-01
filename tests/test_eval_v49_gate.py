@@ -18,7 +18,18 @@ def test_completion_gate_blocks_missing_v5_capabilities():
 
     full_state = dict(state, verified_capabilities=list(spec["required_capabilities"]))
     res_ok = check_completion_gate(full_state, spec)
-    assert res_ok["allowed"] is True and res_ok["reasons"] == []
+    assert not res_ok["allowed"] and "missing_reviewed_rounds" in res_ok["reasons"]
+    import hashlib
+    full_state["evaluated_revision"] = "synthetic-test"
+    full_state["reviewed_rounds"] = [
+        dict(unseen=True, headed=True, independent_review=True, revision="synthetic-test", cases=[
+            dict(objective_digest=hashlib.sha256(str(i).encode()).hexdigest(), assessment="fixture",
+                 evidence_id=str(i), adaptive=True, turns=["first","next"], capabilities=spec["required_capabilities"],
+                 matched_efforts=["Instant","Medium","High","Extra High"], scores=full_state["metrics"])
+        ]) for i in range(3)]
+    assert check_completion_gate(full_state,spec)["allowed"]
+    full_state["reviewed_rounds"][-1]["cases"][0]["scores"] = {"overall_quality_pct":100}
+    assert not check_completion_gate(full_state,spec)["allowed"]
 
 
 def test_adaptive_followup_reacts_to_response_content():

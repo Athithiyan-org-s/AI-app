@@ -68,3 +68,5 @@ node_modules/
 /desktop/package/
 /desktop/ThinkFrame-AI-Setup.exe
 /desktop/ThinkFrame.ico
+
+/eval_v49/.live/
