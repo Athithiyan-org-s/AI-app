@@ -373,8 +373,12 @@ def evaluate_semantic(turn_spec: dict[str, Any], obs: dict[str, Any]) -> dict[st
 
 def set_effort(page, effort_label: str) -> None:
     stop_map = {"Instant": 0, "Low": 1, "Medium": 2, "High": 3, "Extra High": 4}
-    page.locator("#model-pill").first.click()
-    page.wait_for_timeout(200)
+    menu = page.locator("#effort-menu")
+    for _ in range(3):
+        if menu.is_visible():
+            break
+        page.locator("#model-pill").first.click()
+        page.wait_for_timeout(250)
     if effort_label == "Auto":
         top_row = page.locator("#ms-top-row").first
         if top_row.count() and top_row.is_visible():
@@ -386,9 +390,10 @@ def set_effort(page, effort_label: str) -> None:
     elif effort_label in stop_map:
         slider = page.locator("#ms-slider")
         if slider.count():
-            slider.fill(str(stop_map[effort_label]))
-            slider.dispatch_event("input")
-            slider.dispatch_event("change")
+            slider.evaluate(
+                "(el, val) => { el.value = String(val); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }",
+                stop_map[effort_label],
+            )
     page.keyboard.press("Escape")
     page.wait_for_timeout(150)
 
