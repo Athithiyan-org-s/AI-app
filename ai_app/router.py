@@ -352,7 +352,13 @@ def classify_request(
     needs_app_dev = bool(_APP_DEV_RE.search(text))
     needs_debug = bool(_CODE_DEBUG_RE.search(text))
     needs_review = bool(_CODE_REVIEW_RE.search(text))
-    needs_coding = bool(_CODING_RE.search(text))
+    # A draft may discuss software or a school class without requesting source code.
+    correspondence = re.match(
+        r"(?i)^(?:(?:please|can you|could you)\s+)?(?:draft|compose|write|rewrite|prepare)\s+"
+        r"(?:me\s+)?(?:(?:a|an|the|this|short|brief|formal|professional|polite|concise|friendly|follow-up)\s+){0,5}"
+        r"(?:e-?mail|letter|memo|message)\b(?!\s+(?:class|parser|validator|sender|client|function|script|component|service|template in html)\b)",
+        text.strip())
+    needs_coding = bool(_CODING_RE.search(text)) and not correspondence
     needs_creative = bool(_CREATIVE_RE.search(text))
     needs_reasoning = bool(_REASONING_RE.search(text))
     needs_translation = bool(_TRANSLATION_RE.search(text))

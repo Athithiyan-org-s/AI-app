@@ -197,3 +197,14 @@ def test_reasoning_activity_tracks_only_open_private_sections():
     assert flt.reasoning_active
     assert flt.feed("</think>Answer") + flt.flush() == "Answer"
     assert not flt.reasoning_active
+
+
+def test_correspondence_about_a_class_is_a_draft():
+    from ai_app.router import classify_request
+    from ai_app.response_quality import adapt_delivery
+    for prompt in ("Draft a short email about class.", "Write a memo about API downtime."):
+        route = classify_request(prompt, has_repo=True)
+        adapt_delivery(route, prompt, [])
+        assert "code_generation" not in route.intents
+        assert route.constraints["deliverable"] in ("email", "memo")
+    assert "code_generation" in classify_request("Write an email validator in Python.").intents

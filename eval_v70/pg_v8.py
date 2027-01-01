@@ -57,6 +57,37 @@ def validate(url, root):
     assert not knowledge.retrieve_relevant_memories("river samples","b")
     assert not knowledge.retrieve_relevant_memories("river samples",None)
     assert db.search_fts_messages("178")
+    # Race two fresh processes over one synthetic checkpoint on this cluster.
+    import sys
+    import json
+    with db.session() as session:
+        session.add(Chat(id="restart",title="Test restart",title_state="manual"))
+        session.flush()
+        parent = Message(chat_id="restart", role="user", content="Explain a rain shadow.")
+        session.add(parent)
+        session.flush()
+        session.add(Message(chat_id="restart", role="assistant", parent_id=parent.id,
+            content="Air rises over the mountain and cools", generation_status="generating",
+            generation_id="pg-test", metadata_json=json.dumps({
+                "request_id":"pg-test", "restart_text":{"effort":"medium"}})))
+    probe = """
+from ai_app import api
+assert api.db.engine.url.get_backend_name() == "postgresql"
+claim = api._claim_restart()
+if claim:
+    assert claim.chat_id == "restart" and claim.source_generation_id == "pg-test"
+    print("claimed")
+"""
+    workers = [subprocess.Popen([sys.executable, "-c", probe], stdout=subprocess.PIPE, text=True)
+               for _ in range(2)]
+    results = [child.communicate(timeout=90)[0] for child in workers]
+    assert all(child.returncode == 0 for child in workers)
+    assert sum("claimed" in result.splitlines() for result in results) == 1
+    with db.session() as session:
+        saved = session.query(Message).filter_by(generation_id="pg-test").one()
+        assert saved.content == "Air rises over the mountain and cools"
+        assert saved.generation_status == "interrupted"
+    print("PASS one restart claim across two PostgreSQL clients")
     db.close()
     engine.dispose()
     print("PASS legacy migration, title, fresh connection, vector retrieval, memory deduplication and project isolation")
