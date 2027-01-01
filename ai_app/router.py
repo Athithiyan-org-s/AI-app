@@ -67,8 +67,8 @@ _PURE_ARITH_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_GEN_RE = re.compile(
-    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:(?:detailed|complete|better|system|advanced|master|professional|comprehensive|development|reusable|effective|good|perfect|best|ai|coding|high-quality)\s+){0,5}prompt)\b"
-    r"|\bprompt\s+(?:for|to)\s+(?:app|application|build|create|develop|generate|write)\b",
+    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:(?:detailed|complete|better|system|advanced|master|professional|comprehensive|development|implementation|consolidated|architectural|technical|bug[- ]fixing|ui/ux|design|research|training|autonomous|directly\s+usable|reusable|effective|good|perfect|best|ai|coding|high-quality)[,\s]+){0,8}prompt)\b"
+    r"|\bprompt\s+(?:for|to)\s+(?:app|application|build|create|develop|generate|write|an?\s+ai)\b",
     re.IGNORECASE,
 )
 _APP_DEV_RE = re.compile(
@@ -338,6 +338,8 @@ def classify_request(
 
     if needs_prompt_gen:
         intents.append("prompt_generation")
+        constraints.setdefault("deliverable", "prompt")
+        constraints.pop("only_code", None)
     if needs_app_dev:
         intents.append("application_development")
     if needs_review:

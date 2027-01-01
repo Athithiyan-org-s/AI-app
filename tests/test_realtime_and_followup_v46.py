@@ -70,6 +70,11 @@ def test_router_detects_stock_and_time_internet_needs():
     assert r5.constraints.get("line_limit") == 3
     assert r5.max_tokens <= 320
 
+    r6 = classify_request("Write a complete, consolidated, directly usable implementation prompt for an AI coding agent to build an offline FastAPI app.")
+    assert r6.primary_intent == "prompt_generation"
+    assert r6.constraints.get("deliverable") == "prompt"
+    assert not r6.constraints.get("only_code")
+
 
 def test_citation_trailing_slash_normalized():
     res = validate_response_quality(
