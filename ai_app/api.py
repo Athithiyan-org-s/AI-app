@@ -1618,16 +1618,7 @@ def _build_generation_response(
 
     timing.update(effort=effective_effort, model_role=route.model_role, context_turns=len(previous_turns))
 
-    def persist(operation):
-        from sqlalchemy.exc import OperationalError, InterfaceError, TimeoutError as PoolTimeout
-        for index in range(3):
-            try:
-                return operation()
-            except (OperationalError, InterfaceError, PoolTimeout) as exc:
-                policy.log.warning("request=%s stage=persistence failure=%s retry=%d",req_id,type(exc).__name__,index)
-                if index == 2:
-                    raise
-                time.sleep(.15 * (index+1))
+    from .recovery import persist
 
     def _save_final(content, model_name, stats_obj):
         def commit():
@@ -2479,6 +2470,7 @@ def _build_generation_response(
                 completed_cleanly = True
                 yield emit({"type":"done","request_id":req_id,"stats":last_stats,**saved_info})
                 return
+            recovery = execution.recovery
             reasoning_announced = False
             for ev in execution.stream(
                 llm_messages,
@@ -2496,6 +2488,7 @@ def _build_generation_response(
                         timing.pop("reasoning_end_ms",None)
                         reasoning_start_ts = reasoning_end_ts = thinking_started_epoch_ms = None
                         reasoning_announced = False
+                        continue
                     yield emit(ev)
                     continue
                 if ev["type"] in ("delta", "reasoning"):
@@ -2542,7 +2535,7 @@ def _build_generation_response(
                             cur_len = streamed_chars
                             if (now_m - last_checkpoint_ts) >= 1.5 or (cur_len - last_checkpoint_len) >= 400:
                                 try:
-                                    _checkpoint_assistant_message(
+                                    persist(lambda: _checkpoint_assistant_message(
                                         durable_msg_id,
                                         chat_id,
                                         "".join(parts),
@@ -2550,7 +2543,7 @@ def _build_generation_response(
                                         {**last_stats,"last_committed_sequence":published_sequence,
                                          "request_id":req_id,"attempt_id":execution.attempt_id},
                                         generation_status="generating",
-                                    )
+                                    ))
                                     last_checkpoint_ts = now_m
                                     last_checkpoint_len = cur_len
                                 except Exception as exc:
@@ -2573,31 +2566,48 @@ def _build_generation_response(
                 defer_display = not language_signal(language, tail_rem)
             if guard:
                 tail_rem = guard.feed(tail_rem, final=True)
-            if tail_rem:
+            if tail_rem and not user_cancelled:
                 parts.append(tail_rem)
-                if not defer_display and not user_cancelled and not stream_error:
+                if not defer_display and not user_cancelled:
                     yield emit({"type": "delta", "text": tail_rem})
 
-            if not stream_error:
+            if not stream_error or parts:
                 full = "".join(parts)
                 # Bound follow-up turns independently of the per-call inference cap.
                 limit = route.constraints.get("continuation_limit", 2)
                 if scope and limit:
                     limit = max(limit, 4)
                 cont_steps = 0
-                while (
-                    not user_cancelled and not stream_error
-                    and not engine.cancelled(req_id)
-                    and cont_steps < limit
-                    and last_stats.get("finish_reason") == "length"
-                    and (scope or needs_bounded_continuation(full, "length"))
-                ):
+                while not user_cancelled and not engine.cancelled(req_id):
+                    if stream_error:
+                        if not full.strip() or not recovery.wait(failure_event, len(full)):
+                            break
+                        if not defer_display and durable_msg_id is not None:
+                            full = persist(lambda: _resume_checkpoint(
+                                durable_msg_id, chat_id, full, engine.telemetry.active_model,
+                                {**last_stats, "request_id":req_id, "last_committed_sequence":published_sequence,
+                                 "attempt_id":execution.attempt_id}))
+                        if failure_event.get("code") == "out_of_memory" and engine._proc is not None:
+                            engine.stop()
+                        if not engine.is_running():
+                            role = execution.role
+                            execution.role = None
+                            execution.tried.discard(role)
+                            execution.acquire(role)
+                    elif (cont_steps >= limit or
+                          not (last_stats.get("finish_reason") == "length" and
+                               (scope or needs_bounded_continuation(full, "length"))
+                               or has_unclosed_code_fence(full))):
+                        break
                     tail, continuation_room = continuation_window(
                         full, remaining, lambda text: count_tokens(text, engine.base_url)
                     )
                     if not continuation_room or engine.cancelled(req_id):
                         break
-                    cont_steps += 1
+                    if not stream_error:
+                        cont_steps += 1
+                    stream_error = False
+                    failure_event = None
                     instruction = (
                         "Continue immediately after the last character of the answer excerpt. "
                         "Finish the current section and any remaining requested sections in order. "
@@ -2646,9 +2656,17 @@ def _build_generation_response(
                         if not defer_display:
                             yield emit({"type": "delta", "text": tail_c})
                     if len(parts) == start_count:
+                        if recovery.offset == len(full):
+                            stream_error = True
+                            failure_event = {"type":"error","code":"stream_interrupted"}
                         last_stats = before_step
                         break
                     full = "".join(parts)
+                    if durable_msg_id is not None and not defer_display and not user_cancelled:
+                        persist(lambda: _checkpoint_assistant_message(
+                            durable_msg_id, chat_id, full, engine.telemetry.active_model,
+                            {**last_stats, "request_id":req_id, "last_committed_sequence":published_sequence,
+                             "attempt_id":execution.attempt_id}, generation_status="generating", index_fts=False))
 
                 # Quality validation with at most 1 corrective retry on clear recoverable failures
                 if not stream_error and not user_cancelled and mode != "continue":
@@ -2851,6 +2869,10 @@ def _build_generation_response(
                     # The continuation partial is saved by the shared exit handler.
                     completed_cleanly = mode not in ("continue","retry")
                     yield emit({"type": "cancelled", "request_id": req_id})
+        except InterruptedError:
+            user_cancelled = True
+            failure_event = None
+            yield emit({"type":"cancelled", "request_id":req_id})
         except Exception as exc:
             policy.log.error("request=%s attempt=%s stage=generation failure=%s elapsed_ms=%s", req_id,execution.attempt_id if execution else None,type(exc).__name__,elapsed())
             friendly, code = sanitize_llm_error(str(exc))
@@ -2898,7 +2920,7 @@ def _build_generation_response(
                     except Exception as exc:
                         logging.error("Could not checkpoint %s (%s)",req_id,type(exc).__name__)
         if failure_event:
-            yield emit(failure_event)
+            yield emit({"type":"error", "code":"generation_failed", "message":"The response could not be completed."})
 
     def coordinated_stream():
         # Keep the producer alive across an HTTP disconnect. Refresh reads the
@@ -3088,6 +3110,18 @@ def _persist_assistant(
     if content:
         _index_saved_answer(msg_id, chat_id, content)
     return {"message_id": msg_id, "version_index": 0, "version_count": 1}
+
+
+def _resume_checkpoint(message_id, chat_id, content, model, meta):
+    """Resume only the committed prefix owned by this generation."""
+    _checkpoint_assistant_message(message_id, chat_id, content, model, meta)
+    with db.session() as session:
+        row = session.query(Message).filter_by(
+            id=message_id, chat_id=chat_id, role="assistant",
+            generation_id=meta["request_id"], generation_status="generating").one_or_none()
+        if row is None or row.content != content:
+            raise RuntimeError("Generation checkpoint changed")
+        return row.content
 
 
 def _checkpoint_assistant_message(

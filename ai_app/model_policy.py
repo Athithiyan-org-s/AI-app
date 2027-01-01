@@ -280,12 +280,14 @@ def bounded(name,default,upper):
 class Execution:
     """Lives only inside an acquired workload lock. Never replay tools or a released answer."""
     def __init__(self,manager,engine,optimizer,request_id,primary,reason,minimum):
+        from .recovery import Recovery
         self.engine,self.optimizer,self.request_id=engine,optimizer,request_id
         self.manager=manager
         self.primary,self.reason,self.minimum=primary,reason,minimum
         self.tried=set()
         self.remaining=bounded("ALTERNATIVE_ATTEMPTS",4,4)+1
         self.deadline=time.monotonic()+bounded("RECOVERY_SECONDS",300,600)
+        self.recovery = Recovery(engine, request_id, self.deadline)
         self.role=None
         self.runtime_profile = {}
         self.attempt=0
@@ -366,7 +368,7 @@ class Execution:
             error=None
             released=False
             finished=False
-            if available>=min(128,opts["max_tokens"]):
+            if available>=min(64,opts["max_tokens"]):
                 opts["max_tokens"]=min(available,opts["max_tokens"])
                 self.runtime_profile = dict(output_budget=opts["max_tokens"], context_limit=ctx,
                                             reasoning_allocation="shared", temperature=opts.get("temperature"),
@@ -395,6 +397,11 @@ class Execution:
                         record(self.role,"ready")
                         return
                 except Exception as exc:
+                    from .recovery import classify
+                    fault = classify(exc)
+                    code = {"memory":"out_of_memory","context":"context_limit",
+                            "transport":"stream_interrupted"}.get(fault, "generation_failed")
+                    error = {"type":"error","code":code,"message":"The response could not be completed."}
                     log.info("attempt=%s failure=%s",self.attempt_id,type(exc).__name__)
                 finally:
                     if health.get(self.role,{}).get("state")=="inference":
@@ -404,14 +411,27 @@ class Execution:
                 return
             if section_buffered and not finished:
                 released=False
-            if available>=128:
+            if not released and error and error.get("code") == "context_limit":
+                # Keep the prompt intact and reduce only the speculative output allowance.
+                if opts["max_tokens"] > 64 and self.recovery.wait(error):
+                    kwargs["max_tokens"] = max(64, opts["max_tokens"] // 2)
+                    continue
+                yield error
+                return
+            if error and error.get("code") == "generation_failed":
+                yield error
+                return
+            if available>=64 and not released:
                 record(self.role,"failed")
-                if not released and self.engine._proc is not None:
+                if self.engine._proc is not None:
                     self.engine.stop()
             if not released and self.remaining and time.monotonic()<self.deadline:
                 # A transport timeout does not invalidate the file identity stamp.
                 self.role=None
                 try:
+                    if not self.recovery.wait(error or {"code":"stream_interrupted"}):
+                        yield {"type":"error","code":"generation_failed","message":"The response could not be completed."}
+                        return
                     yield {"type":"status","phase":"recovering","attempt_id":self.attempt_id}
                     self.acquire()
                     yield {"type":"status","phase":"preparing","attempt_id":self.attempt_id}

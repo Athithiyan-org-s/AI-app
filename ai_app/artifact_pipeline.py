@@ -446,7 +446,11 @@ def _stream_llm_text(engine: Any, messages: list[dict[str, str]], *, max_tokens:
     """Stream text from engine while yielding periodic heartbeats."""
     chunks: list[str] = []
     last_hb = time.monotonic()
-    for ev in engine.stream_chat(messages, max_tokens=max_tokens, temperature=temperature, request_id=req_id):
+    from .recovery import Recovery
+    for ev in Recovery(engine, req_id).buffered(messages, max_tokens=max_tokens, temperature=temperature):
+        if ev["type"] == "discard_draft":
+            chunks.clear()
+            continue
         if ev.get("type") == "cancelled" or engine.cancelled(req_id):
             db.update_artifact(artifact_id, status="cancelled", validation_status="invalid")
             raise InterruptedError("Artifact generation cancelled.")
