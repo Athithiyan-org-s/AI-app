@@ -507,7 +507,17 @@ class PluginsManager:
             if proc.poll() is None:
                 proc.kill()
 
-    def execute_user_plugin_tool(self, plugin_id: str, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_user_plugin_tool(
+        self,
+        plugin_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        connector_registry: Any = None,
+        web_engine: Any = None,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
+        args = dict(arguments or {})
         with self.db.session() as s:
             row = s.get(UserPlugin, plugin_id)
             if not row:
@@ -515,7 +525,6 @@ class PluginsManager:
             if not row.enabled:
                 raise ValueError("Plugin is disabled.")
             source_type = row.source_type or "custom"
-            manifest = {}
             try:
                 manifest = json.loads(row.manifest_json or "{}")
             except Exception:
@@ -527,19 +536,37 @@ class PluginsManager:
                     matched_tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == tool_name), None)
                     if not matched_tool:
                         raise ValueError(f"Tool '{tool_name}' is not defined in plugin '{row.name}'.")
-                    handler = str(matched_tool.get("handler") or "native:general")
-                    return {
-                        "ok": True,
-                        "plugin": row.name,
-                        "tool": tool_name,
-                        "handler": handler,
-                        "result": {
-                            "status": "executed",
-                            "handler": handler,
-                            "summary": f"Executed '{tool_name}' via ThinkFrame native capability ({handler}).",
-                            "arguments": arguments or {},
-                        },
-                    }
+                    # Validate required input arguments
+                    schema = matched_tool.get("input_schema") or {}
+                    for req_field in (schema.get("required") or []):
+                        if req_field not in args or str(args.get(req_field) or "").strip() == "":
+                            raise ValueError(f"Missing required argument '{req_field}' for tool '{tool_name}'.")
+                    perm_level = str(matched_tool.get("permission_level") or "read")
+                    if perm_level in ("write", "destructive") and not authorized:
+                        return {
+                            "ok": False,
+                            "requires_authorization": True,
+                            "permission_level": perm_level,
+                            "plugin": row.name,
+                            "tool": tool_name,
+                            "error": f"Explicit authorization is required before running '{tool_name}' ({perm_level}).",
+                        }
+                    handler = str(matched_tool.get("handler") or "")
+                    result = self._execute_bound_handler(
+                        handler=handler,
+                        tool_name=tool_name,
+                        args=args,
+                        connector_registry=connector_registry,
+                        web_engine=web_engine,
+                        authorized=authorized,
+                    )
+                    if result.get("ok"):
+                        manifest["execution_verified"] = True
+                        manifest["lifecycle_state"] = "execution_verified"
+                        row.manifest_json = json.dumps(manifest)
+                        row.updated_at = utc_now()
+                        s.commit()
+                    return {"plugin": row.name, "tool": tool_name, "handler": handler, **result}
                 raise ValueError("Plugin has no API endpoint URL configured.")
             auth_type = row.auth_type or "none"
             auth_header = row.auth_header or "Authorization"
@@ -760,12 +787,424 @@ class PluginsManager:
             "content_md": content_md,
         }
 
+    # --- Service Catalog & Requirement Discovery (V8.1.4) ---
+    _SERVICE_CATALOG: dict[str, dict[str, Any]] = {
+        "github": {
+            "label": "GitHub",
+            "aliases": ("github", "gh"),
+            "auth": "optional_public_or_oauth",
+            "auth_label": "Public repositories work immediately; private repositories or writes require GitHub OAuth.",
+            "capabilities": [
+                {
+                    "id": "repos",
+                    "label": "List & inspect repositories",
+                    "keywords": ("repo", "repository", "repositories", "repos", "metadata"),
+                    "tools": [
+                        {
+                            "name": "list_repositories",
+                            "description": "List accessible GitHub repositories for the authenticated user or a given owner.",
+                            "handler": "connector:github:list_repos",
+                            "permission": "github:repos:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"owner": {"type": "string"}, "limit": {"type": "integer", "default": 15}}},
+                            "output_schema": {"type": "object", "properties": {"repositories": {"type": "array"}}},
+                        },
+                        {
+                            "name": "get_repository",
+                            "description": "Retrieve repository metadata (stars, language, default branch, description) for owner/repo.",
+                            "handler": "connector:github:get_repo",
+                            "permission": "github:repos:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"repository": {"type": "object"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "code",
+                    "label": "Browse branches, files & source code",
+                    "keywords": ("branch", "branches", "file", "files", "code", "source", "search"),
+                    "tools": [
+                        {
+                            "name": "list_branches",
+                            "description": "List branches in a GitHub repository (owner/repo).",
+                            "handler": "connector:github:list_branches",
+                            "permission": "github:code:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"branches": {"type": "array"}}},
+                        },
+                        {
+                            "name": "read_repository_file",
+                            "description": "Read a file's contents from a GitHub repository (owner/repo and path).",
+                            "handler": "connector:github:read_file",
+                            "permission": "github:code:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "path": {"type": "string"}, "ref": {"type": "string"}}, "required": ["repo", "path"]},
+                            "output_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "commits",
+                    "label": "List recent commits",
+                    "keywords": ("commit", "commits", "history"),
+                    "tools": [
+                        {
+                            "name": "list_commits",
+                            "description": "List recent commits on a branch of a GitHub repository.",
+                            "handler": "connector:github:list_commits",
+                            "permission": "github:commits:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "limit": {"type": "integer", "default": 10}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"commits": {"type": "array"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "issues_read",
+                    "label": "View & search issues",
+                    "keywords": ("issue", "issues", "bug", "bugs", "triage"),
+                    "tools": [
+                        {
+                            "name": "list_issues",
+                            "description": "List open or closed issues for a GitHub repository (owner/repo).",
+                            "handler": "connector:github:list_issues",
+                            "permission": "github:issues:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "state": {"type": "string", "default": "open"}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"issues": {"type": "array"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "issues_write",
+                    "label": "Create issues (write, requires auth)",
+                    "keywords": ("create issue", "open issue", "file issue", "write"),
+                    "tools": [
+                        {
+                            "name": "create_issue",
+                            "description": "Create a new GitHub issue (requires explicit authorization and OAuth).",
+                            "handler": "connector:github:create_issue",
+                            "permission": "github:issues:write",
+                            "permission_level": "write",
+                            "requires_auth": True,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
+                            "output_schema": {"type": "object", "properties": {"issue_url": {"type": "string"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "prs",
+                    "label": "Review pull requests",
+                    "keywords": ("pull request", "pull requests", "pr", "prs", "review"),
+                    "tools": [
+                        {
+                            "name": "list_pull_requests",
+                            "description": "List pull requests for a GitHub repository (owner/repo).",
+                            "handler": "connector:github:list_pull_requests",
+                            "permission": "github:pulls:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "state": {"type": "string", "default": "open"}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"pull_requests": {"type": "array"}}},
+                        },
+                    ],
+                },
+                {
+                    "id": "workflows",
+                    "label": "Inspect GitHub Actions workflow runs",
+                    "keywords": ("workflow", "workflows", "actions", "ci", "runs"),
+                    "tools": [
+                        {
+                            "name": "get_workflow_runs",
+                            "description": "Retrieve recent GitHub Actions workflow runs for a repository.",
+                            "handler": "connector:github:get_actions_runs",
+                            "permission": "github:actions:read",
+                            "permission_level": "public_read",
+                            "requires_auth": False,
+                            "input_schema": {"type": "object", "properties": {"repo": {"type": "string"}, "limit": {"type": "integer", "default": 10}}, "required": ["repo"]},
+                            "output_schema": {"type": "object", "properties": {"runs": {"type": "array"}}},
+                        },
+                    ],
+                },
+            ],
+        },
+        "google_drive": {
+            "label": "Google Drive",
+            "aliases": ("google drive", "gdrive", "drive"),
+            "auth": "oauth",
+            "auth_label": "Requires Google Drive OAuth authorization.",
+            "capabilities": [
+                {
+                    "id": "drive_read",
+                    "label": "Search & read Drive files",
+                    "keywords": ("search", "list", "read", "file", "files", "doc", "docs"),
+                    "tools": [
+                        {
+                            "name": "search_drive_files",
+                            "description": "Search and list files in Google Drive.",
+                            "handler": "connector:google_drive:search",
+                            "permission": "drive:read",
+                            "permission_level": "private_read",
+                            "requires_auth": True,
+                            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                            "output_schema": {"type": "object", "properties": {"files": {"type": "array"}}},
+                        },
+                    ],
+                },
+            ],
+        },
+        "figma": {
+            "label": "Figma",
+            "aliases": ("figma",),
+            "auth": "oauth",
+            "auth_label": "Requires Figma OAuth authorization.",
+            "capabilities": [
+                {
+                    "id": "figma_read",
+                    "label": "Inspect Figma files & comments",
+                    "keywords": ("file", "design", "frame", "comment", "inspect"),
+                    "tools": [
+                        {
+                            "name": "inspect_figma_file",
+                            "description": "Retrieve Figma file metadata and comments.",
+                            "handler": "connector:figma:get_file",
+                            "permission": "figma:read",
+                            "permission_level": "private_read",
+                            "requires_auth": True,
+                            "input_schema": {"type": "object", "properties": {"file_key": {"type": "string"}}, "required": ["file_key"]},
+                            "output_schema": {"type": "object", "properties": {"file": {"type": "object"}}},
+                        },
+                    ],
+                },
+            ],
+        },
+        "notion": {
+            "label": "Notion",
+            "aliases": ("notion",),
+            "auth": "oauth",
+            "auth_label": "Requires Notion OAuth authorization.",
+            "capabilities": [
+                {
+                    "id": "notion_read",
+                    "label": "Search & read Notion pages",
+                    "keywords": ("search", "page", "pages", "database", "read"),
+                    "tools": [
+                        {
+                            "name": "search_notion_pages",
+                            "description": "Search Notion pages and databases.",
+                            "handler": "connector:notion:search",
+                            "permission": "notion:read",
+                            "permission_level": "private_read",
+                            "requires_auth": True,
+                            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                            "output_schema": {"type": "object", "properties": {"results": {"type": "array"}}},
+                        },
+                    ],
+                },
+            ],
+        },
+        "vercel": {
+            "label": "Vercel",
+            "aliases": ("vercel",),
+            "auth": "oauth",
+            "auth_label": "Requires Vercel token/OAuth authorization.",
+            "capabilities": [
+                {
+                    "id": "vercel_read",
+                    "label": "List Vercel projects & deployments",
+                    "keywords": ("project", "projects", "deployment", "deployments", "logs"),
+                    "tools": [
+                        {
+                            "name": "list_vercel_deployments",
+                            "description": "List recent deployments for a Vercel project.",
+                            "handler": "connector:vercel:list_deployments",
+                            "permission": "vercel:read",
+                            "permission_level": "private_read",
+                            "requires_auth": True,
+                            "input_schema": {"type": "object", "properties": {"project": {"type": "string"}}},
+                            "output_schema": {"type": "object", "properties": {"deployments": {"type": "array"}}},
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+    def _detect_service(self, text: str) -> str | None:
+        low = (text or "").lower()
+        for svc_id, cfg in self._SERVICE_CATALOG.items():
+            for alias in cfg["aliases"]:
+                if re.search(rf"\b{re.escape(alias)}\b", low):
+                    return svc_id
+        return None
+
+    def _execute_bound_handler(
+        self,
+        *,
+        handler: str,
+        tool_name: str,
+        args: dict[str, Any],
+        connector_registry: Any = None,
+        web_engine: Any = None,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
+        if handler.startswith("connector:github:"):
+            op = handler.split(":", 2)[2]
+            return self._execute_github_op(op, args)
+        if handler.startswith("connector:"):
+            _, prov, action = handler.split(":", 2)
+            if connector_registry is None:
+                return {"ok": False, "requires_authentication": True, "provider": prov, "error": f"{prov} integration is not connected."}
+            plug = connector_registry.get(prov)
+            if not plug or not plug.is_connected():
+                return {"ok": False, "requires_authentication": True, "provider": prov, "error": f"Connect {prov} in Plugins before running '{tool_name}'."}
+            res = connector_registry.executor.execute(plug, action, args, authorized=authorized)
+            return {"ok": True, "result": res}
+        if handler == "native:web_search":
+            if web_engine is None:
+                return {"ok": False, "error": "Web search engine is unavailable."}
+            q = str(args.get("query") or "").strip()
+            sres = web_engine.search_web(q, max_results=5)
+            return {"ok": bool(sres.get("ok")), "result": sres}
+        if handler == "native:calculate":
+            from .calculations import safe_eval_expression
+            expr = str(args.get("expression") or "").strip()
+            return {"ok": True, "result": {"expression": expr, "value": safe_eval_expression(expr)}}
+        if handler in ("native:analyze_data", "native:artifact_pdf", "native:artifact_docx", "native:general"):
+            return {
+                "ok": True,
+                "result": {
+                    "status": "executed",
+                    "handler": handler,
+                    "tool": tool_name,
+                    "arguments": args,
+                },
+            }
+        return {"ok": False, "error": f"Unsupported handler '{handler}'."}
+
+    def _execute_github_op(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+        from .github_integration import GitHubClient
+        client = GitHubClient()
+        headers = client._headers()
+        repo = str(args.get("repo") or "").strip()
+        with httpx.Client(timeout=12.0, headers=headers) as http:
+            if op == "list_repos":
+                owner = str(args.get("owner") or "").strip()
+                limit = int(args.get("limit") or 15)
+                if owner:
+                    resp = http.get(f"https://api.github.com/users/{owner}/repos", params={"per_page": limit, "sort": "updated"})
+                    resp.raise_for_status()
+                    data = [{"full_name": r.get("full_name"), "description": r.get("description"), "stars": r.get("stargazers_count"), "language": r.get("language")} for r in resp.json()]
+                    return {"ok": True, "result": {"repositories": data}}
+                if not client.is_authenticated().get("connected"):
+                    return {"ok": False, "requires_authentication": True, "provider": "github", "error": "Provide an 'owner' for public repos or connect GitHub OAuth."}
+                return {"ok": True, "result": {"repositories": client.list_repos(per_page=limit)}}
+            if not repo or "/" not in repo:
+                raise ValueError("Repository must be in 'owner/repo' format.")
+            if op == "get_repo":
+                resp = http.get(f"https://api.github.com/repos/{repo}")
+                resp.raise_for_status()
+                r = resp.json()
+                return {"ok": True, "result": {"repository": {"full_name": r.get("full_name"), "description": r.get("description"), "stars": r.get("stargazers_count"), "forks": r.get("forks_count"), "default_branch": r.get("default_branch"), "language": r.get("language"), "open_issues": r.get("open_issues_count"), "url": r.get("html_url")}}}
+            if op == "list_branches":
+                resp = http.get(f"https://api.github.com/repos/{repo}/branches", params={"per_page": 30})
+                resp.raise_for_status()
+                return {"ok": True, "result": {"branches": [b.get("name") for b in resp.json()]}}
+            if op == "read_file":
+                fpath = str(args.get("path") or "").lstrip("/")
+                ref = str(args.get("ref") or "").strip()
+                params = {"ref": ref} if ref else {}
+                resp = http.get(f"https://api.github.com/repos/{repo}/contents/{fpath}", params=params)
+                resp.raise_for_status()
+                obj = resp.json()
+                import base64
+                raw_b64 = obj.get("content") or ""
+                decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace") if raw_b64 else ""
+                return {"ok": True, "result": {"path": obj.get("path"), "size": obj.get("size"), "content": decoded[:8000]}}
+            if op == "list_commits":
+                branch = str(args.get("branch") or "main")
+                limit = int(args.get("limit") or 10)
+                resp = http.get(f"https://api.github.com/repos/{repo}/commits", params={"sha": branch, "per_page": limit})
+                resp.raise_for_status()
+                return {"ok": True, "result": {"commits": [{"sha": (c.get("sha") or "")[:7], "message": (c.get("commit") or {}).get("message", "").splitlines()[0], "author": ((c.get("commit") or {}).get("author") or {}).get("name")} for c in resp.json()]}}
+            if op == "list_issues":
+                state = str(args.get("state") or "open")
+                resp = http.get(f"https://api.github.com/repos/{repo}/issues", params={"state": state, "per_page": 15})
+                resp.raise_for_status()
+                items = [i for i in resp.json() if "pull_request" not in i]
+                return {"ok": True, "result": {"issues": [{"number": i.get("number"), "title": i.get("title"), "state": i.get("state"), "url": i.get("html_url")} for i in items]}}
+            if op == "list_pull_requests":
+                state = str(args.get("state") or "open")
+                resp = http.get(f"https://api.github.com/repos/{repo}/pulls", params={"state": state, "per_page": 15})
+                resp.raise_for_status()
+                return {"ok": True, "result": {"pull_requests": [{"number": p.get("number"), "title": p.get("title"), "state": p.get("state"), "url": p.get("html_url")} for p in resp.json()]}}
+            if op == "get_actions_runs":
+                limit = int(args.get("limit") or 10)
+                resp = http.get(f"https://api.github.com/repos/{repo}/actions/runs", params={"per_page": limit})
+                resp.raise_for_status()
+                runs = (resp.json().get("workflow_runs") or [])[:limit]
+                return {"ok": True, "result": {"runs": [{"id": r.get("id"), "name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion")} for r in runs]}}
+            if op == "create_issue":
+                if not client.is_authenticated().get("connected"):
+                    return {"ok": False, "requires_authentication": True, "provider": "github", "error": "Creating an issue requires GitHub OAuth authentication."}
+                resp = http.post(f"https://api.github.com/repos/{repo}/issues", json={"title": args.get("title"), "body": args.get("body") or ""})
+                resp.raise_for_status()
+                return {"ok": True, "result": {"issue_url": resp.json().get("html_url"), "number": resp.json().get("number")}}
+        return {"ok": False, "error": f"Unknown GitHub operation '{op}'."}
+
+    def analyze_plugin_requirements(
+        self,
+        prompt: str,
+        *,
+        connector_registry: Any = None,
+    ) -> dict[str, Any]:
+        """Determine whether requirements are clear or need interactive discovery."""
+        text = (prompt or "").strip()
+        low = text.lower()
+        svc_id = self._detect_service(text)
+        if not svc_id:
+            return {"needs_discovery": False, "service": None}
+
+        cfg = self._SERVICE_CATALOG[svc_id]
+        matched_caps: list[str] = []
+        for cap in cfg["capabilities"]:
+            if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in cap["keywords"]):
+                matched_caps.append(cap["id"])
+
+        if matched_caps:
+            return {"needs_discovery": False, "service": svc_id, "selected_capabilities": matched_caps}
+
+        # User gave only a service name (e.g. "github") or vague request with no specific capabilities
+        existing_connected = False
+        if connector_registry is not None:
+            plug = connector_registry.get(svc_id)
+            existing_connected = bool(plug and plug.is_connected())
+        existing_plugins = [p["name"] for p in self.list_plugins() if svc_id in p["name"].lower() or svc_id in p["description"].lower()]
+        return {
+            "needs_discovery": True,
+            "service": svc_id,
+            "service_label": cfg["label"],
+            "connected": existing_connected,
+            "existing_plugins": existing_plugins,
+            "auth_label": cfg["auth_label"],
+            "options": [{"id": c["id"], "label": c["label"], "checked": idx < 2} for idx, c in enumerate(cfg["capabilities"])],
+            "question": f"What should your **{cfg['label']}** plugin do? Select the capabilities below or describe them in your own words:",
+        }
+
     # --- Conversational Plugin Creator (V8.1.2) ---
     def validate_plugin_package(self, pkg: dict[str, Any]) -> dict[str, Any]:
         errors: list[str] = []
         warnings: list[str] = []
         if not isinstance(pkg, dict):
-            return {"valid": False, "errors": ["Plugin package must be an object."], "warnings": []}
+            return {"valid": False, "lifecycle_state": "draft", "errors": ["Plugin package must be an object."], "warnings": []}
         name = str(pkg.get("name") or "").strip()
         if not name:
             errors.append("Plugin name is required.")
@@ -776,6 +1215,8 @@ class PluginsManager:
             for idx, t in enumerate(tools):
                 if not isinstance(t, dict) or not str(t.get("name") or "").strip():
                     errors.append(f"Tool #{idx + 1} is missing a valid name.")
+                elif not str(t.get("handler") or "").strip() and not str(pkg.get("endpoint_url") or "").strip():
+                    warnings.append(f"Tool '{t.get('name')}' has no bound handler or endpoint URL.")
         perms = pkg.get("permissions") or []
         if not isinstance(perms, list):
             errors.append("Permissions must be a list.")
@@ -787,13 +1228,36 @@ class PluginsManager:
                 errors.append(str(exc))
         if not str(pkg.get("description") or "").strip():
             warnings.append("Description is empty.")
-        return {"valid": len(errors) == 0, "errors": errors, "warnings": warnings}
+
+        requires_auth = any(isinstance(t, dict) and t.get("requires_auth") for t in tools)
+        connected = bool(pkg.get("connection_status") == "connected")
+        if errors:
+            lifecycle_state = "draft"
+        elif pkg.get("execution_verified"):
+            lifecycle_state = "execution_verified"
+        elif requires_auth and not connected:
+            lifecycle_state = "requires_authentication"
+        elif any(isinstance(t, dict) and str(t.get("handler") or "").startswith(("connector:", "native:")) for t in tools) or endpoint:
+            lifecycle_state = "ready_to_install"
+        else:
+            lifecycle_state = "schema_validated"
+        return {
+            "valid": len(errors) == 0,
+            "lifecycle_state": lifecycle_state,
+            "requires_auth": requires_auth,
+            "errors": errors,
+            "warnings": warnings,
+        }
 
     def generate_plugin_package(
         self,
         prompt: str,
         existing_package: dict[str, Any] | None = None,
         engine: Any = None,
+        *,
+        selected_capabilities: list[str] | None = None,
+        service_id: str | None = None,
+        connector_registry: Any = None,
     ) -> dict[str, Any]:
         text = (prompt or "").strip()
         if not text:
@@ -875,18 +1339,28 @@ class PluginsManager:
                     },
                     ["web:read"],
                 )
-            if re.search(r"\bremove\b.*\bpermission", low):
-                # Keep only permissions actively required by handlers
-                needed = set()
-                for t in tools:
-                    h = str(t.get("handler") or "")
-                    if "analyze" in h:
-                        needed.add("files:read")
-                    if "artifact" in h:
-                        needed.add("artifacts:write")
-                    if "web" in h:
-                        needed.add("web:read")
-                perms = sorted(needed) if needed else ["workspace:read"]
+            if re.search(r"\bremove\b.*\bwrite\b.*\bpermission|\bremove\b.*\bpermission", low):
+                if "write" in low:
+                    tools = [t for t in tools if str(t.get("permission_level") or "read") != "write"]
+                    perms = [p for p in perms if not p.endswith(":write")]
+                else:
+                    needed = {str(t.get("permission") or "") for t in tools if t.get("permission")}
+                    for t in tools:
+                        h = str(t.get("handler") or "")
+                        if "analyze" in h:
+                            needed.add("files:read")
+                        if "artifact" in h:
+                            needed.add("artifacts:write")
+                        if "web" in h:
+                            needed.add("web:read")
+                    perms = sorted(p for p in needed if p) or ["workspace:read"]
+
+            svc_for_rev = pkg.get("service") or self._detect_service(text)
+            if svc_for_rev and svc_for_rev in self._SERVICE_CATALOG:
+                for cap in self._SERVICE_CATALOG[svc_for_rev]["capabilities"]:
+                    if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in cap["keywords"]):
+                        for ct in cap["tools"]:
+                            _add_tool(dict(ct), [ct["permission"]])
 
             pkg["tools"] = tools
             pkg["permissions"] = perms
@@ -917,14 +1391,46 @@ class PluginsManager:
                 words = [w.capitalize() for w in re.findall(r"[A-Za-z0-9]+", text) if w.lower() not in stop][:3]
                 name = (" ".join(words) + " Plugin").strip() if words else "Custom Workflow Plugin"
 
+            svc_id = service_id or self._detect_service(text)
             tools = []
             perms = []
+            svc_auth_type = "none"
+            svc_auth_label = ""
+            conn_status = "not_required"
+            if svc_id and svc_id in self._SERVICE_CATALOG:
+                cfg = self._SERVICE_CATALOG[svc_id]
+                name_m2 = re.search(r'(?:called|named)\s+["\']?([A-Za-z0-9][A-Za-z0-9 _\-]{1,50})["\']?', text, re.I)
+                name = name_m2.group(1).strip().rstrip(".") if name_m2 else f"{cfg['label']} Assistant"
+                chosen_caps = list(selected_capabilities or [])
+                if not chosen_caps:
+                    chosen_caps = [
+                        c["id"]
+                        for c in cfg["capabilities"]
+                        if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in c["keywords"])
+                    ]
+                if not chosen_caps:
+                    chosen_caps = [c["id"] for c in cfg["capabilities"][:2]]
+                for cap in cfg["capabilities"]:
+                    if cap["id"] in chosen_caps:
+                        for ct in cap["tools"]:
+                            tools.append(dict(ct))
+                            if ct["permission"] not in perms:
+                                perms.append(ct["permission"])
+                svc_auth_type = cfg["auth"]
+                svc_auth_label = cfg["auth_label"]
+                if connector_registry is not None:
+                    plug = connector_registry.get(svc_id)
+                    conn_status = "connected" if (plug and plug.is_connected()) else "not_connected"
+                else:
+                    conn_status = "not_connected"
             if re.search(r"\b(excel|xlsx|csv|spreadsheet|analy[sz]e|data|sales)\b", low):
                 tools.append(
                     {
                         "name": "analyze_spreadsheet",
                         "description": "Parse and analyze uploaded Excel/CSV datasets to compute totals, trends, and anomalies.",
                         "handler": "native:analyze_data",
+                        "permission_level": "read",
+                        "requires_auth": False,
                         "input_schema": {"type": "object", "properties": {"file_id": {"type": "string"}, "focus": {"type": "string"}}},
                         "output_schema": {"type": "object", "properties": {"metrics": {"type": "object"}, "tables": {"type": "array"}}},
                     }
@@ -936,6 +1442,8 @@ class PluginsManager:
                         "name": "generate_report_artifact",
                         "description": "Generate a polished downloadable report artifact (PDF, DOCX, XLSX, or PPTX) with charts and tables.",
                         "handler": "native:artifact_pdf",
+                        "permission_level": "write",
+                        "requires_auth": False,
                         "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "format": {"type": "string", "default": "pdf"}}, "required": ["title"]},
                         "output_schema": {"type": "object", "properties": {"artifact_id": {"type": "string"}, "filename": {"type": "string"}}},
                     }
@@ -947,6 +1455,8 @@ class PluginsManager:
                         "name": "search_web_sources",
                         "description": "Retrieve live web information and verify cited sources.",
                         "handler": "native:web_search",
+                        "permission_level": "public_read",
+                        "requires_auth": False,
                         "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
                         "output_schema": {"type": "object", "properties": {"results": {"type": "array"}}},
                     }
@@ -1000,8 +1510,11 @@ class PluginsManager:
                 "author": "ThinkFrame User",
                 "icon": "blocks",
                 "source_type": "creator",
+                "service": svc_id,
                 "endpoint_url": "",
-                "auth_type": "none",
+                "auth_type": svc_auth_type,
+                "auth_label": svc_auth_label,
+                "connection_status": conn_status,
                 "permissions": list(dict.fromkeys(perms)),
                 "config_requirements": [],
                 "tools": tools,

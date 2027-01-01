@@ -3810,6 +3810,34 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   white-space: pre-wrap;
 }
 
+.plugin-req-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.plugin-req-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.plugin-preview-section {
+  margin: 8px 0;
+  font-size: 13px;
+}
+
+.plugin-preview-tools {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .plugin-form-body {
   display: flex;
   flex-direction: column;

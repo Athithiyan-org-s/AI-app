@@ -31,6 +31,7 @@ const state = {
   attachedResources: [],
   selectedCapability: null,
   activePluginPackage: null,
+  pendingPluginRequirementSelection: null,
   activeRequestId: null, // Track current request ID for deduplication
   chatGenerations: new Map(), // chatId -> { state, requestId, phase, cancelFn, controller }
   pendingNewChatGen: null,
@@ -2279,6 +2280,9 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
           entry.addArtifactCard(artifact);
         }
       }
+      if (savedStats?.plugin_requirements && !savedStats?.plugin_package) {
+        renderPluginRequirementsCard(entry, savedStats.plugin_requirements);
+      }
       if (savedStats?.plugin_package) {
         renderPluginPackageCard(entry, savedStats.plugin_package);
       }
@@ -3625,6 +3629,7 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
     else if (event.type === "tool_status") onToolStatus?.(event);
     else if (event.type === "artifact") onArtifact?.(event.artifact);
     else if (event.type === "plugin_package") owner.onPluginPackage?.(event.package);
+    else if (event.type === "plugin_requirements") owner.onPluginRequirements?.(event.requirements);
     else if (event.type === "skill_draft") owner.onSkillDraft?.(event.draft);
     else if (event.type === "stats") onStats?.(event.stats);
     else if (event.type === "cancelled") {
@@ -3966,7 +3971,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         selected_plugins: explicitPlugins,
         selected_capability: state.selectedCapability || null,
         existing_plugin_package: state.activePluginPackage || null,
+        plugin_requirement_selection: state.pendingPluginRequirementSelection || null,
       };
+      state.pendingPluginRequirementSelection = null;
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
       if (reqType === "chat") {
         payload.message = message;
@@ -4084,6 +4091,10 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
             if (!pkg) return;
             state.activePluginPackage = pkg;
             if (answer) renderPluginPackageCard(answer, pkg);
+          },
+          onPluginRequirements(reqInfo) {
+            if (!reqInfo || !answer) return;
+            renderPluginRequirementsCard(answer, reqInfo);
           },
           onSkillDraft(draft) {
             if (!draft || !answer) return;
@@ -7857,17 +7868,124 @@ function openPluginPreviewDialog(pkg) {
   if (!dlg || !body || !pkg) return;
   if ($("plugin-preview-title")) $("plugin-preview-title").textContent = `${pkg.name || "Plugin"} (v${pkg.version || "1.0.0"})`;
   body.replaceChildren();
+
   const desc = document.createElement("p");
   desc.textContent = pkg.description || "";
-  const perms = document.createElement("div");
-  perms.innerHTML = `<strong>Permissions:</strong> ${(pkg.permissions || []).join(", ") || "None"}`;
+  body.append(desc);
+
+  const val = pkg.validation || {};
+  const stateLabels = {
+    draft: "Draft",
+    schema_validated: "Schema validated",
+    implementation_validated: "Implementation validated",
+    requires_authentication: "Requires authentication",
+    requires_configuration: "Requires configuration",
+    ready_to_install: "Ready to install",
+    installed: "Installed",
+    connected: "Connected",
+    execution_verified: "Execution verified",
+  };
+  const statusDiv = document.createElement("div");
+  statusDiv.className = "plugin-preview-section";
+  statusDiv.innerHTML = `<strong>Status:</strong> ${stateLabels[val.lifecycle_state] || "Ready to install"}` + (pkg.auth_label ? `<div class="plugin-pkg-meta">${pkg.auth_label}</div>` : "");
+  body.append(statusDiv);
+
+  const toolsSec = document.createElement("div");
+  toolsSec.className = "plugin-preview-section";
   const toolsH = document.createElement("div");
   toolsH.innerHTML = `<strong>Tools (${(pkg.tools || []).length}):</strong>`;
+  const ul = document.createElement("ul");
+  ul.className = "plugin-preview-tools";
+  for (const t of (pkg.tools || [])) {
+    const li = document.createElement("li");
+    const reqArgs = (t.input_schema?.required || []).join(", ");
+    li.innerHTML = `<code>${t.name}</code> — ${t.description || ""}` + (reqArgs ? ` <span class="plugin-pkg-meta">(inputs: ${reqArgs})</span>` : "");
+    ul.append(li);
+  }
+  toolsSec.append(toolsH, ul);
+  body.append(toolsSec);
+
+  const permsSec = document.createElement("div");
+  permsSec.className = "plugin-preview-section";
+  permsSec.innerHTML = `<strong>Permissions:</strong> ${(pkg.permissions || []).map(p => `<code>${p}</code>`).join(" ") || "None"}`;
+  body.append(permsSec);
+
+  if (Array.isArray(pkg.skills) && pkg.skills.length) {
+    const skSec = document.createElement("div");
+    skSec.className = "plugin-preview-section";
+    skSec.innerHTML = `<strong>Supporting Skills (${pkg.skills.length}):</strong> ${pkg.skills.map(s => s.name).join(", ")}`;
+    body.append(skSec);
+  }
+
+  const adv = document.createElement("details");
+  adv.className = "plugin-detail-scopes";
+  const sum = document.createElement("summary");
+  sum.textContent = "Advanced: Technical Manifest (JSON)";
   const pre = document.createElement("pre");
   pre.className = "plugin-preview-pre";
   pre.textContent = JSON.stringify(pkg.files?.["manifest.json"] ? JSON.parse(pkg.files["manifest.json"]) : pkg, null, 2);
-  body.append(desc, perms, toolsH, pre);
+  adv.append(sum, pre);
+  body.append(adv);
   if (!dlg.open) dlg.showModal();
+}
+
+function renderPluginRequirementsCard(entry, reqInfo) {
+  if (!entry?.artifactList || !reqInfo || !Array.isArray(reqInfo.options)) return;
+  entry.artifactList.querySelectorAll(".plugin-req-card").forEach(el => el.remove());
+  const card = document.createElement("div");
+  card.className = "plugin-pkg-card plugin-req-card";
+
+  const title = document.createElement("div");
+  title.className = "plugin-pkg-title";
+  title.innerHTML = `${_CAP_META.plugin_creator.icon}<span>${reqInfo.service_label || "Plugin"} Capabilities</span>` +
+    (reqInfo.connected ? '<span class="plugin-status-pill is-connected">Connected</span>' : '<span class="plugin-status-pill">Not connected</span>');
+  card.append(title);
+
+  if (reqInfo.auth_label) {
+    const authNote = document.createElement("div");
+    authNote.className = "plugin-pkg-meta";
+    authNote.textContent = reqInfo.auth_label;
+    card.append(authNote);
+  }
+
+  const optsWrap = document.createElement("div");
+  optsWrap.className = "plugin-req-options";
+  for (const opt of reqInfo.options) {
+    const lbl = document.createElement("label");
+    lbl.className = "plugin-req-opt";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = opt.id;
+    cb.checked = Boolean(opt.checked);
+    const span = document.createElement("span");
+    span.textContent = opt.label;
+    lbl.append(cb, span);
+    optsWrap.append(lbl);
+  }
+  card.append(optsWrap);
+
+  const actions = document.createElement("div");
+  actions.className = "plugin-pkg-actions";
+  const genBtn = document.createElement("button");
+  genBtn.type = "button";
+  genBtn.className = "action-btn retry-emphasis";
+  genBtn.textContent = `Create ${reqInfo.service_label || ""} plugin`.trim();
+  genBtn.addEventListener("click", () => {
+    const selected = [...optsWrap.querySelectorAll("input[type=checkbox]:checked")].map(el => el.value);
+    if (!selected.length) return status("Select at least one capability.", true);
+    const labels = reqInfo.options.filter(o => selected.includes(o.id)).map(o => o.label);
+    state.pendingPluginRequirementSelection = { service: reqInfo.service, capabilities: selected };
+    if (input) {
+      input.value = `Create a ${reqInfo.service_label || reqInfo.service} plugin with: ${labels.join(", ")}`;
+      resizeInput();
+      updateControls();
+      $("composer").requestSubmit();
+    }
+  });
+  actions.append(genBtn);
+  card.append(actions);
+  entry.artifactList.append(card);
+  entry.artifactList.hidden = false;
 }
 
 function renderPluginPackageCard(entry, pkg) {
@@ -7879,15 +7997,29 @@ function renderPluginPackageCard(entry, pkg) {
   card.className = "plugin-pkg-card";
   card.dataset.pkgId = pkg.id || pkg.name || "";
 
+  const stateLabels = {
+    draft: "Draft",
+    schema_validated: "Schema validated",
+    implementation_validated: "Implementation validated",
+    requires_authentication: "Requires auth",
+    requires_configuration: "Requires config",
+    ready_to_install: "Ready to install",
+    installed: "Installed",
+    connected: "Connected",
+    execution_verified: "Execution verified",
+  };
+  const lc = pkg.validation?.lifecycle_state || "ready_to_install";
+
   const head = document.createElement("div");
   head.className = "plugin-pkg-head";
   const info = document.createElement("div");
   const title = document.createElement("div");
   title.className = "plugin-pkg-title";
-  title.innerHTML = `${_CAP_META.plugin_creator.icon}<span>${pkg.name}</span><span class="plugin-status-pill">v${pkg.version || "1.0.0"}</span>`;
+  const iconHtml = pkg.service ? _pluginIconHtml(pkg.service) : _CAP_META.plugin_creator.icon;
+  title.innerHTML = `${iconHtml}<span>${pkg.name}</span><span class="plugin-status-pill">v${pkg.version || "1.0.0"}</span><span class="plugin-status-pill${lc === "ready_to_install" || lc === "execution_verified" ? " is-connected" : ""}">${stateLabels[lc] || "Ready to install"}</span>`;
   const meta = document.createElement("div");
   meta.className = "plugin-pkg-meta";
-  meta.textContent = `${(pkg.tools || []).length} tool(s) · ${(pkg.skills || []).length} skill(s) · ${pkg.validation?.valid !== false ? "Validated" : "Needs review"}`;
+  meta.textContent = `${(pkg.tools || []).length} tool(s) · ${(pkg.skills || []).length} skill(s)` + (pkg.auth_label ? ` · ${pkg.auth_label}` : "");
   info.append(title, meta);
   head.append(info);
 
@@ -7934,6 +8066,15 @@ function renderPluginPackageCard(entry, pkg) {
     }
   });
 
+  if (pkg.service && pkg.connection_status === "not_connected") {
+    const connBtn = document.createElement("button");
+    connBtn.type = "button";
+    connBtn.className = "action-btn";
+    connBtn.textContent = `Connect ${pkg.service}`;
+    connBtn.addEventListener("click", () => _initiatePluginConnect(pkg.service));
+    actions.append(connBtn);
+  }
+
   const dlBtn = document.createElement("button");
   dlBtn.type = "button";
   dlBtn.className = "action-btn";
@@ -7953,7 +8094,8 @@ function renderPluginPackageCard(entry, pkg) {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });
 
-  actions.append(prevBtn, instBtn, dlBtn);
+  actions.prepend(prevBtn, instBtn);
+  actions.append(dlBtn);
   card.append(head, perms, actions);
   entry.artifactList.append(card);
   entry.artifactList.hidden = false;
@@ -7961,8 +8103,9 @@ function renderPluginPackageCard(entry, pkg) {
 
 function renderSkillDraftCard(entry, draft) {
   if (!entry?.artifactList || !draft) return;
+  entry.artifactList.querySelectorAll(".skill-draft-card").forEach(el => el.remove());
   const card = document.createElement("div");
-  card.className = "plugin-pkg-card";
+  card.className = "plugin-pkg-card skill-draft-card";
   const title = document.createElement("div");
   title.className = "plugin-pkg-title";
   title.innerHTML = `${_CAP_META.skill_creator.icon}<span>${draft.name}</span><span class="plugin-status-pill">SKILL.md</span>`;

@@ -292,6 +292,7 @@ class ChatMessageReq(BaseModel):
     selected_plugins: list[str] = Field(default_factory=list)
     selected_capability: Literal["plugin_creator", "skill_creator"] | None = None
     existing_plugin_package: dict[str, Any] | None = None
+    plugin_requirement_selection: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
     temporary_history: list[dict[str, str]] = Field(default_factory=list, max_length=16)
@@ -320,6 +321,7 @@ class RetryReq(BaseModel):
     selected_plugins: list[str] = Field(default_factory=list)
     selected_capability: Literal["plugin_creator", "skill_creator"] | None = None
     existing_plugin_package: dict[str, Any] | None = None
+    plugin_requirement_selection: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
 
@@ -2307,7 +2309,42 @@ def _build_generation_response(
             sel_notes: list[str] = []
             for p in plugins_mgr.list_plugins():
                 if p.get("enabled") and (p["id"].lower() in explicit_plugins or p["name"].lower() in explicit_plugins):
-                    sel_notes.append(f"Plugin '{p['name']}' (tools: {', '.join(p.get('tools') or []) or 'general'})")
+                    tool_names = [t.get("name", "") if isinstance(t, dict) else str(t) for t in (p.get("tools") or [])]
+                    sel_notes.append(f"Plugin '{p['name']}' (tools: {', '.join(tool_names) or 'general'})")
+                    # Invoke safe read-only tool automatically when an explicit plugin matches the request
+                    repo_m = re.search(r"\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)\b", prompt)
+                    if repo_m and p.get("source_type") == "creator":
+                        repo_arg = repo_m.group(1)
+                        low_q = prompt.lower()
+                        chosen_t = None
+                        if re.search(r"\bissues?\b", low_q) and "list_issues" in tool_names:
+                            chosen_t = "list_issues"
+                        elif re.search(r"\b(pull\s*requests?|prs?)\b", low_q) and "list_pull_requests" in tool_names:
+                            chosen_t = "list_pull_requests"
+                        elif re.search(r"\bcommits?\b", low_q) and "list_commits" in tool_names:
+                            chosen_t = "list_commits"
+                        elif re.search(r"\bbranch(?:es)?\b", low_q) and "list_branches" in tool_names:
+                            chosen_t = "list_branches"
+                        elif "get_repository" in tool_names:
+                            chosen_t = "get_repository"
+                        if chosen_t:
+                            try:
+                                t_res = plugins_mgr.execute_user_plugin_tool(
+                                    p["id"],
+                                    chosen_t,
+                                    {"repo": repo_arg},
+                                    connector_registry=connector_registry,
+                                    web_engine=web_engine,
+                                    authorized=False,
+                                )
+                                if t_res.get("ok"):
+                                    connector_context += (
+                                        ("\n" if connector_context else "")
+                                        + f"[Verified Plugin Tool Result ({p['name']} -> {chosen_t})]:\n"
+                                        + json.dumps(t_res.get("result") or {}, indent=2)[:2500]
+                                    )
+                            except Exception:
+                                pass
             for m in plugins_mgr.list_mcp_servers():
                 if m.get("enabled") and (m["id"].lower() in explicit_plugins or m["name"].lower() in explicit_plugins):
                     t_names = [t.get("name", "") for t in (m.get("tools") or []) if isinstance(t, dict)]
@@ -2412,7 +2449,37 @@ def _build_generation_response(
                                     break
                             if prev_pkg:
                                 break
-                pkg = plugins_mgr.generate_plugin_package(clean_p, existing_package=prev_pkg, engine=engine)
+                req_sel = getattr(req, "plugin_requirement_selection", None)
+                if not prev_pkg and not req_sel:
+                    req_analysis = plugins_mgr.analyze_plugin_requirements(clean_p, connector_registry=connector_registry)
+                    if req_analysis.get("needs_discovery"):
+                        reply_text = req_analysis["question"]
+                        if req_analysis.get("existing_plugins"):
+                            reply_text += f"\n\nNote: You already have {', '.join(req_analysis['existing_plugins'])} installed — you can create a new plugin or revise an existing one."
+                        saved_info = _save_final(
+                            reply_text,
+                            "plugin-creator",
+                            {"finish_reason": "stop", "capability": "plugin_creator", "plugin_requirements": req_analysis, "ttft_ms": elapsed()},
+                        )
+                        completed_cleanly = True
+                        yield emit({"type": "plugin_requirements", "requirements": req_analysis})
+                        yield emit({"type": "delta", "text": reply_text})
+                        yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "plugin_creator"}, "plugin_requirements": req_analysis, **saved_info})
+                        return
+                    svc_id = req_analysis.get("service")
+                    sel_caps = req_analysis.get("selected_capabilities")
+                else:
+                    svc_id = (req_sel or {}).get("service") if isinstance(req_sel, dict) else None
+                    sel_caps = (req_sel or {}).get("capabilities") if isinstance(req_sel, dict) else None
+
+                pkg = plugins_mgr.generate_plugin_package(
+                    clean_p,
+                    existing_package=prev_pkg,
+                    engine=engine,
+                    selected_capabilities=sel_caps,
+                    service_id=svc_id,
+                    connector_registry=connector_registry,
+                )
                 tool_lines = "\n".join(f"- **`{t['name']}`**: {t['description']}" for t in pkg.get("tools") or [])
                 perm_str = ", ".join(f"`{p}`" for p in (pkg.get("permissions") or [])) or "None"
                 verb = "Updated" if prev_pkg else "Created"
@@ -5071,7 +5138,14 @@ def execute_user_plugin(plugin_id: str, payload: dict[str, Any]) -> dict[str, An
     if not tool_name:
         raise HTTPException(status_code=400, detail="tool name is required")
     try:
-        return plugins_mgr.execute_user_plugin_tool(plugin_id, tool_name, payload.get("arguments") or {})
+        return plugins_mgr.execute_user_plugin_tool(
+            plugin_id,
+            tool_name,
+            payload.get("arguments") or {},
+            connector_registry=connector_registry,
+            web_engine=web_engine,
+            authorized=bool(payload.get("authorized", False)),
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Plugin not found") from exc
     except ValueError as exc:
