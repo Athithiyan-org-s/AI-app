@@ -132,7 +132,7 @@ _DETAILED_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCISE_RE = re.compile(
-    r"\b(?:brief|briefly|short|concise|quick|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number|surukkamaga|simple\s+ah)\b"
+    r"\b(?:brief|briefly|short|concise|quick|in\s+brief|one\s+sentence|two\s+sentences|summary\s+only|only\s+the\s+number|surukkamaga|simple\s+ah|\d+\s+lines?(?:\s+la)?)\b"
     r"|(?:சுருக்கமாக)",
     re.IGNORECASE,
 )
@@ -193,6 +193,10 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
     if m_sent:
         raw_n = m_sent.group(1)
         constraints["sentence_count"] = word_to_num.get(raw_n, int(raw_n) if raw_n.isdigit() else 2)
+    m_lines = re.search(r"\b(\d+|one|two|three|four|five)\s+lines?(?:\s+la)?\b", low)
+    if m_lines:
+        raw_l = m_lines.group(1)
+        constraints["line_limit"] = word_to_num.get(raw_l, int(raw_l) if raw_l.isdigit() else 3)
 
     m_words = re.search(r"\b(?:in|under|around|about)\s+(\d+)\s+words?\b", low)
     if m_words:
@@ -395,7 +399,8 @@ def classify_request(
             if r.reasoning_effort == "fast":
                 r.reasoning_effort = "standard"
         if constraints.get("concise") and not constraints.get("sectioned"):
-            r.max_tokens = min(r.max_tokens, 800 if constraints.get("target_language") == "Tamil" else 640)
+            cap = 320 if constraints.get("line_limit") else (800 if constraints.get("target_language") == "Tamil" else 640)
+            r.max_tokens = min(r.max_tokens, cap)
         if (needs_debug and len(text) > 600 or len(subtasks) >= 3 and needs_math) and not r.is_pure_arithmetic:
             r.model_role = "ministral-reasoning"
             r.reasoning_effort = "deep"

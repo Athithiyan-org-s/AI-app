@@ -213,7 +213,7 @@ def build_system_prompt(
 
     # Explicit user constraints
     if c.get("only_json"):
-        task_notes.append("STRICT OUTPUT CONSTRAINT: Output ONLY valid JSON. Do not include markdown fences, labels, or prose. Apply modifications in order. Merge compatible quantities, preserve units, omit deleted entries and use unique keys. Use accurate factual values; never substitute the current date or year for historical facts.")
+        task_notes.append("STRICT OUTPUT CONSTRAINT: Output ONLY valid JSON. Do not include markdown fences, labels, or prose. Apply modifications in order. Merge compatible quantities, preserve units, omit deleted entries and use unique keys. Use accurate factual values for the named subject itself (do not substitute a sub-layer protocol or variant, and never substitute the current year for historical facts).")
     elif c.get("only_code"):
         lang = c.get("code_language") or "the requested language"
         task_notes.append(f"STRICT OUTPUT CONSTRAINT: Output ONLY {lang} code inside a single fenced code block (or raw code). Do not include explanations, extra test-runner commentary, or prose.")
@@ -223,8 +223,10 @@ def build_system_prompt(
     if c.get("word_count"):
         w = int(c["word_count"])
         task_notes.append(f"STRICT LENGTH CONSTRAINT: Keep the response around {w} words as requested.")
+    if c.get("line_limit"):
+        task_notes.append(f"STRICT LENGTH CONSTRAINT: Keep the response within {int(c['line_limit'])} concise line(s) only, with no extra sections or unrequested code blocks.")
     if c.get("target_language")=="Tanglish":
-        task_notes.append("Use natural spoken Tamil in Latin script. Keep code identifiers and familiar technical terms intact. Match the user's level of formality.")
+        task_notes.append("Use authentic spoken Tamil in Latin letters (e.g., 'idhu', 'oru', 'na', 'nu', 'irukku', 'pannalam'). Never use Malay/Indonesian words like 'ni' or 'yang'. Keep familiar technical terms intact, match the user's formality, and omit unrequested code blocks.")
     elif c.get("target_language")=="Tamil":
         task_notes.append("Use Tamil script for the explanation. Keep identifiers, units and code intact and explain unfamiliar terminology in everyday Tamil.")
     if c.get("target_language"):

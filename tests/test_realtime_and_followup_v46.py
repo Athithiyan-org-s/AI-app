@@ -65,6 +65,11 @@ def test_router_detects_stock_and_time_internet_needs():
     m4 = evaluate_math(p_inc)
     assert m4["ok"] is True and m4["result"] == "120"
 
+    r5 = classify_request("JWT token na enna nu Tanglish la simple ah 3 lines la sollunga.")
+    assert r5.constraints.get("target_language") == "Tanglish"
+    assert r5.constraints.get("line_limit") == 3
+    assert r5.max_tokens <= 320
+
 
 def test_citation_trailing_slash_normalized():
     res = validate_response_quality(
