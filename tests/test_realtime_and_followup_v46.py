@@ -155,3 +155,13 @@ def test_fetch_market_quote_and_weather_mocked(monkeypatch, tmp_path):
     monkeypatch.setattr("ai_app.web_research.httpx.get", fake_get_tsmc)
     qt_tsmc = eng.fetch_market_quote("TSMC")
     assert qt_tsmc["ok"] is True and qt_tsmc["symbol"] == "TSM" and qt_tsmc["price"] == 210.5
+
+    # FX pairs like EUR/USD convert to EURUSD=X
+    def fake_get_fx(url, **kwargs):
+        if "finance.yahoo.com/v8/finance/chart/EURUSD=X" in url:
+            return FakeResp(200, {"chart": {"result": [{"meta": {"regularMarketPrice": 1.0552, "currency": "USD", "fullExchangeName": "CCY", "regularMarketTime": 1798770000}}]}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("ai_app.web_research.httpx.get", fake_get_fx)
+    qt_fx = eng.fetch_market_quote("EUR/USD")
+    assert qt_fx["ok"] is True and qt_fx["symbol"] == "EURUSD=X" and qt_fx["price"] == 1.0552

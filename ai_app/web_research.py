@@ -243,31 +243,85 @@ class WebResearchEngine:
         """Resolve a company/ticker and fetch live quote metadata via Yahoo Finance public endpoints."""
         if not self.is_online():
             return {"ok": False, "offline": True, "error": "Offline mode."}
-        clean = re.sub(r"\b(?:stock|share|price|quote|market\s+cap|right\s+now|today|current|latest|what|is|the|of)\b", " ", entity, flags=re.I)
+        clean = re.sub(r"\b(?:stock|share|price|quote|market\s+cap|index\s+value|exchange\s+rate|right\s+now|today|current|latest|what|is|the|of|value)\b", " ", entity, flags=re.I)
         clean = " ".join(clean.split()).strip("?.,! ")
         if not clean:
             return {"ok": False, "error": "No company or ticker specified."}
-        cache_key = f"quote:{clean.casefold()}"
+        # Convert FX pair like EUR/USD -> EURUSD=X
+        m_fx = re.fullmatch(r"([A-Za-z]{3})\s*/\s*([A-Za-z]{3})", clean)
+        if m_fx:
+            clean = f"{m_fx.group(1).upper()}{m_fx.group(2).upper()}=X"
+        cache_key = f"quote_v2:{clean.casefold()}"
         cached = self._cache_get(cache_key, max_age_sec=120)
         if cached:
             return cached
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ThinkFrameAI/4.6"}
-        symbol = clean if re.fullmatch(r"[A-Z]{1,5}(?:\.[A-Z]{1,2})?", clean) else ""
+        symbol = clean if re.fullmatch(r"(?:\^[A-Z0-9]{2,8}|[A-Z]{6}=X|[A-Z]{1,5}(?:-[A-Z]{2,4}|\.[A-Z]{1,2})?)", clean) else ""
         name = clean
+        _US_EXCHANGES = {"NYQ", "NMS", "NGM", "NCM", "ASE", "PCX", "BTS"}
+
+        def _pick_best_quote(quotes: list[dict[str, Any]], query_text: str) -> dict[str, Any] | None:
+            wants_crypto = bool(re.search(r"\b(?:btc|eth|crypto|bitcoin|ethereum|usd)\b", query_text, re.I)) and "=X" not in query_text
+            wants_index = bool(re.search(r"(?:s&p|dow|nasdaq|nifty|sensex|ftse|nikkei|\^)", query_text, re.I))
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for q in quotes:
+                qt = q.get("quoteType", "")
+                sym = str(q.get("symbol", ""))
+                exch = str(q.get("exchange", ""))
+                if not sym or qt not in ("EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX", "CURRENCY"):
+                    continue
+                score = 0
+                if wants_index and qt == "INDEX":
+                    score += 60
+                elif wants_crypto and qt == "CRYPTOCURRENCY":
+                    score += 50
+                elif not wants_crypto and not wants_index and qt == "EQUITY":
+                    score += 40
+                elif qt == "CRYPTOCURRENCY" and not wants_crypto:
+                    score -= 40
+                if exch in _US_EXCHANGES:
+                    score += 35
+                if "." not in sym and "-" not in sym:
+                    score += 15
+                if exch in ("PNK", "OQX", "OBB") or sym.endswith((".SA", ".BA", ".SI")):
+                    score -= 25
+                scored.append((score, q))
+            if not scored:
+                return quotes[0] if quotes else None
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return scored[0][1]
+
+        def _search_yahoo(q_str: str) -> list[dict[str, Any]]:
+            sr = httpx.get(
+                "https://query1.finance.yahoo.com/v1/finance/search",
+                params={"q": q_str, "quotesCount": 8, "newsCount": 0},
+                headers=headers,
+                timeout=6.0,
+            )
+            return (sr.json().get("quotes") or []) if sr.status_code == 200 else []
+
+        def _resolve_from_search(q_str: str) -> tuple[str, str]:
+            quotes = _search_yahoo(q_str)
+            best = _pick_best_quote(quotes, clean)
+            if not best:
+                return "", clean
+            exch = str(best.get("exchange", ""))
+            # If only foreign BDR/SDR or pink-sheet matched, try searching by the full company name
+            if best.get("quoteType") != "INDEX" and exch not in _US_EXCHANGES and not re.search(r"-USD$", str(best.get("symbol", ""))):
+                for cand in quotes:
+                    sn = str(cand.get("shortname") or cand.get("longname") or "").strip()
+                    words = [w for w in re.findall(r"[A-Za-z]+", sn) if len(w) > 2]
+                    if len(words) >= 2 and " ".join(words[:2]).casefold() != q_str.casefold():
+                        q2 = _search_yahoo(" ".join(words[:2]))
+                        best2 = _pick_best_quote(q2, clean)
+                        if best2 and str(best2.get("exchange", "")) in _US_EXCHANGES:
+                            best = best2
+                            break
+            return str(best.get("symbol", "")), str(best.get("shortname") or best.get("longname") or best.get("symbol", clean))
+
         try:
             if not symbol:
-                sr = httpx.get(
-                    "https://query1.finance.yahoo.com/v1/finance/search",
-                    params={"q": clean, "quotesCount": 3, "newsCount": 0},
-                    headers=headers,
-                    timeout=6.0,
-                )
-                if sr.status_code == 200:
-                    quotes = sr.json().get("quotes") or []
-                    eq = next((q for q in quotes if q.get("quoteType") in ("EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX")), quotes[0] if quotes else None)
-                    if eq and eq.get("symbol"):
-                        symbol = str(eq["symbol"])
-                        name = str(eq.get("shortname") or eq.get("longname") or symbol)
+                symbol, name = _resolve_from_search(clean)
             if not symbol:
                 return {"ok": False, "error": f"Could not resolve ticker for {clean}."}
             cr = httpx.get(
@@ -277,24 +331,14 @@ class WebResearchEngine:
                 timeout=6.0,
             )
             if cr.status_code in (400, 404):
-                sr = httpx.get(
-                    "https://query1.finance.yahoo.com/v1/finance/search",
-                    params={"q": clean, "quotesCount": 3, "newsCount": 0},
-                    headers=headers,
-                    timeout=6.0,
-                )
-                if sr.status_code == 200:
-                    quotes = sr.json().get("quotes") or []
-                    eq = next((q for q in quotes if q.get("quoteType") in ("EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX")), quotes[0] if quotes else None)
-                    if eq and eq.get("symbol"):
-                        symbol = str(eq["symbol"])
-                        name = str(eq.get("shortname") or eq.get("longname") or symbol)
-                        cr = httpx.get(
-                            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-                            params={"interval": "1d", "range": "5d"},
-                            headers=headers,
-                            timeout=6.0,
-                        )
+                symbol, name = _resolve_from_search(clean)
+                if symbol:
+                    cr = httpx.get(
+                        f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+                        params={"interval": "1d", "range": "5d"},
+                        headers=headers,
+                        timeout=6.0,
+                    )
             if cr.status_code != 200:
                 return {"ok": False, "error": f"Quote lookup HTTP {cr.status_code}"}
             meta = (cr.json().get("chart", {}).get("result") or [{}])[0].get("meta", {})

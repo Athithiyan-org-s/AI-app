@@ -2032,7 +2032,7 @@ def _build_generation_response(
             for m in raw_history[:-1]
         )
         wants_market_quotes = bool(
-            re.search(r"\b(?:stock(?:\s+price)?|share\s+price|market\s+cap|ticker|quote)\b", search_query, re.I)
+            re.search(r"\b(?:stock(?:\s+price)?|share\s+price|market\s+cap|ticker|quote|index\s+value|s&p\s*500|exchange\s+rate|forex)\b|[A-Z]{3}/[A-Z]{3}", search_query, re.I)
             or (is_comparison_followup and prior_financial)
         )
         if wants_market_quotes and not route.needs_internet:
@@ -2061,7 +2061,13 @@ def _build_generation_response(
                 entities: list[str] = []
                 if followup_ctx.get("subject"):
                     entities.append(followup_ctx["subject"])
-                stop_caps = {"what", "compare", "with", "stock", "price", "right", "now", "market", "cap", "focusing", "only", "recent", "strategy", "table", "short", "the", "and", "for", "reply", "sentences", "max", "give", "key", "differences", "between", "versus", "vs"}
+                for fx in re.findall(r"\b([A-Za-z]{3}/[A-Za-z]{3})\b", search_query):
+                    if fx.upper() not in entities:
+                        entities.append(fx.upper())
+                for idx_m in re.findall(r"\b(S&P\s*500|Dow\s*Jones|Nasdaq\s*100|Nifty\s*50|FTSE\s*100|Nikkei\s*225)\b", search_query, re.I):
+                    if idx_m not in entities:
+                        entities.append(idx_m)
+                stop_caps = {"what", "compare", "with", "stock", "price", "right", "now", "market", "cap", "focusing", "only", "recent", "strategy", "table", "short", "the", "and", "for", "reply", "sentences", "max", "give", "key", "differences", "between", "versus", "vs", "index", "value", "exchange", "rate", "brief", "eur", "usd"}
                 for cap in re.findall(r"\b([A-Z][A-Za-z0-9&.\-]{1,})\b", search_query):
                     if cap.casefold() not in stop_caps and cap not in entities:
                         entities.append(cap)
