@@ -184,6 +184,8 @@ def build_system_prompt(
         "Use verified facts only for personal credentials, skills, employment, project outcomes, numbers, citations and recent events. Mark gaps as placeholders in drafts. Distinguish assumptions from evidence.",
         "For technical work give a usable solution with imports, safe defaults and relevant diagnostics. Never imply execution or access to missing files. Cite available excerpts by source. For constraints check each condition and distinguish ambiguity from contradiction."
     ]
+    if category == "casual" or re.fullmatch(r"\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+today)?|what'?s\s+up|yo)[!?.\s]*", prompt or "", re.IGNORECASE):
+        task_notes.append("For casual greetings, respond warmly, naturally, and briefly in 1-2 sentences without meta-commentary about your internal state, clock, or system rules.")
     if "follow_up" in intent_list:
         task_notes.append("Resolve references against the latest relevant exchange. Preserve unchanged requirements. Continue from the last completed step without repeating it.")
     if "max_words" in c:

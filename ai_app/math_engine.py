@@ -132,6 +132,8 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
 def _normalize_nl_math(raw: str) -> str:
     s = _SUFFIX_RE.sub("", (raw or "").strip())
     s = re.sub(r"\s*\((?:v|case|trial)\s*\d+\)\s*$", "", s, flags=re.IGNORECASE)
+    # Strip trailing formatting instructions after a question mark (e.g. "What is 17 * 24 + 19? Reply with...")
+    s = re.sub(r"\?\s+(?:reply|give|show|explain|answer|write|state|just|only)\b.*$", "", s, flags=re.IGNORECASE)
     s = _SUFFIX_RE.sub("", s).strip()
     s = _PREFIX_RE.sub("", s).rstrip("?.").strip()
     m_prime = re.match(r"^(?:is\s+)?(\d+)\s+(?:a\s+)?prime(?:\s+number)?$", s, re.IGNORECASE)

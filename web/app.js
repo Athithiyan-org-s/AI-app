@@ -1060,10 +1060,7 @@ async function previewArtifact(artifact, triggerBtn) {
       triggerBtn.disabled = true;
       triggerBtn.textContent = "Loading…";
     }
-    const blob = await fetchArtifactBlob(artifact);
     revokePreviewUrl();
-    const pdfBlob = new Blob([blob], { type: artifact.mime_type || "application/pdf" });
-    activePreviewUrl = URL.createObjectURL(pdfBlob);
     activePreviewArtifact = artifact;
 
     $("preview-title").textContent = artifact.filename || "Document Preview";
@@ -1073,7 +1070,36 @@ async function previewArtifact(artifact, triggerBtn) {
       artifact.page_count ? artifact.page_count + (artifact.page_count === 1 ? " page" : " pages") : ""
     ].filter(Boolean);
     $("preview-meta").textContent = metaParts.join(" · ");
-    $("preview-frame").src = activePreviewUrl;
+
+    const frame = $("preview-frame");
+    const fmt = String(artifact.format || "").toLowerCase();
+    const textFormats = new Set(["txt", "md", "csv", "json", "html", "py", "js", "ts", "css", "sql", "xml", "yaml", "yml", "svg"]);
+    if (fmt === "pdf" && !window.workspaceFetch) {
+      frame.removeAttribute("srcdoc");
+      frame.src = `/api/artifacts/${encodeURIComponent(artifact.id)}/preview`;
+    } else if (textFormats.has(fmt)) {
+      const blob = await fetchArtifactBlob(artifact);
+      const rawText = await blob.text();
+      if (fmt === "html" || fmt === "svg") {
+        activePreviewUrl = URL.createObjectURL(new Blob([rawText], { type: fmt === "svg" ? "image/svg+xml" : "text/html" }));
+        frame.removeAttribute("srcdoc");
+        frame.src = activePreviewUrl;
+      } else {
+        const esc = rawText.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        frame.removeAttribute("src");
+        frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;background:#0f172a;color:#e2e8f0;white-space:pre-wrap;word-break:break-word}</style></head><body>${esc}</body></html>`;
+      }
+    } else if (fmt === "pdf") {
+      const blob = await fetchArtifactBlob(artifact);
+      const pdfBlob = new Blob([blob], { type: "application/pdf" });
+      activePreviewUrl = URL.createObjectURL(pdfBlob);
+      frame.removeAttribute("srcdoc");
+      frame.src = activePreviewUrl;
+    } else {
+      const escName = String(artifact.filename || "document").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      frame.removeAttribute("src");
+      frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;height:100vh;display:grid;place-items:center;font:14px/1.5 system-ui,sans-serif;background:#0f172a;color:#e2e8f0;text-align:center}.box{max-width:420px;padding:24px;border:1px solid #334155;border-radius:12px;background:#1e293b}h3{margin:0 0 8px;font-size:16px}p{margin:0;color:#94a3b8}</style></head><body><div class="box"><h3>${escName}</h3><p>${fmt.toUpperCase()} files cannot be rendered inline in the browser. Click <strong>Download</strong> above to open it locally.</p></div></body></html>`;
+    }
     $("artifact-preview").showModal();
   } catch (error) {
     status(error.message || "Preview failed.", true);
@@ -1750,7 +1776,7 @@ function openFeedbackMenu(anchor, messageId, onSaved, source_version_id) {
       if (!$("pref-memory")?.checked || state.temporaryChat) return;
       const chat = await api("/api/chats/" + encodeURIComponent(chatId));
       const scope = chat.project_id ? "this project" : "personal chats";
-      if (!confirm(`Also reuse this instruction in ${scope}?\n\n${comment}`)) return;
+      if (!(await showConfirmDialog({ title: "Reuse instruction?", message: `Also reuse this instruction in ${scope}?\n\n${comment}`, confirmLabel: "Save instruction" }))) return;
       await api("/api/memories", json("POST", {category:"instruction", project_id:chat.project_id || null, content:comment}));
       status("Instruction saved. Manage it in Saved memories.");
     } catch (e) { status(e.message, true); }
@@ -4514,9 +4540,54 @@ function syncSidebar() {
   $("backdrop").hidden = !drawerOpen;
   $("open-sidebar").setAttribute("aria-expanded", String(expanded));
 }
+function showConfirmDialog({ title = "Confirm action", message = "", confirmLabel = "Confirm", danger = false } = {}) {
+  const dlg = $("app-confirm-dialog");
+  if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(false);
+  if ($("app-confirm-title")) $("app-confirm-title").textContent = title;
+  if ($("app-confirm-desc")) $("app-confirm-desc").textContent = message;
+  const okBtn = $("app-confirm-ok");
+  const cancelBtn = $("app-confirm-cancel");
+  const closeBtn = $("app-confirm-close");
+  if (okBtn) {
+    okBtn.textContent = confirmLabel;
+    okBtn.classList.toggle("confirm-danger", Boolean(danger));
+  }
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      okBtn?.removeEventListener("click", onOk);
+      cancelBtn?.removeEventListener("click", onCancel);
+      closeBtn?.removeEventListener("click", onCancel);
+      dlg.removeEventListener("close", onClose);
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onClose = () => finish(false);
+    okBtn?.addEventListener("click", onOk);
+    cancelBtn?.addEventListener("click", onCancel);
+    closeBtn?.addEventListener("click", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+  });
+}
+
 function setSidebar(open) {
   const sidebar = $("sidebar");
   const wasOpen = sidebar.classList.contains("open");
+  if (open && matchMedia("(min-width: 901px)").matches) {
+    $("shell")?.classList.remove("collapsed");
+    try { localStorage.setItem("ai-app-sidebar-collapsed", "false"); } catch {}
+    document.querySelector("main").inert = false;
+    sidebar.inert = false;
+    sidebar.classList.remove("open");
+    $("backdrop").hidden = true;
+    $("open-sidebar").setAttribute("aria-expanded", "true");
+    return;
+  }
   document.querySelector("main").inert = open;
   sidebar.inert = !open && matchMedia("(max-width: 900px)").matches;
   if (!open && wasOpen) $("open-sidebar").focus();
@@ -5316,6 +5387,7 @@ input.addEventListener("keydown", event => {
 });
 
 input.addEventListener("input", () => {
+  if (input.value === "\n") input.value = "";
   resizeInput();
   updateControls();
   _updateMentionPopover();
@@ -5758,7 +5830,7 @@ $("models-unload-btn")?.addEventListener("click", async () => {
 });
 
 $("clear-memories-btn")?.addEventListener("click", async () => {
-  if (!confirm("Clear all memories in the selected scope?")) return;
+  if (!(await showConfirmDialog({ title: "Clear memories?", message: "Clear all memories in the selected scope?", confirmLabel: "Clear memories", danger: true }))) return;
   try {
     await api("/api/memories" + memoryQuery(memoryScope()), {method:"DELETE"});
     await loadMemoriesUI();
@@ -6783,7 +6855,7 @@ function renderSettingsPluginDetail(c) {
   discBtn.textContent = "Disconnect";
   discBtn.addEventListener("click", async () => {
     const label = c.name || c.provider;
-    if (!window.confirm(`Disconnect ${label}? External tools for this plugin will stop working until reconnected.`)) return;
+    if (!(await showConfirmDialog({ title: `Disconnect ${label}?`, message: `Disconnect ${label}? External tools for this plugin will stop working until reconnected.`, confirmLabel: "Disconnect", danger: true }))) return;
     await fetch(`/api/connectors/${encodeURIComponent(c.provider)}/disconnect`, { method: "POST" });
     settingsManagedProvider = null;
     await loadIntegrationsUI();
@@ -6936,7 +7008,7 @@ function renderIntegrationsList() {
     del.className = "action-btn";
     del.textContent = "Uninstall";
     del.addEventListener("click", async () => {
-      if (!window.confirm(`Uninstall plugin "${p.name}"?`)) return;
+      if (!(await showConfirmDialog({ title: "Uninstall plugin?", message: `Uninstall plugin "${p.name}"?`, confirmLabel: "Uninstall", danger: true }))) return;
       await fetch(`/api/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE" });
       await loadIntegrationsUI();
       status(`Uninstalled "${p.name}".`);
@@ -6980,7 +7052,7 @@ function renderIntegrationsList() {
     del.className = "action-btn";
     del.textContent = "Remove";
     del.addEventListener("click", async () => {
-      if (!window.confirm(`Remove MCP server "${m.name}"?`)) return;
+      if (!(await showConfirmDialog({ title: "Remove MCP server?", message: `Remove MCP server "${m.name}"?`, confirmLabel: "Remove", danger: true }))) return;
       await fetch(`/api/mcp/servers/${encodeURIComponent(m.id)}`, { method: "DELETE" });
       await loadIntegrationsUI();
       status(`Removed MCP server "${m.name}".`);
@@ -7130,6 +7202,16 @@ function _switchPluginsSubView(view) {
   $("plugins-tab-directory")?.setAttribute("aria-selected", String(view === "directory" || view === "detail"));
   $("plugins-tab-skills")?.classList.toggle("is-active", view === "skills");
   $("plugins-tab-skills")?.setAttribute("aria-selected", String(view === "skills"));
+  const searchEl = $("plugins-search");
+  if (searchEl) {
+    searchEl.placeholder = view === "skills" ? "Search skills" : "Search plugins";
+    searchEl.setAttribute("aria-label", view === "skills" ? "Search skills" : "Search plugins");
+  }
+  const filterBtn = $("plugins-filter-btn");
+  if (filterBtn) {
+    filterBtn.setAttribute("aria-label", view === "skills" ? "Filter skills" : "Filter plugins");
+    filterBtn.title = view === "skills" ? "Filter skills" : "Filter plugins";
+  }
   if (view === "skills") renderSkillsView();
   if (view === "directory") renderPluginsDirectory();
 }
@@ -7137,9 +7219,11 @@ function _switchPluginsSubView(view) {
 function _createPluginRow(c) {
   const row = document.createElement("div");
   row.className = "plugin-row";
-  row.tabIndex = 0;
-  row.setAttribute("role", "button");
-  row.setAttribute("aria-label", `${c.name || c.provider} details`);
+
+  const mainBtn = document.createElement("button");
+  mainBtn.type = "button";
+  mainBtn.className = "plugin-row-main";
+  mainBtn.setAttribute("aria-label", `${c.name || c.provider} details`);
 
   const logo = document.createElement("div");
   logo.className = "plugin-logo";
@@ -7154,6 +7238,7 @@ function _createPluginRow(c) {
   desc.className = "plugin-desc";
   desc.textContent = c.connected && c.account?.login ? `Connected as ${c.account.login}` : (c.description || "");
   meta.append(name, desc);
+  mainBtn.append(logo, meta);
 
   const actBtn = document.createElement("button");
   actBtn.type = "button";
@@ -7173,15 +7258,9 @@ function _createPluginRow(c) {
     }
   });
 
-  row.addEventListener("click", () => openPluginDetail(c.provider));
-  row.addEventListener("keydown", e => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      openPluginDetail(c.provider);
-    }
-  });
+  mainBtn.addEventListener("click", () => openPluginDetail(c.provider));
 
-  row.append(logo, meta, actBtn);
+  row.append(mainBtn, actBtn);
   return row;
 }
 
@@ -7632,7 +7711,7 @@ function renderSkillsView() {
     delBtn.className = "action-btn";
     delBtn.textContent = "Remove";
     delBtn.addEventListener("click", async () => {
-      if (!window.confirm(`Remove skill "${sk.name}"?`)) return;
+      if (!(await showConfirmDialog({ title: "Remove skill?", message: `Remove skill "${sk.name}"?`, confirmLabel: "Remove", danger: true }))) return;
       await fetch(`/api/skills/${encodeURIComponent(sk.id)}`, { method: "DELETE" });
       await openPluginsPage({ skipPush: true, view: "skills" });
     });
@@ -7782,6 +7861,7 @@ function openAppsDirectory() {
 }
 
 $("plugins-open-sidebar")?.addEventListener("click", () => setSidebar(true));
+$("plugins-back-btn")?.addEventListener("click", () => closePluginsPage());
 $("plugins-search")?.addEventListener("input", () => {
   if (pluginsPageView === "skills") renderSkillsView();
   else renderPluginsDirectory();
@@ -7870,7 +7950,7 @@ function openPluginPreviewDialog(pkg) {
   body.replaceChildren();
 
   const desc = document.createElement("p");
-  desc.textContent = pkg.description || "";
+  desc.textContent = String(pkg.description || "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\*([^*]+)\*/g, "$1").replace(/`([^`]+)`/g, "$1");
   body.append(desc);
 
   const val = pkg.validation || {};
@@ -8056,6 +8136,11 @@ function renderPluginPackageCard(entry, pkg) {
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || "Installation failed");
       instBtn.textContent = "Installed";
+      const pills = card.querySelectorAll(".plugin-status-pill");
+      if (pills.length > 1) {
+        pills[pills.length - 1].textContent = "Installed";
+        pills[pills.length - 1].classList.add("is-connected");
+      }
       mentionCatalogLoaded = false;
       await _ensureMentionCatalog();
       status(`Installed plugin "${data.plugin.name}".`);
@@ -8130,6 +8215,11 @@ function renderSkillDraftCard(entry, draft) {
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || "Failed to install skill");
       instBtn.textContent = "Installed";
+      const pills = card.querySelectorAll(".plugin-status-pill");
+      if (pills.length > 1) {
+        pills[pills.length - 1].textContent = "Installed";
+        pills[pills.length - 1].classList.add("is-connected");
+      }
       mentionCatalogLoaded = false;
       await _ensureMentionCatalog();
       status(`Installed skill "${data.skill.name}".`);
@@ -8596,7 +8686,7 @@ async function loadLibraryItems() {
         acts.append(openBtn);
       }
       const delBtn = makeActionBtn("Delete", "Delete item", async () => {
-        if (!window.confirm(`Delete "${item.name}" from Library?`)) return;
+        if (!(await showConfirmDialog({ title: "Delete from Library?", message: `Delete "${item.name}" from Library?`, confirmLabel: "Delete", danger: true }))) return;
         await fetch(`/api/library/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.id)}`, { method: "DELETE" });
         loadLibraryItems();
       });
@@ -8614,6 +8704,12 @@ $("side-library-btn")?.addEventListener("click", () => {
   try { if (window.location.pathname !== "/library") window.history.pushState({ view: "library" }, "", "/library"); } catch {}
   $("library-dialog")?.showModal();
   loadLibraryItems();
+});
+$("library-dialog")?.addEventListener("close", () => {
+  if (window.location.pathname === "/library") {
+    const targetUrl = state.selected ? `/c/${encodeURIComponent(state.selected)}` : "/";
+    window.history.replaceState({}, "", targetUrl);
+  }
 });
 $("library-search")?.addEventListener("input", loadLibraryItems);
 $("library-kind")?.addEventListener("change", loadLibraryItems);
@@ -8694,7 +8790,7 @@ $("proj-save-btn")?.addEventListener("click", async () => {
   loadProjectsSidebar();
 });
 $("proj-delete-btn")?.addEventListener("click", async () => {
-  if (!editingProjectId || !window.confirm("Delete this project?")) return;
+  if (!editingProjectId || !(await showConfirmDialog({ title: "Delete project?", message: "Delete this project?", confirmLabel: "Delete", danger: true }))) return;
   await fetch(`/api/projects/${editingProjectId}`, { method: "DELETE" });
   $("project-dialog")?.close();
   loadProjectsSidebar();

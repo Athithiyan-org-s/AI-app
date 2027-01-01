@@ -169,8 +169,9 @@ def _markdown_to_rl_xml(text: str, *, link_color: str = "#1D4ED8") -> str:
 
     # Escape remaining plain text and strip any leftover unmatched ** or __
     escaped = _esc(raw).replace("**", "").replace("__", "")
-    for idx, frag in enumerate(tokens):
-        escaped = escaped.replace(f"\x00RL{idx}\x00", frag)
+    # Replace in reverse order so nested tokens (e.g. **Use `code`**) expand cleanly.
+    for idx in range(len(tokens) - 1, -1, -1):
+        escaped = escaped.replace(f"\x00RL{idx}\x00", tokens[idx])
     return escaped
 
 
@@ -832,11 +833,17 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
     from openpyxl.utils import get_column_letter
 
     wb = Workbook()
-    sheets = spec.get("sheets") or []
+    raw_sheets = spec.get("sheets")
+    if isinstance(raw_sheets, dict):
+        sheets = [raw_sheets]
+    elif isinstance(raw_sheets, list):
+        sheets = [s for s in raw_sheets if isinstance(s, dict)]
+    else:
+        sheets = []
     if not sheets:
         first_tbl = next((s.get("table") for s in (spec.get("sections") or []) if isinstance(s.get("table"), dict)), None)
         if first_tbl:
-            sheets = [{"name": "Data", "headers": first_tbl.get("headers", []), "rows": first_tbl.get("rows", [])}]
+            sheets = [{"name": "Data", "headers": first_tbl.get("headers") or first_tbl.get("columns") or [], "rows": first_tbl.get("rows", [])}]
         else:
             sheets = [{
                 "name": "Monthly_Budget",
@@ -855,12 +862,21 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
     alt_fill = PatternFill("solid", fgColor="F1F5F9")
     for s_idx, sh in enumerate(sheets):
         ws = wb.active if s_idx == 0 else wb.create_sheet()
-        ws.title = str(sh.get("name") or f"Sheet{s_idx + 1}")[:31]
+        raw_title = re.sub(r"[\[\]*?:/\\]", "_", str(sh.get("name") or f"Sheet{s_idx + 1}")).strip() or f"Sheet{s_idx + 1}"
+        ws.title = raw_title[:31]
         ws.freeze_panes = "A2"
-        headers = sh.get("headers") or ["Item", "Value"]
+        headers = sh.get("headers") or sh.get("columns") or ["Item", "Value"]
         if not spec.get("literal_table"):
             headers = [strip_markdown_syntax(str(h)) for h in headers]
-        rows = sh.get("rows") or []
+        raw_rows = sh.get("rows") or []
+        rows: list[list[Any]] = []
+        for r in raw_rows:
+            if isinstance(r, dict):
+                rows.append([r.get(h, "") for h in headers])
+            elif isinstance(r, (list, tuple)):
+                rows.append(list(r))
+            else:
+                rows.append([r])
         all_rows = [headers] + rows
         widths = [12] * len(headers)
         for r_idx, row in enumerate(all_rows, 1):
@@ -873,7 +889,6 @@ def build_xlsx(spec: dict[str, Any], out_path: Path) -> int:
                     cell.data_type = "s"
                 elif isinstance(val, str) and val.startswith("="):
                     cell.value = val
-                    cell.data_type = "s"
                 elif isinstance(val, (int, float)):
                     cell.value = val
                 else:

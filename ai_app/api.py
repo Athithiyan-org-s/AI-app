@@ -3110,7 +3110,12 @@ def _build_generation_response(
                             "contract:", "forbidden_word:", "sentence_count_mismatch:",
                             "missing_tamil_script",
                         ) + (("unsupported_citation",) if strict_citation else ())
-                        if any(i.startswith(blocking_issues) for i in checked["issues"]):
+                        # Allow best-effort prose on exact_words rather than discarding the entire answer.
+                        non_wordcount_blocking = [
+                            i for i in checked["issues"]
+                            if i.startswith(blocking_issues) and not i.startswith("contract:exact_words=")
+                        ]
+                        if non_wordcount_blocking:
                             parts.clear()
                             yield emit({"type":"error","code":"format_mismatch",
                                         "message":("I couldn't verify the cited sources. Please retry with the original reference."
