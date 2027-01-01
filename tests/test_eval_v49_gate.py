@@ -23,12 +23,17 @@ def test_completion_gate_blocks_missing_v5_capabilities():
     full_state["evaluated_revision"] = "synthetic-test"
     full_state["reviewed_rounds"] = [
         dict(unseen=True, headed=True, independent_review=True, revision="synthetic-test", cases=[
-            dict(objective_digest=hashlib.sha256(str(i).encode()).hexdigest(), assessment="fixture",
-                 evidence_id=str(i), adaptive=True, turns=["first","next"], capabilities=spec["required_capabilities"],
+            dict(objective_digest=hashlib.sha256(f"{i}-{role}".encode()).hexdigest(), assessment="fixture",
+                 evidence_id=f"{i}-{role}", persona=role, adaptive=True, turns=["first","next"], capabilities=spec["required_capabilities"][j::7],
                  matched_efforts=["Instant","Medium","High","Extra High"], scores=full_state["metrics"])
+            for j,role in enumerate(("developer","professional","student","researcher","designer","business_owner","everyday"))
         ]) for i in range(3)]
     assert check_completion_gate(full_state,spec)["allowed"]
-    full_state["reviewed_rounds"][-1]["cases"][0]["scores"] = {"overall_quality_pct":100}
+    full_state["reviewed_rounds"][-1]["cases"][0]["evidence_id"] = "0-developer"
+    assert not check_completion_gate(full_state,spec)["allowed"]
+    full_state["reviewed_rounds"][-1]["cases"][0]["evidence_id"] = "2-developer"
+    for case in full_state["reviewed_rounds"][-1]["cases"]:
+        case["scores"] = {"overall_quality_pct":100}
     assert not check_completion_gate(full_state,spec)["allowed"]
 
 

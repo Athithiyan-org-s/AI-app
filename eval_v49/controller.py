@@ -94,6 +94,7 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
     if len(rounds) != n:
         reasons.append("missing_reviewed_rounds")
     used = set()
+    evidence_ids = set()
     for idx, review in enumerate(rounds):
         prefix = f"round_{idx}:"
         if not all(review.get(k) is True for k in ("unseen","headed","independent_review")):
@@ -102,7 +103,18 @@ def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, A
             reasons.append(prefix+"stale_revision")
         cases = review.get("cases", [])
         covered = set()
+        roles = {case.get("persona") for case in cases}
+        for role in ("developer","professional","student","researcher","designer","business_owner","everyday"):
+            if role not in roles:
+                reasons.append(prefix+"missing_persona:"+role)
         for case in cases:
+            evidence = case.get("evidence_id")
+            if not isinstance(evidence,str) or not evidence.strip() or evidence in evidence_ids:
+                reasons.append(prefix+"missing_or_repeated_evidence")
+            else:
+                evidence_ids.add(evidence)
+            if not case.get("scores") or not case.get("turns"):
+                reasons.append(prefix+"unscored_or_empty_case")
             digest = case.get("objective_digest","")
             if not re.fullmatch("[a-f0-9]{64}",digest) or digest in used:
                 reasons.append(prefix+"duplicate_or_missing_objective")
