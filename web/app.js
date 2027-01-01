@@ -29,6 +29,8 @@ const state = {
   interruptedReason: "",
   modelPreference: null,
   attachedResources: [],
+  selectedCapability: null,
+  activePluginPackage: null,
   activeRequestId: null, // Track current request ID for deduplication
   chatGenerations: new Map(), // chatId -> { state, requestId, phase, cancelFn, controller }
   pendingNewChatGen: null,
@@ -2277,6 +2279,12 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
           entry.addArtifactCard(artifact);
         }
       }
+      if (savedStats?.plugin_package) {
+        renderPluginPackageCard(entry, savedStats.plugin_package);
+      }
+      if (savedStats?.skill_draft) {
+        renderSkillDraftCard(entry, savedStats.skill_draft);
+      }
       if (!reuse && !entry.article.querySelector(".thinking-panel")) {
         const hasThinkingHistory = Boolean(
           savedStats &&
@@ -2545,6 +2553,8 @@ function newChat(force = false, opts = {}) {
   if (!skipPush) updateUrlForChat(null, replaceUrl);
   clearAttachment();
   state.attachedResources = [];
+  state.activePluginPackage = null;
+  clearComposerCapability();
   renderResourceChips();
   messages.replaceChildren();
   userScrolledUp = false;
@@ -3612,6 +3622,8 @@ async function readStream(response, onDelta, onStatus, onStats, onReset, onToolS
     else if (event.type === "status") onStatus(event.text, event.phase, event);
     else if (event.type === "tool_status") onToolStatus?.(event);
     else if (event.type === "artifact") onArtifact?.(event.artifact);
+    else if (event.type === "plugin_package") owner.onPluginPackage?.(event.package);
+    else if (event.type === "skill_draft") owner.onSkillDraft?.(event.draft);
     else if (event.type === "stats") onStats?.(event.stats);
     else if (event.type === "cancelled") {
       done = false;
@@ -3950,6 +3962,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         attached_resources: submittedResources,
         selected_skills: explicitSkills,
         selected_plugins: explicitPlugins,
+        selected_capability: state.selectedCapability || null,
+        existing_plugin_package: state.activePluginPackage || null,
       };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
       if (reqType === "chat") {
@@ -4060,7 +4074,20 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
           }
           if (typeof jobEv.think === "boolean") currentThink = jobEv.think;
           if (jobEv.skipped_thinking) skippedThinking = true;
-        }, {chatId:payload.chat_id, targetId:targetMessageId, branch:payload.branch_id}
+        }, {
+          chatId: payload.chat_id,
+          targetId: targetMessageId,
+          branch: payload.branch_id,
+          onPluginPackage(pkg) {
+            if (!pkg) return;
+            state.activePluginPackage = pkg;
+            if (answer) renderPluginPackageCard(answer, pkg);
+          },
+          onSkillDraft(draft) {
+            if (!draft || !answer) return;
+            renderSkillDraftCard(answer, draft);
+          }
+        }
       );
     };
 
@@ -5263,6 +5290,11 @@ input.addEventListener("keydown", event => {
       _closeMentionPopover();
       return;
     }
+  }
+  if (event.key === "Backspace" && state.selectedCapability && !input.value && input.selectionStart === 0 && input.selectionEnd === 0) {
+    event.preventDefault();
+    clearComposerCapability();
+    return;
   }
   if (event.key === "Enter" && ($("enter-mode").value === "enter" || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -7398,6 +7430,18 @@ function renderPluginsManageView() {
   nativeBox.append(nativeGrid);
   manEl.append(nativeBox);
 
+  const advRow = document.createElement("div");
+  advRow.className = "plugins-manage-row";
+  advRow.style.marginBottom = "14px";
+  advRow.innerHTML = '<div class="plugins-manage-info"><div><div class="plugin-name">Advanced custom plugin</div><div class="plugin-desc">Manually configure an external HTTP endpoint and JSON tool schema.</div></div></div>';
+  const advBtn = document.createElement("button");
+  advBtn.type = "button";
+  advBtn.className = "action-btn";
+  advBtn.textContent = "Configure manually";
+  advBtn.addEventListener("click", () => openCreatePluginDialog());
+  advRow.append(advBtn);
+  manEl.append(advRow);
+
   const list = document.createElement("div");
   list.className = "plugins-manage-list";
 
@@ -7478,13 +7522,22 @@ function renderSkillsView() {
   bar.className = "skills-toolbar";
   const note = document.createElement("span");
   note.className = "confirm-dialog-note";
-  note.textContent = "Skills use SKILL.md format and are matched automatically by user intent.";
+  note.textContent = "Skills use SKILL.md format and are matched automatically or via @mention.";
+  const btnWrap = document.createElement("div");
+  btnWrap.style.display = "flex";
+  btnWrap.style.gap = "8px";
+  const importBtn = document.createElement("button");
+  importBtn.type = "button";
+  importBtn.className = "action-btn";
+  importBtn.textContent = "Import SKILL.md";
+  importBtn.addEventListener("click", () => openSkillEditorDialog());
   const createBtn = document.createElement("button");
   createBtn.type = "button";
   createBtn.className = "action-btn retry-emphasis";
-  createBtn.textContent = "Create or import skill";
-  createBtn.addEventListener("click", () => openSkillEditorDialog());
-  bar.append(note, createBtn);
+  createBtn.textContent = "Create skill";
+  createBtn.addEventListener("click", () => selectComposerCapability("skill_creator", "help me create a skill"));
+  btnWrap.append(importBtn, createBtn);
+  bar.append(note, btnWrap);
   host.append(bar);
 
   if (!filtered.length) {
@@ -7746,8 +7799,218 @@ $("plugins-add-btn")?.addEventListener("click", e => {
 });
 $("plugins-add-create")?.addEventListener("click", () => {
   _setPluginsAddMenuOpen(false);
-  openCreatePluginDialog();
+  selectComposerCapability("plugin_creator", "help me create a plugin");
 });
+
+const _CAP_META = {
+  plugin_creator: {
+    label: "Plugin Creator",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect><path d="M17.5 3v6M14.5 6h6"></path></svg>',
+  },
+  skill_creator: {
+    label: "Skill Creator",
+    icon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>',
+  },
+};
+
+function clearComposerCapability() {
+  state.selectedCapability = null;
+  const pill = $("composer-cap-pill");
+  if (pill) {
+    pill.hidden = true;
+    pill.replaceChildren();
+  }
+}
+
+function selectComposerCapability(cap, prefillText = "") {
+  const meta = _CAP_META[cap];
+  if (!meta) return;
+  closePluginsPage();
+  closeSettingsPage({ skipPush: true });
+  newChat();
+  state.selectedCapability = cap;
+  const pill = $("composer-cap-pill");
+  if (pill) {
+    pill.innerHTML = `${meta.icon}<span>${meta.label}</span><span class="composer-cap-x" aria-hidden="true">×</span>`;
+    pill.hidden = false;
+  }
+  if (input) {
+    input.value = prefillText || "";
+    resizeInput();
+    updateControls();
+    input.focus();
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+  }
+}
+
+$("composer-cap-pill")?.addEventListener("click", () => {
+  clearComposerCapability();
+  input?.focus();
+});
+
+function openPluginPreviewDialog(pkg) {
+  const dlg = $("plugin-preview-dialog");
+  const body = $("plugin-preview-body");
+  if (!dlg || !body || !pkg) return;
+  if ($("plugin-preview-title")) $("plugin-preview-title").textContent = `${pkg.name || "Plugin"} (v${pkg.version || "1.0.0"})`;
+  body.replaceChildren();
+  const desc = document.createElement("p");
+  desc.textContent = pkg.description || "";
+  const perms = document.createElement("div");
+  perms.innerHTML = `<strong>Permissions:</strong> ${(pkg.permissions || []).join(", ") || "None"}`;
+  const toolsH = document.createElement("div");
+  toolsH.innerHTML = `<strong>Tools (${(pkg.tools || []).length}):</strong>`;
+  const pre = document.createElement("pre");
+  pre.className = "plugin-preview-pre";
+  pre.textContent = JSON.stringify(pkg.files?.["manifest.json"] ? JSON.parse(pkg.files["manifest.json"]) : pkg, null, 2);
+  body.append(desc, perms, toolsH, pre);
+  if (!dlg.open) dlg.showModal();
+}
+
+function renderPluginPackageCard(entry, pkg) {
+  if (!entry?.artifactList || !pkg) return;
+  const existing = entry.artifactList.querySelector(`.plugin-pkg-card[data-pkg-id="${CSS.escape(pkg.id || pkg.name || "")}"]`);
+  if (existing) existing.remove();
+
+  const card = document.createElement("div");
+  card.className = "plugin-pkg-card";
+  card.dataset.pkgId = pkg.id || pkg.name || "";
+
+  const head = document.createElement("div");
+  head.className = "plugin-pkg-head";
+  const info = document.createElement("div");
+  const title = document.createElement("div");
+  title.className = "plugin-pkg-title";
+  title.innerHTML = `${_CAP_META.plugin_creator.icon}<span>${pkg.name}</span><span class="plugin-status-pill">v${pkg.version || "1.0.0"}</span>`;
+  const meta = document.createElement("div");
+  meta.className = "plugin-pkg-meta";
+  meta.textContent = `${(pkg.tools || []).length} tool(s) · ${(pkg.skills || []).length} skill(s) · ${pkg.validation?.valid !== false ? "Validated" : "Needs review"}`;
+  info.append(title, meta);
+  head.append(info);
+
+  const perms = document.createElement("div");
+  perms.className = "plugin-pkg-perms";
+  for (const p of (pkg.permissions || [])) {
+    const tag = document.createElement("span");
+    tag.className = "plugin-pkg-perm";
+    tag.textContent = p;
+    perms.append(tag);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "plugin-pkg-actions";
+  const prevBtn = document.createElement("button");
+  prevBtn.type = "button";
+  prevBtn.className = "action-btn";
+  prevBtn.textContent = "Preview";
+  prevBtn.addEventListener("click", () => openPluginPreviewDialog(pkg));
+
+  const instBtn = document.createElement("button");
+  instBtn.type = "button";
+  instBtn.className = "action-btn retry-emphasis";
+  instBtn.textContent = "Install plugin";
+  instBtn.addEventListener("click", async () => {
+    instBtn.disabled = true;
+    instBtn.textContent = "Installing…";
+    try {
+      const resp = await fetch("/api/plugins/creator/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ package: pkg }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Installation failed");
+      instBtn.textContent = "Installed";
+      mentionCatalogLoaded = false;
+      await _ensureMentionCatalog();
+      status(`Installed plugin "${data.plugin.name}".`);
+    } catch (err) {
+      instBtn.disabled = false;
+      instBtn.textContent = "Install plugin";
+      status(err.message, true);
+    }
+  });
+
+  const dlBtn = document.createElement("button");
+  dlBtn.type = "button";
+  dlBtn.className = "action-btn";
+  dlBtn.textContent = "Download archive";
+  dlBtn.addEventListener("click", async () => {
+    const resp = await fetch("/api/plugins/creator/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ package: pkg }),
+    });
+    if (!resp.ok) return status("Failed to build archive.", true);
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(pkg.name || "plugin").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  actions.append(prevBtn, instBtn, dlBtn);
+  card.append(head, perms, actions);
+  entry.artifactList.append(card);
+  entry.artifactList.hidden = false;
+}
+
+function renderSkillDraftCard(entry, draft) {
+  if (!entry?.artifactList || !draft) return;
+  const card = document.createElement("div");
+  card.className = "plugin-pkg-card";
+  const title = document.createElement("div");
+  title.className = "plugin-pkg-title";
+  title.innerHTML = `${_CAP_META.skill_creator.icon}<span>${draft.name}</span><span class="plugin-status-pill">SKILL.md</span>`;
+  const meta = document.createElement("div");
+  meta.className = "plugin-pkg-meta";
+  meta.textContent = draft.description || "";
+  const actions = document.createElement("div");
+  actions.className = "plugin-pkg-actions";
+  const instBtn = document.createElement("button");
+  instBtn.type = "button";
+  instBtn.className = "action-btn retry-emphasis";
+  instBtn.textContent = "Install skill";
+  instBtn.addEventListener("click", async () => {
+    instBtn.disabled = true;
+    instBtn.textContent = "Installing…";
+    try {
+      const resp = await fetch("/api/skills", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draft),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Failed to install skill");
+      instBtn.textContent = "Installed";
+      mentionCatalogLoaded = false;
+      await _ensureMentionCatalog();
+      status(`Installed skill "${data.skill.name}".`);
+    } catch (err) {
+      instBtn.disabled = false;
+      instBtn.textContent = "Install skill";
+      status(err.message, true);
+    }
+  });
+  const expBtn = document.createElement("button");
+  expBtn.type = "button";
+  expBtn.className = "action-btn";
+  expBtn.textContent = "Export .md";
+  expBtn.addEventListener("click", () => {
+    const blob = new Blob([draft.content_md || ""], { type: "text/markdown;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(draft.name || "skill").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.skill.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  actions.append(instBtn, expBtn);
+  card.append(title, meta, actions);
+  entry.artifactList.append(card);
+  entry.artifactList.hidden = false;
+}
 $("plugins-add-upload")?.addEventListener("click", () => {
   _setPluginsAddMenuOpen(false);
   openUploadArchiveDialog();
@@ -7900,35 +8163,6 @@ $("sk-import-file")?.addEventListener("change", async () => {
   if (!f) return;
   const txt = await f.text();
   if ($("sk-md")) $("sk-md").value = txt;
-});
-$("sk-generate-btn")?.addEventListener("click", async () => {
-  const desc = ($("sk-nl-prompt")?.value || "").trim();
-  const errEl = $("sk-error");
-  if (!desc) {
-    if (errEl) { errEl.hidden = false; errEl.textContent = "Enter a description of what the skill should do."; }
-    return;
-  }
-  const btn = $("sk-generate-btn");
-  if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
-  if (errEl) errEl.hidden = true;
-  try {
-    const resp = await fetch("/api/skills/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ description: desc, name: $("sk-name")?.value || "" }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.detail || "Failed to generate skill");
-    const draft = data.draft || {};
-    if ($("sk-name") && !($("sk-name").value || "").trim()) $("sk-name").value = draft.name || "";
-    if ($("sk-triggers")) $("sk-triggers").value = (draft.triggers || []).join(", ");
-    if ($("sk-desc")) $("sk-desc").value = draft.description || "";
-    if ($("sk-md")) $("sk-md").value = draft.content_md || "";
-  } catch (err) {
-    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Generate SKILL.md"; }
-  }
 });
 $("sk-save-btn")?.addEventListener("click", async () => {
   const errEl = $("sk-error");

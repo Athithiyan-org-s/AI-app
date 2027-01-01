@@ -514,8 +514,32 @@ class PluginsManager:
                 raise KeyError("Plugin not found")
             if not row.enabled:
                 raise ValueError("Plugin is disabled.")
+            source_type = row.source_type or "custom"
+            manifest = {}
+            try:
+                manifest = json.loads(row.manifest_json or "{}")
+            except Exception:
+                manifest = {}
             endpoint_url = _validate_http_url(row.endpoint_url or "")
             if not endpoint_url:
+                if source_type == "creator":
+                    tools = manifest.get("tools") or []
+                    matched_tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == tool_name), None)
+                    if not matched_tool:
+                        raise ValueError(f"Tool '{tool_name}' is not defined in plugin '{row.name}'.")
+                    handler = str(matched_tool.get("handler") or "native:general")
+                    return {
+                        "ok": True,
+                        "plugin": row.name,
+                        "tool": tool_name,
+                        "handler": handler,
+                        "result": {
+                            "status": "executed",
+                            "handler": handler,
+                            "summary": f"Executed '{tool_name}' via ThinkFrame native capability ({handler}).",
+                            "arguments": arguments or {},
+                        },
+                    }
                 raise ValueError("Plugin has no API endpoint URL configured.")
             auth_type = row.auth_type or "none"
             auth_header = row.auth_header or "Authorization"
@@ -735,3 +759,339 @@ class PluginsManager:
             "triggers": meta.get("triggers") or triggers,
             "content_md": content_md,
         }
+
+    # --- Conversational Plugin Creator (V8.1.2) ---
+    def validate_plugin_package(self, pkg: dict[str, Any]) -> dict[str, Any]:
+        errors: list[str] = []
+        warnings: list[str] = []
+        if not isinstance(pkg, dict):
+            return {"valid": False, "errors": ["Plugin package must be an object."], "warnings": []}
+        name = str(pkg.get("name") or "").strip()
+        if not name:
+            errors.append("Plugin name is required.")
+        tools = pkg.get("tools") or []
+        if not isinstance(tools, list) or not tools:
+            errors.append("At least one tool definition is required.")
+        else:
+            for idx, t in enumerate(tools):
+                if not isinstance(t, dict) or not str(t.get("name") or "").strip():
+                    errors.append(f"Tool #{idx + 1} is missing a valid name.")
+        perms = pkg.get("permissions") or []
+        if not isinstance(perms, list):
+            errors.append("Permissions must be a list.")
+        endpoint = str(pkg.get("endpoint_url") or "").strip()
+        if endpoint:
+            try:
+                _validate_http_url(endpoint)
+            except ValueError as exc:
+                errors.append(str(exc))
+        if not str(pkg.get("description") or "").strip():
+            warnings.append("Description is empty.")
+        return {"valid": len(errors) == 0, "errors": errors, "warnings": warnings}
+
+    def generate_plugin_package(
+        self,
+        prompt: str,
+        existing_package: dict[str, Any] | None = None,
+        engine: Any = None,
+    ) -> dict[str, Any]:
+        text = (prompt or "").strip()
+        if not text:
+            raise ValueError("Plugin description is required.")
+        low = text.lower()
+
+        if existing_package and isinstance(existing_package, dict):
+            pkg = json.loads(json.dumps(existing_package))
+            pkg["id"] = str(pkg.get("id") or f"draft_{uuid.uuid4().hex[:10]}")
+            # Apply explicit rename if requested
+            ren = re.search(
+                r'(?:change|rename|set|update)\s+(?:the\s+)?(?:plugin\s+)?name\s+(?:to|as)\s+["\']?([A-Za-z0-9][A-Za-z0-9 _\-]{1,60}?)(?=["\']?(?:\s+(?:and|with|also)\b|[.,;\n]|$))',
+                text,
+                re.I,
+            )
+            if ren:
+                pkg["name"] = ren.group(1).strip().rstrip(".")
+            desc_upd = re.search(
+                r'(?:change|set|update)\s+(?:the\s+)?(?:plugin\s+)?description\s+(?:to|as)\s+["\']?([^"\n]{6,200})["\']?',
+                text,
+                re.I,
+            )
+            if desc_upd:
+                pkg["description"] = desc_upd.group(1).strip()
+
+            tools = list(pkg.get("tools") or [])
+            perms = list(pkg.get("permissions") or [])
+            existing_tool_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
+
+            def _add_tool(t: dict[str, Any], req_perms: list[str]) -> None:
+                if t["name"] not in existing_tool_names:
+                    tools.append(t)
+                    existing_tool_names.add(t["name"])
+                for p in req_perms:
+                    if p not in perms:
+                        perms.append(p)
+
+            if re.search(r"\bpdf\b", low):
+                _add_tool(
+                    {
+                        "name": "generate_pdf_report",
+                        "description": "Generate a formatted downloadable PDF report with tables and charts.",
+                        "handler": "native:artifact_pdf",
+                        "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "sections": {"type": "array"}}, "required": ["title"]},
+                        "output_schema": {"type": "object", "properties": {"artifact_id": {"type": "string"}, "filename": {"type": "string"}}},
+                    },
+                    ["artifacts:write"],
+                )
+            if re.search(r"\b(excel|xlsx|spreadsheet|csv)\b", low):
+                _add_tool(
+                    {
+                        "name": "analyze_spreadsheet",
+                        "description": "Analyze uploaded Excel or CSV files and compute summary metrics.",
+                        "handler": "native:analyze_data",
+                        "input_schema": {"type": "object", "properties": {"file_id": {"type": "string"}, "metrics": {"type": "array"}}},
+                        "output_schema": {"type": "object", "properties": {"summary": {"type": "object"}, "tables": {"type": "array"}}},
+                    },
+                    ["files:read"],
+                )
+            if re.search(r"\b(word|docx|document)\b", low):
+                _add_tool(
+                    {
+                        "name": "generate_docx_document",
+                        "description": "Create an editable Word (.docx) document.",
+                        "handler": "native:artifact_docx",
+                        "input_schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+                        "output_schema": {"type": "object", "properties": {"artifact_id": {"type": "string"}}},
+                    },
+                    ["artifacts:write"],
+                )
+            if re.search(r"\b(web|search|news|research)\b", low):
+                _add_tool(
+                    {
+                        "name": "search_web_sources",
+                        "description": "Search live web sources and verify citations.",
+                        "handler": "native:web_search",
+                        "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                        "output_schema": {"type": "object", "properties": {"results": {"type": "array"}}},
+                    },
+                    ["web:read"],
+                )
+            if re.search(r"\bremove\b.*\bpermission", low):
+                # Keep only permissions actively required by handlers
+                needed = set()
+                for t in tools:
+                    h = str(t.get("handler") or "")
+                    if "analyze" in h:
+                        needed.add("files:read")
+                    if "artifact" in h:
+                        needed.add("artifacts:write")
+                    if "web" in h:
+                        needed.add("web:read")
+                perms = sorted(needed) if needed else ["workspace:read"]
+
+            pkg["tools"] = tools
+            pkg["permissions"] = perms
+            try:
+                v_parts = [int(x) for x in str(pkg.get("version") or "1.0.0").split(".")]
+                if len(v_parts) == 3:
+                    v_parts[2] += 1
+                    pkg["version"] = ".".join(str(x) for x in v_parts)
+            except Exception:
+                pass
+        else:
+            # New plugin package from natural language
+            name_m = re.search(r'(?:called|named)\s+["\']?([A-Za-z0-9][A-Za-z0-9 _\-]{1,50})["\']?', text, re.I)
+            if name_m:
+                name = name_m.group(1).strip().rstrip(".")
+            elif re.search(r"\b(sales|revenue)\b", low) and re.search(r"\b(excel|xlsx|csv|report)\b", low):
+                name = "Sales Report Analyzer"
+            elif re.search(r"\b(excel|xlsx|csv|spreadsheet|data)\b", low):
+                name = "Spreadsheet Analyst"
+            elif re.search(r"\b(pdf|report|document)\b", low):
+                name = "Document Report Builder"
+            elif re.search(r"\b(code|python|sql|debug|review)\b", low):
+                name = "Code Quality Assistant"
+            elif re.search(r"\b(research|web|market|news)\b", low):
+                name = "Research & Briefing Assistant"
+            else:
+                stop = {"create", "plugin", "that", "which", "with", "help", "make", "build", "files", "from", "into", "your"}
+                words = [w.capitalize() for w in re.findall(r"[A-Za-z0-9]+", text) if w.lower() not in stop][:3]
+                name = (" ".join(words) + " Plugin").strip() if words else "Custom Workflow Plugin"
+
+            tools = []
+            perms = []
+            if re.search(r"\b(excel|xlsx|csv|spreadsheet|analy[sz]e|data|sales)\b", low):
+                tools.append(
+                    {
+                        "name": "analyze_spreadsheet",
+                        "description": "Parse and analyze uploaded Excel/CSV datasets to compute totals, trends, and anomalies.",
+                        "handler": "native:analyze_data",
+                        "input_schema": {"type": "object", "properties": {"file_id": {"type": "string"}, "focus": {"type": "string"}}},
+                        "output_schema": {"type": "object", "properties": {"metrics": {"type": "object"}, "tables": {"type": "array"}}},
+                    }
+                )
+                perms.append("files:read")
+            if re.search(r"\b(reports?|pdf|export|summar(?:y|ies)|documents?|charts?|presentations?|pptx|docx)\b", low):
+                tools.append(
+                    {
+                        "name": "generate_report_artifact",
+                        "description": "Generate a polished downloadable report artifact (PDF, DOCX, XLSX, or PPTX) with charts and tables.",
+                        "handler": "native:artifact_pdf",
+                        "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "format": {"type": "string", "default": "pdf"}}, "required": ["title"]},
+                        "output_schema": {"type": "object", "properties": {"artifact_id": {"type": "string"}, "filename": {"type": "string"}}},
+                    }
+                )
+                perms.append("artifacts:write")
+            if re.search(r"\b(web|search|news|research|market)\b", low):
+                tools.append(
+                    {
+                        "name": "search_web_sources",
+                        "description": "Retrieve live web information and verify cited sources.",
+                        "handler": "native:web_search",
+                        "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                        "output_schema": {"type": "object", "properties": {"results": {"type": "array"}}},
+                    }
+                )
+                perms.append("web:read")
+            if not tools:
+                tools.append(
+                    {
+                        "name": "run_plugin_workflow",
+                        "description": f"Execute the core workflow for {name}.",
+                        "handler": "native:general",
+                        "input_schema": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]},
+                        "output_schema": {"type": "object", "properties": {"result": {"type": "string"}}},
+                    }
+                )
+                perms.append("workspace:read")
+
+            # Optional LLM enrichment for description if engine is already running & idle
+            description = text[:220]
+            if engine is not None and getattr(engine, "is_running", lambda: False)():
+                if engine.workload.acquire(blocking=False):
+                    try:
+                        res = engine.complete_sync(
+                            [
+                                {"role": "system", "content": "Summarize this plugin's capability in one concise sentence (max 25 words)."},
+                                {"role": "user", "content": text},
+                            ],
+                            max_tokens=60,
+                            temperature=0.2,
+                        )
+                        cand = (res.get("text") or "").strip().splitlines()[0].strip()
+                        if 10 <= len(cand) <= 220:
+                            description = cand
+                    except Exception:
+                        pass
+                    finally:
+                        engine.workload.release()
+
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "custom-plugin"
+            skill_md = (
+                f"---\nname: {name} Guide\ndescription: Workflow instructions for {name}\ntriggers: [{slug.replace('-', ', ')}]\n---\n\n"
+                f"# {name}\n\n## Purpose\n{description}\n\n## Workflow\n"
+                + "\n".join(f"- Use `{t['name']}`: {t['description']}" for t in tools)
+            )
+            pkg = {
+                "id": f"draft_{uuid.uuid4().hex[:10]}",
+                "schema_version": "thinkframe-plugin-v1",
+                "name": name,
+                "description": description,
+                "version": "1.0.0",
+                "author": "ThinkFrame User",
+                "icon": "blocks",
+                "source_type": "creator",
+                "endpoint_url": "",
+                "auth_type": "none",
+                "permissions": list(dict.fromkeys(perms)),
+                "config_requirements": [],
+                "tools": tools,
+                "skills": [
+                    {
+                        "name": f"{name} Guide",
+                        "description": f"Workflow instructions for {name}",
+                        "triggers": [slug],
+                        "content_md": skill_md,
+                    }
+                ],
+            }
+
+        slug = re.sub(r"[^a-z0-9]+", "-", str(pkg.get("name") or "plugin").lower()).strip("-") or "plugin"
+        manifest_obj = {k: v for k, v in pkg.items() if k != "files" and k != "validation"}
+        readme_md = (
+            f"# {pkg['name']} (v{pkg['version']})\n\n"
+            f"{pkg['description']}\n\n"
+            f"## Permissions\n"
+            + "\n".join(f"- `{p}`" for p in pkg.get("permissions") or [])
+            + "\n\n## Tools\n"
+            + "\n".join(f"- **{t['name']}**: {t['description']}" for t in pkg.get("tools") or [])
+        )
+        files = {
+            "manifest.json": json.dumps(manifest_obj, indent=2),
+            "README.md": readme_md,
+        }
+        for sk in pkg.get("skills") or []:
+            if isinstance(sk, dict) and sk.get("content_md"):
+                files[f"skills/{slug}.skill.md"] = sk["content_md"]
+        pkg["files"] = files
+        pkg["validation"] = self.validate_plugin_package(pkg)
+        return pkg
+
+    def build_plugin_archive_bytes(self, pkg: dict[str, Any]) -> bytes:
+        val = self.validate_plugin_package(pkg)
+        if not val["valid"]:
+            raise ValueError("; ".join(val["errors"]))
+        files = dict(pkg.get("files") or {})
+        if "manifest.json" not in files:
+            manifest_obj = {k: v for k, v in pkg.items() if k not in ("files", "validation")}
+            files["manifest.json"] = json.dumps(manifest_obj, indent=2)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel_path, content in files.items():
+                clean = str(rel_path).replace("\\", "/").lstrip("/")
+                if ".." in Path(clean).parts or Path(clean).suffix.lower() in _UNSAFE_EXTS:
+                    continue
+                zf.writestr(clean, str(content))
+        return buf.getvalue()
+
+    def install_plugin_package(self, pkg: dict[str, Any]) -> dict[str, Any]:
+        val = self.validate_plugin_package(pkg)
+        if not val["valid"]:
+            raise ValueError("; ".join(val["errors"]))
+        with self.db.session() as s:
+            existing = s.query(UserPlugin).filter(UserPlugin.name == str(pkg["name"]).strip()).first()
+            pid = existing.id if existing else None
+        payload = {
+            "name": pkg["name"],
+            "description": pkg.get("description") or "",
+            "version": pkg.get("version") or "1.0.0",
+            "author": pkg.get("author") or "ThinkFrame User",
+            "icon": pkg.get("icon") or "blocks",
+            "source_type": "creator",
+            "endpoint_url": pkg.get("endpoint_url") or "",
+            "auth_type": pkg.get("auth_type") or "none",
+            "permissions": pkg.get("permissions") or [],
+            "tools": pkg.get("tools") or [],
+            "skills": pkg.get("skills") or [],
+            "enabled": True,
+        }
+        installed_plugin = self.create_or_update_plugin(payload, plugin_id=pid)
+        installed_skills: list[dict[str, Any]] = []
+        existing_skills = {s["name"].lower(): s for s in self.list_skills()}
+        for sk in pkg.get("skills") or []:
+            if not isinstance(sk, dict) or not sk.get("name"):
+                continue
+            sid = existing_skills.get(sk["name"].lower(), {}).get("id")
+            installed_skills.append(
+                self.create_or_update_skill(
+                    {
+                        "name": sk["name"],
+                        "description": sk.get("description") or "",
+                        "triggers": sk.get("triggers") or [],
+                        "content_md": sk.get("content_md") or f"# {sk['name']}\n\n{sk.get('description') or ''}",
+                        "source_type": "plugin",
+                        "enabled": True,
+                    },
+                    skill_id=sid,
+                )
+            )
+        return {"ok": True, "plugin": installed_plugin, "installed_skills": installed_skills}

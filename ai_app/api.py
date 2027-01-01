@@ -290,6 +290,8 @@ class ChatMessageReq(BaseModel):
     attached_resources: list[dict[str, Any]] = Field(default_factory=list)
     selected_skills: list[str] = Field(default_factory=list)
     selected_plugins: list[str] = Field(default_factory=list)
+    selected_capability: Literal["plugin_creator", "skill_creator"] | None = None
+    existing_plugin_package: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
     temporary_history: list[dict[str, str]] = Field(default_factory=list, max_length=16)
@@ -316,6 +318,8 @@ class RetryReq(BaseModel):
     attached_resources: list[dict[str, Any]] = Field(default_factory=list)
     selected_skills: list[str] = Field(default_factory=list)
     selected_plugins: list[str] = Field(default_factory=list)
+    selected_capability: Literal["plugin_creator", "skill_creator"] | None = None
+    existing_plugin_package: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
 
@@ -2316,6 +2320,101 @@ def _build_generation_response(
         if engine.cancelled(req_id):
             yield emit({"type":"cancelled"})
             return
+
+        # Conversational Plugin Creator & Skill Creator (V8.1.2)
+        sel_cap = getattr(req, "selected_capability", None)
+        if mode == "chat" and not getattr(req, "autonomous", False) and sel_cap in ("plugin_creator", "skill_creator"):
+            clean_p = (prompt or "").strip()
+            low_p = clean_p.lower().rstrip(".!?")
+            is_opener = (
+                (sel_cap == "plugin_creator" and low_p in ("help me create a plugin", "create a plugin", "make a plugin", "new plugin", "hi", "hello"))
+                or (sel_cap == "skill_creator" and low_p in ("help me create a skill", "create a skill", "make a skill", "new skill", "hi", "hello"))
+            )
+            if sel_cap == "plugin_creator":
+                if is_opener:
+                    reply_text = (
+                        "Sure — tell me what you want your plugin to do, and I'll design, validate, and package it for you.\n\n"
+                        "For example:\n"
+                        "- *\"Create a plugin that analyzes my Excel files and generates professional sales reports.\"*\n"
+                        "- *\"Build a plugin that researches a topic on the web and exports a formatted PDF briefing.\"*\n\n"
+                        "What inputs should it accept, and what outputs or actions do you want?"
+                    )
+                    saved_info = _save_final(reply_text, "plugin-creator", {"finish_reason": "stop", "capability": "plugin_creator", "ttft_ms": elapsed()})
+                    completed_cleanly = True
+                    yield emit({"type": "delta", "text": reply_text})
+                    yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "plugin_creator"}, **saved_info})
+                    return
+
+                prev_pkg = getattr(req, "existing_plugin_package", None)
+                if not prev_pkg and not getattr(req, "temporary", False):
+                    with db.session() as sess:
+                        prev_msgs = (
+                            sess.query(Message)
+                            .filter_by(chat_id=chat_id, role="assistant")
+                            .order_by(Message.id.desc())
+                            .limit(8)
+                            .all()
+                        )
+                        for pm in prev_msgs:
+                            for v in _parse_versions(pm):
+                                st = v.get("stats") or {}
+                                if isinstance(st, dict) and isinstance(st.get("plugin_package"), dict):
+                                    prev_pkg = st["plugin_package"]
+                                    break
+                            if prev_pkg:
+                                break
+                pkg = plugins_mgr.generate_plugin_package(clean_p, existing_package=prev_pkg, engine=engine)
+                tool_lines = "\n".join(f"- **`{t['name']}`**: {t['description']}" for t in pkg.get("tools") or [])
+                perm_str = ", ".join(f"`{p}`" for p in (pkg.get("permissions") or [])) or "None"
+                verb = "Updated" if prev_pkg else "Created"
+                reply_text = (
+                    f"{verb} plugin package **{pkg['name']}** (`v{pkg['version']}`).\n\n"
+                    f"{pkg['description']}\n\n"
+                    f"**Tools included:**\n{tool_lines}\n\n"
+                    f"**Permissions:** {perm_str}\n\n"
+                    f"Use the card below to **Preview**, **Install plugin**, or **Download archive (.zip)** — or tell me what you'd like to revise."
+                )
+                saved_info = _save_final(
+                    reply_text,
+                    "plugin-creator",
+                    {"finish_reason": "stop", "capability": "plugin_creator", "plugin_package": pkg, "ttft_ms": elapsed()},
+                )
+                completed_cleanly = True
+                yield emit({"type": "plugin_package", "package": pkg})
+                yield emit({"type": "delta", "text": reply_text})
+                yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "plugin_creator"}, "plugin_package": pkg, **saved_info})
+                return
+
+            if sel_cap == "skill_creator":
+                if is_opener:
+                    reply_text = (
+                        "Sure — describe what you want this skill to help with, and I'll generate a reusable `SKILL.md` workflow for you.\n\n"
+                        "For example:\n"
+                        "- *\"Create a skill that reviews SQL queries for slow joins and missing indexes.\"*\n"
+                        "- *\"Create a skill for writing concise executive status emails.\"*"
+                    )
+                    saved_info = _save_final(reply_text, "skill-creator", {"finish_reason": "stop", "capability": "skill_creator", "ttft_ms": elapsed()})
+                    completed_cleanly = True
+                    yield emit({"type": "delta", "text": reply_text})
+                    yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "skill_creator"}, **saved_info})
+                    return
+
+                draft = plugins_mgr.generate_skill_draft(clean_p, engine=engine)
+                reply_text = (
+                    f"Prepared skill **{draft['name']}**.\n\n"
+                    f"{draft['description']}\n\n"
+                    f"Click **Install skill** below to add it to your Skills library, or tell me what to adjust."
+                )
+                saved_info = _save_final(
+                    reply_text,
+                    "skill-creator",
+                    {"finish_reason": "stop", "capability": "skill_creator", "skill_draft": draft, "ttft_ms": elapsed()},
+                )
+                completed_cleanly = True
+                yield emit({"type": "skill_draft", "draft": draft})
+                yield emit({"type": "delta", "text": reply_text})
+                yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "skill_creator"}, "skill_draft": draft, **saved_info})
+                return
 
         # Native downloadable artifact generation / editing / conversion
         if mode == "chat" and not getattr(req, "autonomous", False):
@@ -4877,6 +4976,36 @@ def call_mcp_server_tool(server_id: str, payload: dict[str, Any]) -> dict[str, A
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"MCP tool execution failed: {exc}") from exc
+
+
+@app.post("/api/plugins/creator/validate")
+def validate_creator_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+    pkg = payload.get("package") if isinstance(payload.get("package"), dict) else payload
+    return plugins_mgr.validate_plugin_package(pkg)
+
+
+@app.post("/api/plugins/creator/install")
+def install_creator_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+    pkg = payload.get("package") if isinstance(payload.get("package"), dict) else payload
+    try:
+        return plugins_mgr.install_plugin_package(pkg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/plugins/creator/archive")
+def download_creator_plugin_archive(payload: dict[str, Any]) -> Response:
+    pkg = payload.get("package") if isinstance(payload.get("package"), dict) else payload
+    try:
+        raw = plugins_mgr.build_plugin_archive_bytes(pkg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    slug = re.sub(r"[^a-z0-9]+", "-", str(pkg.get("name") or "plugin").lower()).strip("-") or "plugin"
+    return Response(
+        content=raw,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.zip"'},
+    )
 
 
 @app.post("/api/plugins/{plugin_id}/execute")
