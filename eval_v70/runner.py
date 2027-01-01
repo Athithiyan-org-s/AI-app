@@ -129,7 +129,7 @@ def run_batch(stage: int = 1, batch_size: int = 25, headless: bool = False, retr
 
     target_status = "failed" if retry_failed else "pending"
     rows = conn.execute(
-        "SELECT idx, test_id FROM ledger WHERE stage <= ? AND status = ? ORDER BY idx ASC LIMIT ?",
+        "SELECT idx, test_id FROM ledger WHERE stage <= ? AND status = ? ORDER BY thinking_mode ASC, idx ASC LIMIT ?",
         (stage, target_status, batch_size),
     ).fetchall()
     if not rows:
@@ -159,10 +159,15 @@ def run_batch(stage: int = 1, batch_size: int = 25, headless: bool = False, retr
                     new_btn.click()
                     page.wait_for_function("() => document.querySelectorAll('.message.assistant').length === 0", timeout=5000)
 
-                set_effort(page, case["thinking_mode"])
+                try:
+                    set_effort(page, case["thinking_mode"])
+                except Exception:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(200)
+                    set_effort(page, case["thinking_mode"])
 
                 for t_i, turn in enumerate(case["turns"]):
-                    timeout_s = 240 if turn.get("required_artifact") in ("pdf", "docx", "pptx") else (180 if case["thinking_mode"] in ("High", "Extra High") else 120)
+                    timeout_s = 240 if turn.get("required_artifact") in ("pdf", "docx", "pptx") else (180 if case["thinking_mode"] in ("Medium", "High", "Extra High") else 120)
                     obs = submit_and_wait(page, turn["prompt"], timeout_s=timeout_s)
                     obs["artifact_cards"] = page.locator(".message.assistant .artifact-card").count()
                     last_msg = page.locator(".message.assistant").last

@@ -200,14 +200,25 @@ class LlamaCppEngine:
 
             if request_id and self.cancelled(request_id):
                 raise InterruptedError
-            self.stop()
             hw=detect_hardware(memory_only=True)
             commit=policy.commit_free()
-            cfg=policy.admission(spec,hw,commit,minimum,
+            reclaim_bytes = 0
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    import psutil
+                    reclaim_bytes = psutil.Process(self._proc.pid).memory_info().rss
+                except Exception:
+                    reclaim_bytes = 0
+            hw_proj = hw
+            if reclaim_bytes > 0:
+                from dataclasses import replace as _dc_replace
+                hw_proj = _dc_replace(hw, ram_available_bytes=hw.ram_available_bytes + reclaim_bytes)
+            cfg=policy.admission(spec,hw_proj,commit + (reclaim_bytes // policy.MIB if commit is not None else 0) if commit is not None else None,minimum,
                   (mmproj_path.stat().st_size//policy.MIB+256) if mmproj_path else 0,cpu_retry)
             ctx_size=min(ctx_size,cfg["ctx_size"])
             if ctx_size<minimum:
                 raise MemoryError("Insufficient context")
+            self.stop()
             n_gpu_layers=min(n_gpu_layers,cfg["n_gpu_layers"])
             batch_size=min(batch_size,cfg["batch_size"])
             threads=threads or cfg["threads"]
@@ -263,6 +274,10 @@ class LlamaCppEngine:
             if kv_type and kv_type != "f16":
                 cmd.extend(["-ctk", kv_type, "-ctv", kv_type])
             if mmproj_path and mmproj_path.exists():
+                if cfg.get("cpu_projector"):
+                    if "--no-mmproj-offload" not in flags:
+                        raise MemoryError("CPU projector placement is unavailable")
+                    cmd.append("--no-mmproj-offload")
                 cmd.extend(["--mmproj", str(mmproj_path)])
 
             log_dir = self.config.hf_root / "cache"
@@ -340,6 +355,13 @@ class LlamaCppEngine:
                 if self._proc.poll() is None:
                     self._proc.wait(timeout=5)
                 self._proc = None
+                import socket
+                for _ in range(12):
+                    with socket.socket() as probe:
+                        probe.settimeout(0.15)
+                        if probe.connect_ex(("127.0.0.1", self.config.llama_port)) != 0:
+                            break
+                    time.sleep(0.15)
             if self._resident_role and not policy.cooling(self._resident_role):
                 policy.record(self._resident_role,"discovered")
             self._resident_role=None

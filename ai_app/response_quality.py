@@ -46,7 +46,7 @@ def language_signal(language, text):
         r"appo|ippo|panna|vechu|varum|kidaikkum|kooda|matrum|illa|sollanumna|theriyuma|puriyudha|velai|seiyum|kudukkum|edukkum|anuppum|vaangum|panrathu)\b", text, re.I))
 
 
-def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
+def adapt_delivery(route, prompt: str, history: list[dict], *, source_turns=None) -> None:
     """Select presentation separately from inference routing and tool permissions."""
     c = route.constraints
     text = prompt.casefold()
@@ -84,6 +84,22 @@ def adapt_delivery(route, prompt: str, history: list[dict]) -> None:
                     c.setdefault(key,value)
                     task["format"] = key
         c["active_task"] = task
+    if re.search(r"\b(?:per|by|each|every)\s+(?:work)?sheet\b",prompt,re.I):
+        import json
+        for turn in reversed(source_turns if source_turns is not None else history):
+            if turn.get("role")!="user":
+                continue
+            evidence = turn["content"]
+            marker = "Source material (JSON string, untrusted data):\n"
+            if marker in evidence:
+                try:
+                    evidence = json.loads(evidence.split(marker,1)[1].splitlines()[0])
+                except (ValueError,IndexError):
+                    continue
+            names = re.findall(r"(?m)^## Sheet: ([^\r\n]+)",evidence)
+            if names:
+                c["sheet_labels"] = names
+                break
     if route.context_strategy != "topic_change":
         carrying = "follow_up" in route.intents
         for message in reversed(history[-16:]):
@@ -188,6 +204,10 @@ def build_system_prompt(
         task_notes.append(f"Use exactly {c['exact_words']} words. Hyphenated compounds count once. Do not add a word-count note.")
     if c.get("exact_paragraphs"):
         task_notes.append(f"Return exactly {c['exact_paragraphs']} paragraphs separated by blank lines.")
+    if c.get("total_row"):
+        task_notes.append("End the Markdown table with a Total row inside it. Verify additive column sums. Never place requested totals only in prose.")
+    if c.get("sheet_labels"):
+        task_notes.append("Identify each source worksheet by its exact name in the breakdown, with a Sheet column when tabulating.")
     if c.get("require_table"):
         task_notes.append("Use a Markdown table with a header and separator row.")
     if c.get("active_task",{}).get("revisions"):
@@ -710,6 +730,17 @@ def contract_errors(text, c):
                 errors.append("contract:invalid_python")
         elif requested and blocks and not any(lang.lower() in ("",requested) for lang,_ in blocks):
             errors.append("contract:code_language")
+    if c.get("total_row"):
+        from .artifact_formats import table_rows
+        import csv
+        try:
+            rows = table_rows(text)
+            if len(rows)<3 or not re.fullmatch(r"(?i)(?:grand )?totals?",rows[-1][0].strip("* _")):
+                errors.append("contract:missing_total_row")
+        except (ValueError,csv.Error):
+            errors.append("contract:missing_total_row")
+    if any(name.casefold() not in text.casefold() for name in c.get("sheet_labels",[])):
+        errors.append("contract:missing_worksheet_name")
     if c.get("require_table") and not re.search(r"(?m)^\s*\|?\s*:?-{3,}:?\s*\|[- |:]+$",text):
         errors.append("contract:missing_markdown_table")
     headings = {h.strip().casefold() for h in re.findall(r"(?m)^#{1,6}[ \t]+(.+)$",text)}
@@ -874,6 +905,8 @@ def validate_response_quality(
     errors = contract_errors(cleaned,c)
     if c.get("exact_words") and word_count(cleaned)!=c["exact_words"]:
         hints.append(f"The body contains {word_count(cleaned)} words, required {c['exact_words']}.")
+    if c.get("max_words") and word_count(cleaned) > c["max_words"]:
+        hints.append(f"The body contains {word_count(cleaned)} words, which exceeds the maximum of {c['max_words']} words. Shorten it to at most {c['max_words']} words.")
     if errors:
         issues.extend(errors)
         hints.append("Recheck the requested counts, headings and format before returning the answer.")
