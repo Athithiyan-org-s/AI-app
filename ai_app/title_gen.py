@@ -165,7 +165,7 @@ def topic_fallback(prompt):
     topic = re.sub(r"\s+"," ",topic).strip(" .!?:")
     clean = fallback_topic_title(re.sub(r"(?i)^(?:a|an|the) ", "", topic))
     if clean and re.fullmatch(r"[A-Za-z0-9 #+/.-]+", clean):
-        clean = " ".join(word if word in {"of","to","vs","in","for","and","on","with"} else
+        clean = " ".join(word if word in {"of","to","vs","in","for","and","on","with","a","an","the"} else
                          word[:1].upper()+word[1:] for word in clean.split())
     return sanitize_and_validate_title(clean) or "New chat"
 
@@ -245,6 +245,12 @@ class TitleGenerationQueue:
         if not row or row.title_state not in ("open","generic","draft"):
             return
         if restoring and row.title_state not in ("open","draft"):
+            return
+        # Keep the original topic when a failed first turn is followed by a revision.
+        if row.title_state == "draft" and re.match(
+            r"(?i)^(?:now |please )?(?:(?:explain|rewrite|revise|simplify|expand|shorten|translate|make) (?:that|it|this)\b|try again\b|continue\b)",
+            prompt.strip(),
+        ):
             return
         if is_greeting_only(prompt) or _GENERIC.fullmatch(prompt.strip()):
             if row.title_state != "open":

@@ -129,3 +129,16 @@ def test_restore_queued_title_without_inference(tmp_path):
         assert session.query(Message).count()==2
     engine.complete_sync.assert_not_called()
     db.close()
+
+
+def test_revision_does_not_replace_provisional_topic(tmp_path):
+    from ai_app.database import Chat, DatabaseManager
+    db = DatabaseManager(tmp_path / "draft.sqlite")
+    with db.session() as session:
+        session.add(Chat(id="a", title="New chat", title_state="open"))
+    queue = TitleGenerationQueue(db, MagicMock())
+    queue._process("a", "Explain heat transfer", "")
+    queue._process("a", "Now explain that for a child", "Heat flows.")
+    with db.session() as session:
+        assert session.get(Chat, "a").title == "Heat Transfer"
+    db.close()
