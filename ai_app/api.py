@@ -1969,6 +1969,8 @@ def _build_generation_response(
 
         # Optional deterministic math verification
         math_context = ""
+        expected_math_val = ""
+        expected_math_exact = ""
         if route.needs_math and not scope and not source_data and mode != "continue":
             yield emit({"type": "status", "phase": "calculating"})
             mres = evaluate_math(prompt,cancelled=lambda:engine.cancelled(req_id))
@@ -1986,8 +1988,10 @@ def _build_generation_response(
                     saved_info = _save_final(reply, "sympy-deterministic", {**mres, "deterministic": True, "ttft_ms": elapsed()})
                     yield emit({"type": "done", "stats": {"deterministic": True, "ttft_ms": elapsed(), "intent": route.primary_intent}, **saved_info})
                     return
+                expected_math_val = val
+                expected_math_exact = str(mres.get("exact") or val)
                 math_context = (
-                    f"[Verified computation result: {val} (exact: {mres.get('exact', val)}). "
+                    f"[Verified computation result: {val} (exact: {expected_math_exact}). "
                     f"Use {val} as the final numerical answer.]"
                 )
 
@@ -2532,6 +2536,54 @@ def _build_generation_response(
                 yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "skill_creator"}, "skill_draft": draft, **saved_info})
                 return
 
+        # Deterministic programmatic data chart generation (bar, line, pie, scatter, histogram, financial, interactive)
+        if mode == "chat" and not getattr(req, "autonomous", False) and not supplied_spec:
+            from .chart_engine import build_chart_spec, detect_chart_request, render_chart_png, render_interactive_chart_html
+            chart_kind = detect_chart_request(prompt)
+            if chart_kind is not None:
+                _add_thinking_step("artifact", "Generating chart", f"Rendering {chart_kind} chart")
+                yield emit({"type": "status", "phase": "creating_file", "thinking_summary": _public_thinking_summary(), "thinking_started_at": thinking_started_epoch_ms})
+                chart_spec = build_chart_spec(prompt, chart_kind, engine=engine)
+                art_id = uuid.uuid4().hex
+                is_interactive = chart_kind == "interactive"
+                ext = "html" if is_interactive else "png"
+                safe_name = f"chart_{art_id[:8]}.{ext}"
+                base_data_dir = getattr(CONFIG, "data_dir", None) or CONFIG.db_path.parent
+                storage_dir = base_data_dir / "artifacts" / re.sub(r"[^\w\-]", "_", chat_id)
+                storage_dir.mkdir(parents=True, exist_ok=True)
+                out_path = storage_dir / f"{art_id}_{safe_name}"
+                rel_ref = str(out_path.relative_to(base_data_dir))
+                mime = "text/html" if is_interactive else "image/png"
+                db.create_artifact(
+                    artifact_id=art_id,
+                    chat_id=chat_id,
+                    user_id="local-user",
+                    filename=safe_name,
+                    fmt=ext,
+                    mime_type=mime,
+                    storage_ref=rel_ref,
+                    version=1,
+                )
+                meta = render_interactive_chart_html(chart_spec, out_path) if is_interactive else render_chart_png(chart_spec, out_path)
+                artifact = db.update_artifact(
+                    art_id,
+                    file_size=meta["file_size"],
+                    page_count=1,
+                    status="ready",
+                    validation_status="valid",
+                    spec=chart_spec,
+                )
+                reply_text = f"Created **{artifact['filename']}** ({chart_kind} chart)."
+                saved_info = _save_final(reply_text, "matplotlib-chart-engine", {"finish_reason": "stop", "artifact_id": artifact["id"], "ttft_ms": elapsed()})
+                if saved_info.get("message_id"):
+                    persist(lambda: db.update_artifact(artifact["id"], message_id=saved_info["message_id"]))
+                    artifact["message_id"] = saved_info["message_id"]
+                completed_cleanly = True
+                yield emit({"type": "artifact", "artifact": artifact})
+                yield emit({"type": "delta", "text": reply_text})
+                yield emit({"type": "done", "stats": {"finish_reason": "stop", "ttft_ms": elapsed(), "intent": "chart_generation"}, "artifacts": [artifact], **saved_info})
+                return
+
         # Native downloadable artifact generation / editing / conversion
         if mode == "chat" and not getattr(req, "autonomous", False):
             prior_artifacts = db.list_chat_artifacts(chat_id) if not getattr(req, "temporary", False) else []
@@ -2759,7 +2811,7 @@ def _build_generation_response(
             "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","instruction_artifact","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
-        validate_before_display = bool(json_only or source_data or exact)
+        validate_before_display = bool(json_only or source_data or exact or (expected_math_val and not route.constraints.get("only_code")))
         defer_display = validate_before_display
         allowed_context_text = "\n".join(
             [prompt, source_data or "", *references.values()]
@@ -3018,6 +3070,7 @@ def _build_generation_response(
                     if defer_display:
                         yield emit({"type":"status","phase":"validating"})
                     from .response_quality import refine_prose
+                    from .math_engine import response_contains_math_result
                     if defer_display and not source_data and not continue_base:
                         full = refine_prose(full,route.constraints)
                     q_res = validate_response_quality(
@@ -3027,17 +3080,33 @@ def _build_generation_response(
                         allowed_context_text=allowed_context_text,
                         intents=route.intents,
                     )
+                    if expected_math_val and not source_data and not json_only and not route.constraints.get("only_code"):
+                        if not response_contains_math_result(full, expected_math_val):
+                            q_res["issues"].append("math_mismatch")
+                            q_res["ok"] = False
+                            q_res["retryable"] = True
+                            q_res["repair_hint"] = (
+                                f"Your numerical answer is incorrect. The verified calculation result is {expected_math_val} "
+                                f"({expected_math_exact}). Rewrite the response using {expected_math_val} as the exact final numerical answer."
+                            )
                     timing["validation_issues"] = len(q_res["issues"])
                     timing["validation_categories"] = [re.split(r"[^a-z_]",issue.removeprefix("contract:"))[0] for issue in q_res["issues"][:6]]
                     repair_room = 0
                     if not guard and (defer_display or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
-                    if execution.corrections and repair_room >= min(response_budget, max(256, len(full) // 3)):
-                        execution.corrections-=1
+                    max_corr_passes = 2 if (
+                        expected_math_val
+                        or any(i.startswith(("contract:exact_words=", "contract:bullet_count")) for i in q_res["issues"])
+                    ) else 1
+                    corr_pass = 0
+                    while corr_pass < max_corr_passes and (execution.corrections or corr_pass > 0) and not q_res["ok"] and repair_room >= min(response_budget, max(256, len(full) // 3)):
+                        if corr_pass == 0 and execution.corrections:
+                            execution.corrections -= 1
+                        corr_pass += 1
                         if not full.strip() or any("repeated" in i or "invalid_json" in i for i in q_res["issues"]):
                             execution.reconsider()
                         original_stats = dict(last_stats)
-                        timing["repairs"] = retry_count = 1
+                        timing["repairs"] = retry_count = corr_pass
                         # llm_messages is already role-validated; repair preserves alternation
                         repair_messages = llm_messages + [
                             {"role": "assistant", "content": full or "(empty)"},
@@ -3077,12 +3146,25 @@ def _build_generation_response(
                             if defer_display and not source_data and not continue_base:
                                 candidate = refine_prose(candidate,route.constraints)
                             quality = validate_response_quality(prompt, candidate, constraints=route.constraints, intents=route.intents, allowed_context_text=allowed_context_text)
-                            if last_stats.get("finish_reason") != "length" and (quality["ok"] or len(quality["issues"]) < len(q_res["issues"])):
+                            if expected_math_val and not source_data and not json_only and not route.constraints.get("only_code"):
+                                if not response_contains_math_result(candidate, expected_math_val):
+                                    quality["issues"].append("math_mismatch")
+                                    quality["ok"] = False
+                                    quality["repair_hint"] = (
+                                        f"Your numerical answer is incorrect. The verified calculation result is {expected_math_val} "
+                                        f"({expected_math_exact}). Rewrite the response using {expected_math_val} as the exact final numerical answer."
+                                    )
+                            if last_stats.get("finish_reason") != "length" and (quality["ok"] or len(quality["issues"]) <= len(q_res["issues"])):
                                 full = candidate
+                                q_res = quality
                             else:
                                 last_stats = original_stats
                         else:
                             last_stats = original_stats
+                            break
+                        repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
+                    if expected_math_val and not source_data and not json_only and not route.constraints.get("only_code") and not response_contains_math_result(full, expected_math_val):
+                        full = f"**{expected_math_val}**" + (f" ({expected_math_exact})" if expected_math_exact and expected_math_exact != expected_math_val else "")
 
                 if not stream_error and not user_cancelled:
                     if continue_base and not full.strip():

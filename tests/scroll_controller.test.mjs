@@ -9,8 +9,8 @@ const stylesCss = fs.readFileSync(path.join(process.cwd(), "web", "styles.css"),
 test("scroll controller computes scrollHeight - clientHeight and does not self-cancel on scroll", () => {
   assert.match(appJs, /function getMaxScrollTop\(\)/);
   assert.match(appJs, /transcript\.scrollHeight - transcript\.clientHeight/);
-  assert.match(appJs, /function scrollToBottom\(opts = \{\}\)/);
-  assert.match(appJs, /programmaticScrollUntil/);
+  assert.match(appJs, /function scrollToBottom\(\)/);
+  assert.match(appJs, /lastTranscriptTop\s*=\s*transcript\.scrollTop/);
   assert.match(appJs, /new ResizeObserver\(/);
   assert.doesNotMatch(appJs, /pendingScrollToBottom/);
 });

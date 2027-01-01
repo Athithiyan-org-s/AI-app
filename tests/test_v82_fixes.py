@@ -5,8 +5,11 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from ai_app.artifact_engine import _markdown_to_rl_xml, build_xlsx
-from ai_app.math_engine import evaluate_math
-from ai_app.response_quality import build_system_prompt
+from ai_app.artifact_intent import detect_artifact_intent
+from ai_app.chart_engine import detect_chart_request, parse_inline_chart_spec, render_chart_png, render_interactive_chart_html
+from ai_app.math_engine import evaluate_math, response_contains_math_result
+from ai_app.media_intent import media_intent
+from ai_app.response_quality import build_system_prompt, refine_prose
 
 
 def test_markdown_to_rl_xml_nested_tokens_no_rl_leak() -> None:
@@ -43,12 +46,47 @@ def test_build_xlsx_handles_dict_rows_columns_invalid_title_and_formulas(tmp_pat
     assert ws["D4"].data_type == "f"
 
 
-def test_evaluate_math_strips_trailing_formatting_instructions() -> None:
+def test_evaluate_math_and_authoritative_validation() -> None:
     res = evaluate_math("What is 17 * 24 + 19? Reply with just the number and one short sentence.")
     assert res["ok"] is True
     assert str(res["result"]) == "427"
+    assert response_contains_math_result("**427** (17*24=408; 408+19=427).", "427") is True
+    assert response_contains_math_result("**1,083** (17*24=408; 408+19=427).", "427") is False
+
+    gst = evaluate_math("Add 18% GST to 2500")
+    assert gst["ok"] is True and str(gst["result"]) == "2950"
+
+    temp = evaluate_math("Convert 100 Fahrenheit to Celsius.")
+    assert temp["ok"] is True and str(temp["result"]).startswith("37.777")
 
 
-def test_build_system_prompt_includes_warm_greeting_guidance() -> None:
+def test_build_system_prompt_and_word_count_note_strip() -> None:
     sys_msg = build_system_prompt(prompt="Hi! How are you today?", category="casual")
     assert "casual greetings" in sys_msg.lower()
+    cleaned = refine_prose("Cloud computing delivers scalable IT resources.\n\n*(Exact 25 words; no headings.)*", {"exact_words": 25})
+    assert "Exact 25 words" not in cleaned
+
+
+def test_chart_routing_and_rendering(tmp_path: Path) -> None:
+    prompt = "Generate a bar chart comparing Q1=120, Q2=150, Q3=135, Q4=180."
+    assert media_intent(prompt) == "text"
+    ctype = detect_chart_request(prompt)
+    assert ctype == "bar"
+    spec = parse_inline_chart_spec(prompt, ctype)
+    assert spec is not None
+    assert spec["labels"] == ["Q1", "Q2", "Q3", "Q4"]
+    assert spec["series"][0]["values"] == [120.0, 150.0, 135.0, 180.0]
+
+    png_out = tmp_path / "bar.png"
+    meta = render_chart_png(spec, png_out)
+    assert meta["format"] == "png" and png_out.stat().st_size > 1000
+
+    html_out = tmp_path / "chart.html"
+    hmeta = render_interactive_chart_html(spec, html_out)
+    assert hmeta["format"] == "html" and "<svg" in html_out.read_text(encoding="utf-8")
+
+
+def test_detect_artifact_intent_supports_py_file() -> None:
+    intent = detect_artifact_intent("Create a downloadable Python (.py) file implementing a binary search function.")
+    assert intent is not None
+    assert intent.format == "py"

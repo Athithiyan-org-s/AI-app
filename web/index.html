@@ -831,6 +831,14 @@
         <span id="preview-meta" class="preview-meta"></span>
       </div>
       <div class="preview-header-actions">
+        <div id="pdf-preview-controls" class="pdf-preview-controls" hidden>
+          <button id="pdf-prev-page" class="action-btn" type="button" aria-label="Previous page">Prev</button>
+          <span id="pdf-page-info" class="preview-meta">Page 1 of 1</span>
+          <button id="pdf-next-page" class="action-btn" type="button" aria-label="Next page">Next</button>
+          <button id="pdf-zoom-out" class="action-btn" type="button" aria-label="Zoom out">-</button>
+          <span id="pdf-zoom-info" class="preview-meta">100%</span>
+          <button id="pdf-zoom-in" class="action-btn" type="button" aria-label="Zoom in">+</button>
+        </div>
         <button id="preview-download" class="action-btn retry-emphasis" type="button">Download</button>
         <form method="dialog">
           <button class="icon icon-subtle" aria-label="Close preview">×</button>
@@ -838,6 +846,8 @@
       </div>
     </header>
     <div class="preview-body">
+      <div id="pdf-preview-status" class="pdf-preview-status" hidden></div>
+      <div id="pdf-canvas-host" class="pdf-canvas-host" hidden></div>
       <iframe id="preview-frame" class="preview-frame" title="Generated document preview"></iframe>
     </div>
   </dialog>

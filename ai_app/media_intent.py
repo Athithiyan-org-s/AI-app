@@ -46,6 +46,8 @@ def media_intent(text):
     action = re.match(r"(generate|create|make|draw|paint|render|illustrate|design)\s+(?:me )?(.*)",body)
     if not action or re.search(r"\b(?:function|program|python|javascript|css|html|svg|essay|app|website|generator|algorithm|explanation|story)\b",body):
         return "text"
+    if re.search(r"\b(?:bar\s*chart|line\s*chart|pie\s*chart|scatter\s*plot|histogram|financial\s*chart|area\s*chart|donut\s*chart|box\s*plot|heatmap|chart|graph|plot|visuali[sz]ation)\b", body):
+        return "text"
     verb, subject = action.groups()
     if re.search(r"\b(?:of|showing|depicting|featuring)\s*$",subject):
         return "clarify"

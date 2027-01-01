@@ -1557,7 +1557,40 @@ html[data-chat-boot="loading"] #retry-chat-load {display:none;}
 .preview-body {
   flex: 1 1 auto;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
   background: var(--bg);
+}
+.pdf-preview-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pdf-preview-controls[hidden], .pdf-preview-status[hidden], .pdf-canvas-host[hidden], .preview-frame[hidden] {
+  display: none !important;
+}
+.pdf-preview-status {
+  padding: 18px;
+  text-align: center;
+  color: var(--muted, #94a3b8);
+  font-size: 13px;
+}
+.pdf-canvas-host {
+  flex: 1 1 auto;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 18px;
+  background: #1e293b;
+}
+.pdf-page-canvas {
+  display: block;
+  max-width: none;
+  background: #ffffff;
+  border-radius: 4px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
 }
 
 .preview-frame {

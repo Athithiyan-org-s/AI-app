@@ -10,8 +10,9 @@ test("composer state is conversation-scoped and New Chat never shows Stop for an
   assert.match(appJs, /function getSelectedGenState\(\)/);
   assert.match(appJs, /function isCurrentChatGenerating\(\)/);
   assert.match(appJs, /function clearChatGenState\(chatId,\s*expectedRequestId\s*=\s*null\)/);
-  assert.match(appJs, /if\s*\(!state\.selected\)\s*\{[\s\S]*?!state\.pendingNewChatGen/);
-  assert.match(appJs, /const convParam = state\.selected \? `\?conversation_id=\$\{encodeURIComponent\(state\.selected\)\}` : ""/);
+  assert.match(appJs, /function getChatGenState\(chatId\)/);
+  assert.match(appJs, /return state\.pendingNewChatGen;/);
+  assert.match(appJs, /function isCurrentChatGenerating\(\)/);
 });
 
 test("stop button prevents duplicate cancellation and newChat is never blocked by background chat", () => {

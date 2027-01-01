@@ -1052,15 +1052,122 @@ async function downloadArtifact(artifact, triggerBtn) {
   }
 }
 
+let pdfPreviewState = { doc: null, page: 1, scale: 1.15, rendering: false };
+let _pdfjsLibPromise = null;
+
+async function _loadPdfJs() {
+  if (!_pdfjsLibPromise) {
+    _pdfjsLibPromise = import("/vendor/pdfjs/pdf.min.mjs").then(lib => {
+      lib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+      return lib;
+    });
+  }
+  return _pdfjsLibPromise;
+}
+
+async function _renderPdfPages() {
+  const doc = pdfPreviewState.doc;
+  const host = $("pdf-canvas-host");
+  const statusEl = $("pdf-preview-status");
+  if (!doc || !host) return;
+  if (pdfPreviewState.rendering) return;
+  pdfPreviewState.rendering = true;
+  try {
+    host.replaceChildren();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const viewport = page.getViewport({ scale: pdfPreviewState.scale });
+      const canvas = document.createElement("canvas");
+      canvas.className = "pdf-page-canvas";
+      canvas.dataset.pageNumber = String(p);
+      canvas.width = Math.floor(viewport.width * dpr);
+      canvas.height = Math.floor(viewport.height * dpr);
+      canvas.style.width = `${Math.floor(viewport.width)}px`;
+      canvas.style.height = `${Math.floor(viewport.height)}px`;
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      host.append(canvas);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+    }
+    if (statusEl) statusEl.hidden = true;
+    host.hidden = false;
+    _updatePdfToolbar();
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = err?.message || "Failed to render PDF preview.";
+      statusEl.hidden = false;
+    }
+  } finally {
+    pdfPreviewState.rendering = false;
+  }
+}
+
+function _updatePdfToolbar() {
+  const doc = pdfPreviewState.doc;
+  const total = doc ? doc.numPages : 1;
+  if ($("pdf-page-info")) $("pdf-page-info").textContent = `Page ${pdfPreviewState.page} of ${total}`;
+  if ($("pdf-zoom-info")) $("pdf-zoom-info").textContent = `${Math.round(pdfPreviewState.scale * 100)}%`;
+  if ($("pdf-prev-page")) $("pdf-prev-page").disabled = pdfPreviewState.page <= 1;
+  if ($("pdf-next-page")) $("pdf-next-page").disabled = pdfPreviewState.page >= total;
+}
+
+function _scrollToPdfPage(num) {
+  const doc = pdfPreviewState.doc;
+  const host = $("pdf-canvas-host");
+  if (!doc || !host) return;
+  const clamped = Math.max(1, Math.min(doc.numPages, num));
+  pdfPreviewState.page = clamped;
+  _updatePdfToolbar();
+  const target = host.querySelector(`canvas[data-page-number="${clamped}"]`);
+  target?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+$("pdf-prev-page")?.addEventListener("click", () => _scrollToPdfPage(pdfPreviewState.page - 1));
+$("pdf-next-page")?.addEventListener("click", () => _scrollToPdfPage(pdfPreviewState.page + 1));
+$("pdf-zoom-in")?.addEventListener("click", () => {
+  pdfPreviewState.scale = Math.min(2.5, Number((pdfPreviewState.scale + 0.2).toFixed(2)));
+  _renderPdfPages();
+});
+$("pdf-zoom-out")?.addEventListener("click", () => {
+  pdfPreviewState.scale = Math.max(0.6, Number((pdfPreviewState.scale - 0.2).toFixed(2)));
+  _renderPdfPages();
+});
+$("pdf-canvas-host")?.addEventListener("scroll", () => {
+  const host = $("pdf-canvas-host");
+  if (!host || !pdfPreviewState.doc) return;
+  const canvases = [...host.querySelectorAll(".pdf-page-canvas")];
+  const mid = host.scrollTop + host.clientHeight * 0.35;
+  for (const c of canvases) {
+    if (c.offsetTop + c.offsetHeight >= mid) {
+      const p = Number(c.dataset.pageNumber || 1);
+      if (p !== pdfPreviewState.page) {
+        pdfPreviewState.page = p;
+        _updatePdfToolbar();
+      }
+      break;
+    }
+  }
+});
+
 async function previewArtifact(artifact, triggerBtn) {
   if (!artifact?.id) return;
   const orig = triggerBtn?.textContent || "Preview";
+  const frame = $("preview-frame");
+  const pdfControls = $("pdf-preview-controls");
+  const pdfHost = $("pdf-canvas-host");
+  const pdfStatus = $("pdf-preview-status");
   try {
     if (triggerBtn) {
       triggerBtn.disabled = true;
       triggerBtn.textContent = "Loading…";
     }
     revokePreviewUrl();
+    pdfPreviewState = { doc: null, page: 1, scale: 1.15, rendering: false };
+    if (pdfControls) pdfControls.hidden = true;
+    if (pdfHost) { pdfHost.hidden = true; pdfHost.replaceChildren(); }
+    if (pdfStatus) pdfStatus.hidden = true;
+    if (frame) frame.hidden = false;
     activePreviewArtifact = artifact;
 
     $("preview-title").textContent = artifact.filename || "Document Preview";
@@ -1071,12 +1178,26 @@ async function previewArtifact(artifact, triggerBtn) {
     ].filter(Boolean);
     $("preview-meta").textContent = metaParts.join(" · ");
 
-    const frame = $("preview-frame");
     const fmt = String(artifact.format || "").toLowerCase();
     const textFormats = new Set(["txt", "md", "csv", "json", "html", "py", "js", "ts", "css", "sql", "xml", "yaml", "yml", "svg"]);
-    if (fmt === "pdf" && !window.workspaceFetch) {
-      frame.removeAttribute("srcdoc");
-      frame.src = `/api/artifacts/${encodeURIComponent(artifact.id)}/preview`;
+    const imageFormats = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
+    if (fmt === "pdf") {
+      if (frame) frame.hidden = true;
+      if (pdfControls) pdfControls.hidden = false;
+      if (pdfStatus) { pdfStatus.textContent = "Rendering PDF pages…"; pdfStatus.hidden = false; }
+      $("artifact-preview").showModal();
+      const [pdfjs, blob] = await Promise.all([_loadPdfJs(), fetchArtifactBlob(artifact)]);
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const doc = await pdfjs.getDocument({ data: buf }).promise;
+      pdfPreviewState.doc = doc;
+      pdfPreviewState.page = 1;
+      await _renderPdfPages();
+      return;
+    } else if (imageFormats.has(fmt)) {
+      const blob = await fetchArtifactBlob(artifact);
+      activePreviewUrl = URL.createObjectURL(blob);
+      frame.removeAttribute("src");
+      frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;padding:16px}img{max-width:100%;max-height:92vh;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.4)}</style></head><body><img src="${activePreviewUrl}" alt="Chart preview"></body></html>`;
     } else if (textFormats.has(fmt)) {
       const blob = await fetchArtifactBlob(artifact);
       const rawText = await blob.text();
@@ -1089,12 +1210,6 @@ async function previewArtifact(artifact, triggerBtn) {
         frame.removeAttribute("src");
         frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;background:#0f172a;color:#e2e8f0;white-space:pre-wrap;word-break:break-word}</style></head><body>${esc}</body></html>`;
       }
-    } else if (fmt === "pdf") {
-      const blob = await fetchArtifactBlob(artifact);
-      const pdfBlob = new Blob([blob], { type: "application/pdf" });
-      activePreviewUrl = URL.createObjectURL(pdfBlob);
-      frame.removeAttribute("srcdoc");
-      frame.src = activePreviewUrl;
     } else {
       const escName = String(artifact.filename || "document").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       frame.removeAttribute("src");
@@ -1102,7 +1217,11 @@ async function previewArtifact(artifact, triggerBtn) {
     }
     $("artifact-preview").showModal();
   } catch (error) {
-    status(error.message || "Preview failed.", true);
+    if (pdfStatus && !pdfStatus.hidden) {
+      pdfStatus.textContent = error.message || "Preview failed. Click Download to open locally.";
+    } else {
+      status(error.message || "Preview failed.", true);
+    }
   } finally {
     if (triggerBtn) {
       triggerBtn.disabled = artifact.status !== "ready";
@@ -1187,8 +1306,9 @@ function createArtifactCard(initial) {
     }
 
     const ready = st === "ready" && Boolean(data.id);
+    const previewable = new Set(["PDF", "PNG", "JPG", "JPEG", "WEBP", "GIF", "SVG", "HTML", "TXT", "MD", "CSV", "JSON", "PY", "JS", "TS", "CSS", "SQL", "XML", "YAML", "YML"]);
     downloadBtn.disabled = !ready;
-    previewBtn.hidden = fmt !== "PDF";
+    previewBtn.hidden = !previewable.has(fmt);
     previewBtn.disabled = !ready;
   };
 

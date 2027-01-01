@@ -629,6 +629,7 @@ def refine_prose(text,c):
     target = c.get("exact_words")
     if not target:
         return text
+    text = re.sub(r"\s*\*?\(\s*(?:exact(?:ly)?\s+\d+\s+words?|word\s+count[:\s]+\d+)[^)]*\)\*?\s*$", "", text, flags=re.IGNORECASE).strip()
     text=counted_prose(text).strip('“”"')
     if target>250 or "\n" in text or c.get("target_language") not in (None,"English"):
         return text
@@ -637,10 +638,14 @@ def refine_prose(text,c):
     for pattern,replacement in (
         (r"\bin order to\b","to"),(r"\ba wide range of\b","various"),
         (r"\bdue to the fact that\b","because"),(r"\bas well as\b","and"),
-        (r"\b(?:very|really|especially|particularly|visually|carefully|beautifully|gently|clearly|perfectly) ",""),
+        (r"\b(?:very|really|especially|particularly|visually|carefully|beautifully|gently|clearly|perfectly|effectively|seamlessly|globally|actually|basically|simply|typically|easily) ",""),
         (r"^Create an? (?:image|illustration|view) of ","Show "),
         (r"^Generate an? (?:image|illustration|view) of ","Show "),
-        (r"\bdon't\b","do not"),(r"\bwe're\b","we are"),
+        (r"\bdon't\b","do not"),(r"\bwe're\b","we are"),(r"\bit's\b","it is"),
+        (r"\bthat's\b","that is"),(r"\bcan't\b","cannot"),(r"\bisn't\b","is not"),
+        (r"\baren't\b","are not"),(r"\byou're\b","you are"),
+        (r"\bdo not\b","don't"),(r"\bwe are\b","we're"),(r"\bit is\b","it's"),
+        (r"\bthat is\b","that's"),(r"\bis not\b","isn't"),(r"\bare not\b","aren't"),
     ):
         for m in reversed(list(re.finditer(pattern,text))):
             candidate=text[:m.start()]+replacement+text[m.end():]

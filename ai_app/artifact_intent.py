@@ -83,6 +83,7 @@ _ONLY_FORMAT_RE = re.compile(
 
 _FORMAT_TOKEN_RE = re.compile(
     r"\b(pdf|docx|word\s+document|word\s+report|word\s+file|xlsx|excel|spreadsheet|pptx|powerpoint|presentation|slide\s+deck|csv|txt|text\s+file|markdown|md|json|html|svg|zip|python\s+file)\b"
+    r"|\.(py)\b"
     r"|\b[\w\-]{2,80}\.(pdf|docx|xlsx|pptx|csv|txt|md|json|html|png|jpg|jpeg|svg|zip|py)\b",
     re.IGNORECASE,
 )
@@ -203,7 +204,7 @@ def detect_artifact_intent(
         if not has_create_verb or not fmt_matches:
             return None
         # Do not intercept plain JSON-only API answers unless user asks for a file/download
-        raw_tok = fmt_matches[0][0] or fmt_matches[0][1]
+        raw_tok = next((g for g in fmt_matches[0] if g), "")
         fmt = _normalize_format(raw_tok)
         if fmt == "json" and not re.search(r"\b(?:file|download|attachment|\.json|save|export)\b", text, re.I):
             return None

@@ -42,7 +42,7 @@ _UNIT_FACTORS: dict[str, tuple[str, float]] = {
 
 def _try_unit_conversion(raw: str) -> dict[str, Any] | None:
     m = re.search(
-        r"\bconvert\s+([-+]?\d+(?:\.\d+)?)\s*([a-zA-Z/]+)\s+(?:to|into|in)\s+([a-zA-Z/]+)\b",
+        r"\bconvert\s+([-+]?\d+(?:\.\d+)?)\s*°?\s*([a-zA-Z/]+)\s+(?:to|into|in)\s+°?\s*([a-zA-Z/]+)\b",
         raw,
         re.IGNORECASE,
     )
@@ -51,6 +51,17 @@ def _try_unit_conversion(raw: str) -> dict[str, Any] | None:
     val = Decimal(m.group(1))
     src = m.group(2).lower()
     dst = m.group(3).lower()
+    temp_map = {"c": "c", "celsius": "c", "f": "f", "fahrenheit": "f", "k": "k", "kelvin": "k"}
+    if src in temp_map and dst in temp_map:
+        s_t, d_t = temp_map[src], temp_map[dst]
+        if s_t == d_t:
+            out = val
+        else:
+            c_val = val if s_t == "c" else (val - Decimal("32")) * Decimal("5") / Decimal("9") if s_t == "f" else val - Decimal("273.15")
+            out = c_val if d_t == "c" else (c_val * Decimal("9") / Decimal("5")) + Decimal("32") if d_t == "f" else c_val + Decimal("273.15")
+        out = round(out, 6)
+        out_str = str(int(out)) if out == int(out) else f"{out:.4f}".rstrip("0").rstrip(".")
+        return {"ok": True, "result": out_str, "exact": f"{out_str} {dst}", "unit": dst, "kind": "unit_conversion"}
     if src in _UNIT_FACTORS and dst in _UNIT_FACTORS:
         dim_s, fac_s = _UNIT_FACTORS[src]
         dim_d, fac_d = _UNIT_FACTORS[dst]
@@ -126,6 +137,26 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
                     "kind": "reverse_percentage",
                 }
 
+    # 5. GST / tax / discount forward calculation
+    if len(pcts) == 1 and re.search(r"\b(?:gst|tax|vat|discount)\b", low):
+        m_amt = re.search(r"(?:\$|rs\.?|inr|₹|€|£)\s*(\d+(?:,\d{3})*(?:\.\d+)?)", low) or re.search(
+            r"\b(?:on|to|of|for|price|amount)\s+(\d+(?:,\d{3})*(?:\.\d+)?)\b", low
+        ) or re.search(r"\b(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:plus|with|after)\b", low)
+        if m_amt:
+            rate = Decimal(pcts[0]) / 100
+            amt = Decimal(m_amt.group(1).replace(",", ""))
+            tax_amt = (amt * rate).quantize(Decimal("0.01"))
+            is_disc = bool(re.search(r"\bdiscount\b", low))
+            final_amt = amt - tax_amt if is_disc else amt + tax_amt
+            out_str = str(int(final_amt)) if final_amt == int(final_amt) else f"{final_amt:.2f}".rstrip("0").rstrip(".")
+            tax_str = str(int(tax_amt)) if tax_amt == int(tax_amt) else f"{tax_amt:.2f}".rstrip("0").rstrip(".")
+            return {
+                "ok": True,
+                "result": out_str,
+                "exact": f"base={amt}, {'discount' if is_disc else 'gst/tax'}={tax_str}, total={out_str}",
+                "kind": "gst_tax_discount",
+            }
+
     return None
 
 
@@ -165,6 +196,38 @@ def expression_answer(raw):
     """Run a complete numeric list before the single-expression SymPy fallback."""
     from .calculations import expression_answer as batch
     return batch(raw)
+
+
+def response_contains_math_result(text: str, expected_val: str) -> bool:
+    """Verify whether the authoritative numerical result appears as the answer in the model's response."""
+    if not text or not expected_val:
+        return False
+    norm_exp = expected_val.strip().rstrip("%")
+    norm_text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    try:
+        exp_num = Decimal(norm_exp)
+    except Exception:
+        exp_num = None
+    # If the response leads with a prominent standalone number (e.g. "**1,083** ..."), it must match expected_val.
+    lead_m = re.match(r"^\s*\*{0,2}([$€£₹]?\s*-?\d+(?:\.\d+)?)", norm_text)
+    if lead_m and exp_num is not None:
+        lead_num = re.sub(r"[^0-9.\-]", "", lead_m.group(1))
+        if lead_num:
+            try:
+                if abs(Decimal(lead_num) - exp_num) > Decimal("0.01"):
+                    return False
+            except Exception:
+                pass
+    if re.search(rf"(?<![\w.]){re.escape(norm_exp)}(?![\w.])", norm_text):
+        return True
+    if exp_num is not None:
+        for tok in re.findall(r"-?\d+(?:\.\d+)?", norm_text):
+            try:
+                if abs(Decimal(tok) - exp_num) <= Decimal("0.01"):
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def evaluate_math(expression_or_code: str, timeout: int = 10, *, cancelled=None) -> dict[str, Any]:
