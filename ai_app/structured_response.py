@@ -99,6 +99,23 @@ def valid_component(lang, spec):
     return len(keys)==len(fields)
 
 
+def calculator_request(prompt):
+    """Handle an explicit request for a built-in tool, never a coding or advice request."""
+    match = re.fullmatch(
+        r"(?i)(?:please )?(?:(?:give me|show me|open|make|create|show|use) )?"
+        r"(?:(?:a|an) )?(?:interactive )?(compound interest|emi|loan emi|percentage|discount) calculator[.!?]*",
+        prompt.strip())
+    if not match:
+        return None
+    kind = match[1].lower().replace("loan ", "").replace(" ", "_")
+    labels = {"principal":"Principal", "rate":"Annual rate (%)", "months":"Months",
+              "price":"Original price", "discount":"Discount (%)", "part":"Part", "total":"Total",
+              "years":"Years", "compounds_per_year":"Compounding periods per year"}
+    fields = [{"key": key, "label": label} for key, label in labels.items() if key in _CALCULATORS[kind]]
+    title = ("EMI" if kind == "emi" else kind.replace("_"," ").title()) + " Calculator"
+    return {"calculator":kind, "title":title, "fields":fields}
+
+
 def csv_chart(prompt):
     """Render only an explicit two-column chart without inferring labels or units."""
     import csv

@@ -68,3 +68,17 @@ def test_chart_data_and_invalid_widget_fallback():
     assert not valid_component("thinkframe-chart",{"chart":"pie","data":[{"label":"x","value":True}]})
     assert not valid_component("thinkframe-checklist",{"items":[{"label":"Step","done":"false"}]})
     assert valid_component("thinkframe-checklist",{"items":["Start",{"text":"Finish","done":False}]})
+
+
+def test_explicit_calculator_intent_and_field_contract():
+    from ai_app.structured_response import calculator_request, valid_component
+    from ai_app.title_gen import semantic_title
+    for kind in ("emi", "discount", "percentage", "compound interest"):
+        prompt = f"Show me an interactive {kind} calculator."
+        tool = calculator_request(prompt)
+        assert valid_component("thinkframe-widget", tool)
+        assert semantic_title(prompt) == tool["title"]
+        assert all("default" not in field for field in tool["fields"])
+    assert calculator_request("Build a discount calculator in Python") is None
+    assert calculator_request("How does a percentage calculator work?") is None
+    assert calculator_request("Show a discount calculator for 25% off 500") is None

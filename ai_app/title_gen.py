@@ -107,6 +107,10 @@ _OPERATIONS = {
 
 def semantic_title(prompt):
     """High-confidence intent families. Unrecognized topics go to the resident model."""
+    from .structured_response import calculator_request
+    tool = calculator_request(prompt)
+    if tool:
+        return tool["title"]
     first = prompt.strip().partition("\n")[0].strip(" .?!")
     from .calculations import tamil_arithmetic
     localized = tamil_arithmetic(first)

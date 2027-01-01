@@ -212,6 +212,30 @@ def main(private_pg=None):
                     print(i,round(time.monotonic()-start,1),ascii(page.locator("main").inner_text()[-950:]),flush=True)
                 browser.close()
                 return
+            if os.getenv("V8_CALC"):
+                phase = os.environ["V8_CALC"]
+                click("new-chat")
+                page.fill("#message", "Show me an interactive compound interest calculator.")
+                click("send")
+                page.wait_for_timeout(3200)
+                shot("calculator-"+phase)
+                print(ascii(page.locator("main").inner_text()[-450:]), flush=True)
+                if phase == "after":
+                    fields = page.locator(".tf-calc-grid input")
+                    for i, number in enumerate(["1500","10","0","1"]):
+                        fields.nth(i).fill(number)
+                    output = page.locator(".tf-calc-outputs")
+                    assert "1500.00" in output.inner_text()
+                    fields.nth(2).fill("2")
+                    assert "1815.00" in output.inner_text()
+                    fields.nth(3).fill("0")
+                    assert "valid" in output.inner_text()
+                    fields.nth(3).fill("1")
+                    shot("calculator-edited")
+                    page.reload()
+                    fields.first.wait_for()
+                browser.close()
+                return
             if os.getenv("V8_FAILURE"):
                 click("new-chat")
                 page.fill("#message", "Explain heat transfer in cold weather.")

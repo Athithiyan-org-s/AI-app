@@ -1856,12 +1856,16 @@ def _build_generation_response(
         if not image_paths and mode != "continue" and not getattr(req,"autonomous",False):
             from .math_engine import expression_answer
             from .output_contract import invoice_answer
-            from .structured_response import csv_chart
+            from .structured_response import csv_chart, calculator_request
             chart = csv_chart(original_input) if not (section_plan or json_only) else None
+            widget = calculator_request(original_input) if not (section_plan or json_only or source_data) else None
+            if widget:
+                fence = chr(96)*3
+                chart = fence + "thinkframe-widget\n" + json.dumps(widget) + "\n" + fence
             if chart:
                 if engine.cancelled(req_id):
                     raise InterruptedError
-                saved = _save_final(chart,"local-chart",{"finish_reason":"stop"})
+                saved = _save_final(chart,"local-calculator" if widget else "local-chart",{"finish_reason":"stop"})
                 yield emit({"type":"delta","text":chart})
                 yield emit({"type":"done","request_id":req_id,**saved})
                 return

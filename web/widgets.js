@@ -10,7 +10,7 @@
       const p = Math.max(0, Number(v.principal) || 0);
       const r = Math.max(0, Number(v.rate) || 0) / 1200;
       const n = Math.max(1, Math.round(Number(v.months) || 12));
-      const emi = r === 0 ? p / n : (p * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
+      const emi = r === 0 ? p / n : (p * r) / -Math.expm1(-n * Math.log1p(r));
       const total = emi * n;
       return [
         { label: "Monthly EMI", value: emi.toFixed(2) },
@@ -30,7 +30,7 @@
     compound_interest(v) {
       const p = Math.max(0, Number(v.principal) || 0);
       const r = Math.max(0, Number(v.rate) || 0) / 100;
-      const t = Math.max(0, Number(v.years) || 1);
+      const t = Number(v.years);
       const n = Math.max(1, Number(v.compounds_per_year) || 12);
       const amount = p * Math.pow(1 + r / n, n * t);
       return [
@@ -87,6 +87,7 @@
     grid.className = "tf-calc-grid";
     const outputs = document.createElement("div");
     outputs.className = "tf-calc-outputs";
+    outputs.setAttribute("role", "status");
     const values = {};
     const inputs = [];
 
@@ -114,7 +115,9 @@
       });
     };
 
-    spec.fields.slice(0, 8).forEach(f => {
+    // Legacy responses sometimes omitted required fields. Ask for the values explicitly.
+    const missing = allowedFields[spec.calculator].filter(key => !fields.some(f => f.key === key));
+    fields.concat(missing.map(key => ({key, label:key.replaceAll("_"," ")}))).forEach(f => {
       const key = String(f.key || "");
       if (!key) return;
       const wrap = document.createElement("label");
@@ -122,10 +125,16 @@
       wrap.textContent = String(f.label || key);
       const inp = document.createElement("input");
       inp.type = "number";
-      inp.step = String(f.step ?? "any");
-      if (f.min != null) inp.min = String(f.min);
-      if (f.max != null) inp.max = String(f.max);
-      inp.value = String(f.default ?? 0);
+      const whole = key === "months" || key === "compounds_per_year";
+      inp.required = true;
+      inp.step = whole ? "1" : String(f.step ?? "any");
+      if (spec.calculator !== "percentage") {
+        const minimum = whole || key === "weight_kg" ? 1 : key === "height_cm" ? 50 : 0;
+        inp.min = String(Math.max(minimum, f.min ?? minimum));
+      } else if (f.min != null) inp.min = String(f.min);
+      if (key === "discount") inp.max = String(Math.min(100, f.max ?? 100));
+      else if (f.max != null) inp.max = String(f.max);
+      inp.value = String(f.default ?? "");
       inp.addEventListener("input", update);
       wrap.append(inp);
       grid.append(wrap);
