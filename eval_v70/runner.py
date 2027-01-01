@@ -78,8 +78,21 @@ def ensure_cases_seeded(conn: sqlite3.Connection, max_idx: int) -> None:
 
 
 def _cleanup_chat(page) -> None:
-    """Delete the temporary test chat via API so normal user chat history stays clean."""
+    """Cancel any active test generation and delete the temporary test chat so user history stays clean."""
     try:
+        try:
+            st = json.loads(urllib.request.urlopen(f"{APP_URL}/api/generation-state", timeout=3).read().decode())
+            if st.get("request_id") and st.get("chat_id"):
+                c_req = urllib.request.Request(
+                    f"{APP_URL}/api/chat/cancel",
+                    data=json.dumps({"request_id": st["request_id"], "conversation_id": st["chat_id"]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(c_req, timeout=3).read()
+                time.sleep(0.5)
+        except Exception:
+            pass
         url = page.url
         if "chat=" in url:
             cid = url.split("chat=", 1)[1].split("&", 1)[0]
@@ -153,7 +166,8 @@ def run_batch(stage: int = 1, batch_size: int = 25, headless: bool = False, retr
 
             try:
                 page.goto(APP_URL, wait_until="networkidle", timeout=30000)
-                page.wait_for_timeout(300)
+                page.locator("#message:not([disabled])").wait_for(state="visible", timeout=15000)
+                page.wait_for_timeout(200)
                 new_btn = page.locator("#new-chat, button:has-text('New chat'), [aria-label='New chat']").first
                 if new_btn.is_visible():
                     new_btn.click()
@@ -167,7 +181,7 @@ def run_batch(stage: int = 1, batch_size: int = 25, headless: bool = False, retr
                     set_effort(page, case["thinking_mode"])
 
                 for t_i, turn in enumerate(case["turns"]):
-                    timeout_s = 240 if turn.get("required_artifact") in ("pdf", "docx", "pptx") else (180 if case["thinking_mode"] in ("Medium", "High", "Extra High") else 120)
+                    timeout_s = 240 if (turn.get("required_artifact") in ("pdf", "docx", "pptx") or case["category"] == "prompt_generation") else (180 if case["thinking_mode"] in ("Medium", "High", "Extra High") else 120)
                     obs = submit_and_wait(page, turn["prompt"], timeout_s=timeout_s)
                     obs["artifact_cards"] = page.locator(".message.assistant .artifact-card").count()
                     last_msg = page.locator(".message.assistant").last
@@ -195,6 +209,11 @@ def run_batch(stage: int = 1, batch_size: int = 25, headless: bool = False, retr
                 status = "failed"
                 min_score = 0
                 all_reasons.append(f"runner_exception:{type(exc).__name__}:{str(exc)[:140]}")
+                try:
+                    req = urllib.request.Request(f"{APP_URL}/api/chat/cancel", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                    urllib.request.urlopen(req, timeout=3).read()
+                except Exception:
+                    pass
             finally:
                 _cleanup_chat(page)
 
