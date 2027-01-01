@@ -622,17 +622,116 @@ class PluginsManager:
             s.commit()
         return True
 
-    def select_skills_for_prompt(self, prompt: str, limit: int = 2) -> list[dict[str, Any]]:
+    def select_skills_for_prompt(
+        self,
+        prompt: str,
+        limit: int = 2,
+        explicit_skills: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         low = (prompt or "").lower()
-        if not low:
+        all_skills = [sk for sk in self.list_skills() if sk.get("enabled")]
+        if not all_skills:
             return []
+
+        explicit_tokens: list[str] = [str(x).strip().lower() for x in (explicit_skills or []) if str(x).strip()]
+        for m in re.finditer(r'@"([^"]+)"|@([A-Za-z0-9][A-Za-z0-9_.\-]{1,63})', prompt or ""):
+            tok = (m.group(1) or m.group(2) or "").strip().lower()
+            if tok and tok not in explicit_tokens:
+                explicit_tokens.append(tok)
+
         matched: list[dict[str, Any]] = []
-        for sk in self.list_skills():
-            if not sk["enabled"]:
-                continue
-            terms = [sk["name"].lower(), *[str(t).lower() for t in sk.get("triggers", [])]]
-            if any(t and t in low for t in terms):
-                matched.append(sk)
-                if len(matched) >= limit:
-                    break
+        seen_ids: set[str] = set()
+        if explicit_tokens:
+            for sk in all_skills:
+                sid = str(sk.get("id") or "").lower()
+                sname = str(sk.get("name") or "").lower()
+                slug = re.sub(r"[^a-z0-9]+", "-", sname).strip("-")
+                if any(tok in (sid, sname, slug) for tok in explicit_tokens):
+                    matched.append(sk)
+                    seen_ids.add(sk["id"])
+                    if len(matched) >= max(limit, 3):
+                        return matched
+
+        if low:
+            for sk in all_skills:
+                if sk["id"] in seen_ids:
+                    continue
+                terms = [sk["name"].lower(), *[str(t).lower() for t in sk.get("triggers", [])]]
+                if any(t and t in low for t in terms):
+                    matched.append(sk)
+                    seen_ids.add(sk["id"])
+                    if len(matched) >= limit:
+                        break
         return matched
+
+    def generate_skill_draft(
+        self,
+        description: str,
+        name_hint: str = "",
+        engine: Any = None,
+    ) -> dict[str, Any]:
+        desc = (description or "").strip()
+        if not desc:
+            raise ValueError("Skill description is required.")
+
+        raw_name = (name_hint or "").strip()
+        if not raw_name:
+            words = re.findall(r"[A-Za-z0-9]+", desc)[:4]
+            raw_name = " ".join(w.capitalize() for w in words) if words else "Custom Skill"
+
+        stop = {"this", "that", "with", "from", "into", "when", "user", "asks", "about", "create", "skill", "should", "always", "make", "help", "using", "format"}
+        kw = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", desc) if w.lower() not in stop]
+        triggers = list(dict.fromkeys(kw[:6]))
+
+        content_md = ""
+        if engine is not None and getattr(engine, "is_running", lambda: False)():
+            acquired = engine.workload.acquire(blocking=False)
+            if acquired:
+                try:
+                    sys_msg = (
+                        "Write a concise, practical SKILL.md file with YAML frontmatter (name, description, triggers) "
+                        "followed by ## Purpose, ## Instructions, ## Output Format, and ## Guardrails. "
+                        "Output only the SKILL.md markdown without outer code fences."
+                    )
+                    user_msg = f"Skill name: {raw_name}\nUser goal: {desc}"
+                    res = engine.complete_sync(
+                        [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                        max_tokens=550,
+                        temperature=0.2,
+                    )
+                    txt = (res.get("text") or "").strip()
+                    if txt.startswith("```"):
+                        txt = re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", txt, flags=re.I | re.S).strip()
+                    if txt and ("##" in txt or txt.startswith("---")):
+                        content_md = txt
+                except Exception:
+                    content_md = ""
+                finally:
+                    engine.workload.release()
+
+        if not content_md:
+            trig_yaml = ", ".join(triggers) if triggers else raw_name.lower()
+            content_md = (
+                f"---\n"
+                f"name: {raw_name}\n"
+                f"description: {desc[:180]}\n"
+                f"triggers: [{trig_yaml}]\n"
+                f"---\n\n"
+                f"# {raw_name}\n\n"
+                f"## Purpose\n{desc}\n\n"
+                f"## Instructions\n"
+                f"- Follow the user's goal directly and thoroughly.\n"
+                f"- Ask clarifying questions only when critical details are missing.\n"
+                f"- Keep output structured, accurate, and ready to use.\n\n"
+                f"## Output Format\n"
+                f"- Use clear headings, bullet points, or tables where helpful.\n"
+                f"- Avoid filler, disclaimers, or internal reasoning traces.\n"
+            )
+
+        meta, _ = _parse_skill_frontmatter(content_md)
+        return {
+            "name": str(meta.get("name") or raw_name).strip(),
+            "description": str(meta.get("description") or desc[:180]).strip(),
+            "triggers": meta.get("triggers") or triggers,
+            "content_md": content_md,
+        }

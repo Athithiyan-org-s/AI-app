@@ -250,6 +250,7 @@
             <button type="button" id="voice-pause-btn" class="action-btn">Pause</button>
             <button type="button" id="voice-stop-btn" class="action-btn retry-emphasis">Stop</button>
           </div>
+          <div id="mention-popover" class="mention-popover" role="listbox" aria-label="Mention skills or plugins" hidden></div>
           <div class="composer-row">
             <label class="sr-only" for="message">Message ThinkFrame AI</label>
             <textarea id="message" placeholder="Ask anything" rows="1" maxlength="12000"></textarea>
@@ -1179,6 +1180,10 @@
       </form>
     </header>
     <div class="dialog-body plugin-form-body">
+      <div class="sk-nl-row">
+        <input id="sk-nl-prompt" type="text" placeholder="Describe what you want this skill to do (e.g. Review SQL queries for slow joins)...">
+        <button type="button" id="sk-generate-btn" class="action-btn">Generate SKILL.md</button>
+      </div>
       <div class="plugin-form-grid">
         <label class="plugin-field"><span>Skill name *</span><input id="sk-name" type="text" placeholder="e.g. SQL Query Reviewer"></label>
         <label class="plugin-field"><span>Triggers (comma-separated)</span><input id="sk-triggers" type="text" placeholder="sql, postgres, query"></label>

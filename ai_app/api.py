@@ -288,6 +288,8 @@ class ChatMessageReq(BaseModel):
     use_memory: bool = True
     use_web_search: bool = True
     attached_resources: list[dict[str, Any]] = Field(default_factory=list)
+    selected_skills: list[str] = Field(default_factory=list)
+    selected_plugins: list[str] = Field(default_factory=list)
     model: str | None = None
     idempotency_key: str | None = None
     temporary_history: list[dict[str, str]] = Field(default_factory=list, max_length=16)
@@ -312,6 +314,8 @@ class RetryReq(BaseModel):
     use_memory: bool = True
     use_web_search: bool = True
     attached_resources: list[dict[str, Any]] = Field(default_factory=list)
+    selected_skills: list[str] = Field(default_factory=list)
+    selected_plugins: list[str] = Field(default_factory=list)
     model: str | None = None
     idempotency_key: str | None = None
 
@@ -2285,7 +2289,8 @@ def _build_generation_response(
             ]
             connector_context += ("\n" if connector_context else "") + "[Auto-selected connectors]: " + ", ".join(conn_notes)
 
-        matched_skills = [] if source_data or is_simple_social or getattr(req, "temporary", False) else plugins_mgr.select_skills_for_prompt(prompt)
+        explicit_skills = list(getattr(req, "selected_skills", None) or [])
+        matched_skills = [] if source_data or is_simple_social or getattr(req, "temporary", False) else plugins_mgr.select_skills_for_prompt(prompt, explicit_skills=explicit_skills)
         skill_context = ""
         if matched_skills:
             skill_parts = [
@@ -2293,6 +2298,19 @@ def _build_generation_response(
                 for sk in matched_skills
             ]
             skill_context = "\n\n".join(skill_parts)
+
+        explicit_plugins = [str(p).strip().lower() for p in (getattr(req, "selected_plugins", None) or []) if str(p).strip()]
+        if explicit_plugins and not (source_data or is_simple_social or getattr(req, "temporary", False)):
+            sel_notes: list[str] = []
+            for p in plugins_mgr.list_plugins():
+                if p.get("enabled") and (p["id"].lower() in explicit_plugins or p["name"].lower() in explicit_plugins):
+                    sel_notes.append(f"Plugin '{p['name']}' (tools: {', '.join(p.get('tools') or []) or 'general'})")
+            for m in plugins_mgr.list_mcp_servers():
+                if m.get("enabled") and (m["id"].lower() in explicit_plugins or m["name"].lower() in explicit_plugins):
+                    t_names = [t.get("name", "") for t in (m.get("tools") or []) if isinstance(t, dict)]
+                    sel_notes.append(f"MCP '{m['name']}' (tools: {', '.join(t_names[:8]) or 'none'})")
+            if sel_notes:
+                connector_context += ("\n" if connector_context else "") + "[Explicitly selected integrations]: " + "; ".join(sel_notes)
 
         timing["retrieval_ms"] = elapsed(retrieval_start)
         if engine.cancelled(req_id):
@@ -4879,6 +4897,20 @@ def execute_user_plugin(plugin_id: str, payload: dict[str, Any]) -> dict[str, An
 @app.get("/api/skills")
 def list_skills() -> dict[str, Any]:
     return {"skills": plugins_mgr.list_skills()}
+
+
+@app.post("/api/skills/generate")
+def generate_skill_draft(payload: dict[str, Any]) -> dict[str, Any]:
+    description = str(payload.get("description") or "").strip()
+    name_hint = str(payload.get("name") or "").strip()
+    try:
+        draft = plugins_mgr.generate_skill_draft(description, name_hint=name_hint, engine=engine)
+        if payload.get("save"):
+            skill = plugins_mgr.create_or_update_skill(draft)
+            return {"ok": True, "draft": draft, "skill": skill}
+        return {"ok": True, "draft": draft}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/skills")

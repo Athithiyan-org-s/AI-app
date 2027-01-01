@@ -3926,6 +3926,17 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
     };
 
     const runStreamAttempt = async (reqType) => {
+      const explicitSkills = [];
+      const explicitPlugins = [];
+      for (const m of (message || "").matchAll(/@"([^"]+)"|@([A-Za-z0-9][A-Za-z0-9_.\-]{1,63})/g)) {
+        const tok = (m[1] || m[2] || "").trim().toLowerCase();
+        if (!tok) continue;
+        const sk = (cachedUserSkills || []).find(s => s.enabled && (s.name || "").toLowerCase() === tok);
+        if (sk && !explicitSkills.includes(sk.id)) explicitSkills.push(sk.id);
+        const pl = [...(cachedUserPlugins || []), ...(cachedMcpServers || [])].find(p => p.enabled && (p.name || "").toLowerCase() === tok);
+        if (pl && !explicitPlugins.includes(pl.id)) explicitPlugins.push(pl.id);
+      }
+
       const payload = {
         chat_id: temporary ? "temporary" : generationChatId,
         temporary_history: temporary ? state.temporaryTurns.slice(-8) : [],
@@ -3937,6 +3948,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         use_memory: $("pref-memory") ? Boolean($("pref-memory").checked) : true,
         use_web_search: $("pref-web-search") ? Boolean($("pref-web-search").checked) : true,
         attached_resources: submittedResources,
+        selected_skills: explicitSkills,
+        selected_plugins: explicitPlugins,
       };
       if (idempotencyKey) payload.idempotency_key = idempotencyKey;
       if (reqType === "chat") {
@@ -5108,7 +5121,149 @@ document.addEventListener("keydown", event => {
   }
 });
 
+let mentionCatalogLoaded = false;
+let mentionActiveIndex = 0;
+let mentionMatches = [];
+let mentionRange = null;
+
+async function _ensureMentionCatalog() {
+  if (mentionCatalogLoaded) return;
+  mentionCatalogLoaded = true;
+  try {
+    const [connRes, plugRes, skillRes] = await Promise.allSettled([
+      api("/api/connectors"),
+      api("/api/plugins"),
+      api("/api/skills"),
+    ]);
+    if (connRes.status === "fulfilled" && Array.isArray(connRes.value?.connectors)) cachedConnectors = connRes.value.connectors;
+    if (plugRes.status === "fulfilled") {
+      if (Array.isArray(plugRes.value?.plugins)) cachedUserPlugins = plugRes.value.plugins;
+      if (Array.isArray(plugRes.value?.mcp_servers)) cachedMcpServers = plugRes.value.mcp_servers;
+    }
+    if (skillRes.status === "fulfilled" && Array.isArray(skillRes.value?.skills)) cachedUserSkills = skillRes.value.skills;
+  } catch {}
+}
+
+function _closeMentionPopover() {
+  const pop = $("mention-popover");
+  if (pop) { pop.hidden = true; pop.replaceChildren(); }
+  mentionMatches = [];
+  mentionRange = null;
+  mentionActiveIndex = 0;
+}
+
+function _selectMentionItem(item) {
+  if (!item || !mentionRange) return _closeMentionPopover();
+  const val = input.value;
+  const label = /\s/.test(item.name) ? `@"${item.name}" ` : `@${item.name} `;
+  const next = val.slice(0, mentionRange.start) + label + val.slice(mentionRange.end);
+  input.value = next;
+  const pos = mentionRange.start + label.length;
+  input.setSelectionRange(pos, pos);
+  _closeMentionPopover();
+  resizeInput();
+  updateControls();
+  input.focus();
+}
+
+async function _updateMentionPopover() {
+  const pop = $("mention-popover");
+  if (!pop || !input) return;
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const m = before.match(/(?:^|\s)@([A-Za-z0-9_.\- ]{0,40})$/);
+  if (!m) return _closeMentionPopover();
+
+  await _ensureMentionCatalog();
+  const q = (m[1] || "").trim().toLowerCase();
+  const atStart = before.lastIndexOf("@");
+  mentionRange = { start: atStart, end: caret };
+
+  const items = [];
+  for (const sk of (cachedUserSkills || [])) {
+    if (!sk.enabled) continue;
+    items.push({ kind: "Skill", name: sk.name, desc: sk.description || "SKILL.md workflow", icon: "sparkles" });
+  }
+  for (const c of (cachedConnectors || [])) {
+    if (!c.connected) continue;
+    items.push({ kind: "Connected", name: c.name || c.provider, desc: c.description || "Connected integration", icon: c.provider });
+  }
+  for (const p of (cachedUserPlugins || [])) {
+    if (!p.enabled) continue;
+    items.push({ kind: "Plugin", name: p.name, desc: p.description || "Custom plugin", icon: "plugin" });
+  }
+  for (const s of (cachedMcpServers || [])) {
+    if (!s.enabled) continue;
+    items.push({ kind: "MCP", name: s.name, desc: `${(s.tools || []).length} tool(s)`, icon: "mcp" });
+  }
+
+  mentionMatches = items.filter(it => !q || it.name.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q)).slice(0, 8);
+  if (!mentionMatches.length) return _closeMentionPopover();
+
+  mentionActiveIndex = Math.min(mentionActiveIndex, mentionMatches.length - 1);
+  pop.replaceChildren();
+  const lbl = document.createElement("div");
+  lbl.className = "mention-section-label";
+  lbl.textContent = "Skills & Integrations";
+  pop.append(lbl);
+  mentionMatches.forEach((it, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "option";
+    btn.className = "mention-item" + (idx === mentionActiveIndex ? " is-active" : "");
+    btn.setAttribute("aria-selected", String(idx === mentionActiveIndex));
+    const icon = document.createElement("span");
+    icon.className = "mention-item-icon";
+    icon.innerHTML = it.kind === "Connected" ? _pluginIconHtml(it.icon) : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>';
+    const meta = document.createElement("div");
+    meta.className = "mention-item-meta";
+    const title = document.createElement("div");
+    title.className = "mention-item-title";
+    title.textContent = it.name;
+    const kind = document.createElement("span");
+    kind.className = "mention-item-kind";
+    kind.textContent = it.kind;
+    title.append(kind);
+    const desc = document.createElement("div");
+    desc.className = "mention-item-desc";
+    desc.textContent = it.desc;
+    meta.append(title, desc);
+    btn.append(icon, meta);
+    btn.addEventListener("mousedown", e => {
+      e.preventDefault();
+      _selectMentionItem(it);
+    });
+    pop.append(btn);
+  });
+  pop.hidden = false;
+}
+
 input.addEventListener("keydown", event => {
+  const pop = $("mention-popover");
+  if (pop && !pop.hidden && mentionMatches.length) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      mentionActiveIndex = (mentionActiveIndex + 1) % mentionMatches.length;
+      _updateMentionPopover();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      mentionActiveIndex = (mentionActiveIndex - 1 + mentionMatches.length) % mentionMatches.length;
+      _updateMentionPopover();
+      return;
+    }
+    if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+      event.preventDefault();
+      _selectMentionItem(mentionMatches[mentionActiveIndex]);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      _closeMentionPopover();
+      return;
+    }
+  }
   if (event.key === "Enter" && ($("enter-mode").value === "enter" || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     $("composer").requestSubmit();
@@ -5118,6 +5273,7 @@ input.addEventListener("keydown", event => {
 input.addEventListener("input", () => {
   resizeInput();
   updateControls();
+  _updateMentionPopover();
 });
 
 document.querySelectorAll("[data-prompt]").forEach(el => el.addEventListener("click", () => {
@@ -7155,6 +7311,10 @@ function openPluginDetail(provider) {
   const titleWrap = document.createElement("div");
   const h2 = document.createElement("h2");
   h2.textContent = c.name || c.provider;
+  const pill = document.createElement("span");
+  pill.className = "plugin-status-pill" + (c.connected ? " is-connected" : "");
+  pill.textContent = c.connected ? "Connected" : "Available";
+  h2.append(pill);
   const sub = document.createElement("div");
   sub.className = "plugin-detail-sub";
   sub.textContent = c.connected
@@ -7223,6 +7383,21 @@ function renderPluginsManageView() {
   const manEl = $("plugins-manage-view");
   if (!manEl) return;
   manEl.replaceChildren();
+
+  const nativeBox = document.createElement("div");
+  nativeBox.className = "plugins-native-section";
+  nativeBox.innerHTML = '<h3>Native Capabilities (Always Active)</h3><p class="plugins-native-sub">Built into ThinkFrame AI automatically — no plugin installation required.</p>';
+  const nativeGrid = document.createElement("div");
+  nativeGrid.className = "plugins-native-grid";
+  for (const cap of ["PDF & Word", "Excel & CSV", "PowerPoint", "Image & Charts", "File Analysis", "Web Search", "Code Execution", "Calculations"]) {
+    const p = document.createElement("span");
+    p.className = "plugins-native-pill";
+    p.textContent = cap;
+    nativeGrid.append(p);
+  }
+  nativeBox.append(nativeGrid);
+  manEl.append(nativeBox);
+
   const list = document.createElement("div");
   list.className = "plugins-manage-list";
 
@@ -7230,7 +7405,7 @@ function renderPluginsManageView() {
   if (!connected.length) {
     const empty = document.createElement("div");
     empty.className = "plugins-status";
-    empty.textContent = "No plugins are currently connected. Return to the Plugins tab to connect an integration.";
+    empty.textContent = "No external integrations are currently connected. Return to the Plugins tab to connect an integration.";
     manEl.append(empty);
     return;
   }
@@ -7286,7 +7461,7 @@ function closePluginsPage(opts = {}) {
   _setPluginsFilterMenuOpen(false);
   if (!opts.skipPush && (window.location.pathname === "/plugins" || window.location.pathname === "/apps")) {
     const targetUrl = state.selected ? `/c/${encodeURIComponent(state.selected)}` : "/";
-    history.pushState({}, "", targetUrl);
+    window.history.pushState({}, "", targetUrl);
   }
 }
 
@@ -7343,6 +7518,32 @@ function renderSkillsView() {
 
     const actions = document.createElement("div");
     actions.className = "settings-plugin-actions";
+    const useBtn = document.createElement("button");
+    useBtn.type = "button";
+    useBtn.className = "action-btn";
+    useBtn.textContent = "Use in chat";
+    useBtn.addEventListener("click", () => {
+      closePluginsPage({ skipPush: true });
+      const tag = /\s/.test(sk.name) ? `@"${sk.name}" ` : `@${sk.name} `;
+      if (input) {
+        input.value = (input.value ? input.value.replace(/\s+$/, "") + " " : "") + tag;
+        resizeInput();
+        updateControls();
+        input.focus();
+      }
+    });
+    const exportBtn = document.createElement("button");
+    exportBtn.type = "button";
+    exportBtn.className = "action-btn";
+    exportBtn.textContent = "Export .md";
+    exportBtn.addEventListener("click", () => {
+      const blob = new Blob([sk.content_md || `# ${sk.name}\n\n${sk.description || ""}`], { type: "text/markdown;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${(sk.name || "skill").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.skill.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "action-btn";
@@ -7369,7 +7570,7 @@ function renderSkillsView() {
       await fetch(`/api/skills/${encodeURIComponent(sk.id)}`, { method: "DELETE" });
       await openPluginsPage({ skipPush: true, view: "skills" });
     });
-    actions.append(toggleBtn, editBtn, delBtn);
+    actions.append(useBtn, exportBtn, toggleBtn, editBtn, delBtn);
     row.append(info, actions);
     list.append(row);
   }
@@ -7454,7 +7655,7 @@ async function openPluginsPage(opts = {}) {
   mainEl?.classList.add("is-plugins-open");
   $("side-apps-btn")?.classList.add("active");
   if (!opts.skipPush && window.location.pathname !== "/plugins") {
-    history.pushState({ plugins: true }, "", "/plugins");
+    window.history.pushState({ plugins: true }, "", "/plugins");
   }
   _setPluginsStatus("");
   const dirEl = $("plugins-directory-view");
@@ -7699,6 +7900,35 @@ $("sk-import-file")?.addEventListener("change", async () => {
   if (!f) return;
   const txt = await f.text();
   if ($("sk-md")) $("sk-md").value = txt;
+});
+$("sk-generate-btn")?.addEventListener("click", async () => {
+  const desc = ($("sk-nl-prompt")?.value || "").trim();
+  const errEl = $("sk-error");
+  if (!desc) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = "Enter a description of what the skill should do."; }
+    return;
+  }
+  const btn = $("sk-generate-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
+  if (errEl) errEl.hidden = true;
+  try {
+    const resp = await fetch("/api/skills/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ description: desc, name: $("sk-name")?.value || "" }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Failed to generate skill");
+    const draft = data.draft || {};
+    if ($("sk-name") && !($("sk-name").value || "").trim()) $("sk-name").value = draft.name || "";
+    if ($("sk-triggers")) $("sk-triggers").value = (draft.triggers || []).join(", ");
+    if ($("sk-desc")) $("sk-desc").value = draft.description || "";
+    if ($("sk-md")) $("sk-md").value = draft.content_md || "";
+  } catch (err) {
+    if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Generate SKILL.md"; }
+  }
 });
 $("sk-save-btn")?.addEventListener("click", async () => {
   const errEl = $("sk-error");
