@@ -193,7 +193,15 @@ def main():
                     assert page.title().startswith(title), title
                     print(label, ascii(page.inner_text("#conv-title")), ascii(page.title()),
                           ascii(page.locator("main").inner_text()[-350:]),flush=True)
-                if os.getenv("V8_TITLES")=="modes":
+                if os.getenv("V8_TITLES")=="languages":
+                    for label,question,result in [
+                        ("tamil","91 + 53 \u0b8e\u0bb5\u0bcd\u0bb5\u0bb3\u0bb5\u0bc1?","144"),
+                        ("tanglish","125 - 39 evlo?","86"),
+                        ("english","What is 16 times 72?","1,152")]:
+                        click("new-chat")
+                        submit(question,label)
+                        assert result.replace(",","") in page.locator("main").inner_text().replace(",","")
+                elif os.getenv("V8_TITLES")=="modes":
                     cases = [
                         ("Instant", "Convert 3072 MiB to GiB"),
                         ("Low", "What is 500 / 20?"),

@@ -61,6 +61,17 @@ def arithmetic(expression):
     return value
 
 
+def tamil_arithmetic(prompt):
+    """Accept an entire arithmetic question with a Tamil or transliterated question word."""
+    match = re.fullmatch(
+        r"(?i)\s*([0-9][0-9. +*/()\u00d7\u00f7\u2212-]{1,299}?)\s*"
+        r"(\u0b8e\u0ba9\u0bcd\u0ba9|\u0b8e\u0bb5\u0bcd\u0bb5\u0bb3\u0bb5\u0bc1|ev+al+avu|ev+al+o|ev+lo|enna)[?.! ]*",
+        prompt)
+    if match:
+        return match[1].strip(), "Tanglish" if match[2].isascii() else "Tamil"
+    return None
+
+
 def expression_answer(prompt):
     if len(prompt) > 12000 or "\x60" in prompt:
         return

@@ -1801,7 +1801,14 @@ def _build_generation_response(
                 yield emit({"type":"done","request_id":req_id,**saved})
                 return
             numeric = None
-            if not section_plan and (json_only or (not source_data and re.search(r"(?i)\b(?:grand total|individual totals|line totals)\b",original_input))):
+            from .calculations import tamil_arithmetic, arithmetic, display
+            localized = tamil_arithmetic(original_input) if not (section_plan or json_only or source_data) else None
+            if localized:
+                try:
+                    numeric = display(arithmetic(localized[0]))
+                except (ValueError, ArithmeticError, SyntaxError):
+                    pass
+            elif not section_plan and (json_only or (not source_data and re.search(r"(?i)\b(?:grand total|individual totals|line totals)\b",original_input))):
                 numeric = invoice_answer(original_input)
             elif not section_plan and not json_only and not any(route.constraints.get(k) for k in
                     ("exact_words","sentence_count","only_code","target_language","exact_paragraphs","forbidden_words")):

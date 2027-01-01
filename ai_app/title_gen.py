@@ -108,9 +108,11 @@ _OPERATIONS = {
 def semantic_title(prompt):
     """High-confidence intent families. Unrecognized topics go to the resident model."""
     first = prompt.strip().partition("\n")[0].strip(" .?!")
+    from .calculations import tamil_arithmetic
+    localized = tamil_arithmetic(first)
     tamil = bool(_TAMIL.search(first))
     expression = re.sub(r"(?i)^(?:(?:please )?(?:what(?: is|'s)|calculate|evaluate|solve|compute|find|add|multiply|divide|subtract) )", "", first)
-    expression = re.sub(r"(?i)\s+(?:please|equals|is what|\u0b8e\u0ba9\u0bcd\u0ba9|\u0b8e\u0bb5\u0bcd\u0bb5\u0bb3\u0bb5\u0bc1)$","",expression)
+    expression = localized[0] if localized else re.sub(r"(?i)\s+(?:please|equals|is what)$","",expression)
     expression = expression.translate(str.maketrans({"\u00d7":"*", "\u00f7":"/", "\u2212":"-"}))
     for word, op in (("plus","+"),("minus","-"),("times","*"),("divided by","/")):
         expression = re.sub(r"(?i)\b"+word+r"\b",op,expression)
@@ -118,7 +120,10 @@ def semantic_title(prompt):
     if re.fullmatch(number + r"(?:\s*[-+*/]\s*" + number + r")+",expression):
         operators = set(re.findall(r"[-+*/]",expression))
         if len(operators)==1:
-            return _OPERATIONS[operators.pop()][int(tamil)]
+            op = operators.pop()
+            if localized and localized[1]=="Tanglish":
+                return "Kanakku " + {"+":"Koottal","-":"Kazhithal","*":"Perukkal","/":"Vaguthal"}[op]
+            return _OPERATIONS[op][int(tamil)]
         return "Multi-Step Arithmetic" if not tamil else "\u0b95\u0ba3\u0bbf\u0ba4\u0b95\u0bcd \u0b95\u0ba3\u0b95\u0bcd\u0b95\u0bc1"
     if tamil:
         return None
