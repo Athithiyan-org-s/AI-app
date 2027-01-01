@@ -52,6 +52,13 @@ def test_router_detects_stock_and_time_internet_needs():
     r2 = classify_request("What's the current weather in Tokyo and what time is it there right now?")
     assert r2.needs_internet is True
 
+    from ai_app.math_engine import evaluate_math
+    p_disc = "After a 20% discount, a monitor costs $320. What was its original price before the discount?"
+    r3 = classify_request(p_disc)
+    assert r3.needs_math is True and r3.needs_internet is False
+    m3 = evaluate_math(p_disc)
+    assert m3["ok"] is True and m3["result"] == "400"
+
 
 def test_citation_trailing_slash_normalized():
     res = validate_response_quality(
@@ -128,3 +135,17 @@ def test_fetch_market_quote_and_weather_mocked(monkeypatch, tmp_path):
     monkeypatch.setattr("ai_app.web_research.httpx.get", fake_get_apple)
     qt_apple = eng.fetch_market_quote("Apple")
     assert qt_apple["ok"] is True and qt_apple["symbol"] == "AAPL" and qt_apple["price"] == 250.0
+
+    # All-caps company names that aren't tickers (e.g. "TSMC") must fall back to search on 404
+    def fake_get_tsmc(url, **kwargs):
+        if "finance.yahoo.com/v8/finance/chart/TSMC" in url:
+            return FakeResp(404, {})
+        if "finance.yahoo.com/v1/finance/search" in url:
+            return FakeResp(200, {"quotes": [{"symbol": "TSM", "quoteType": "EQUITY", "shortname": "Taiwan Semiconductor"}]})
+        if "finance.yahoo.com/v8/finance/chart/TSM" in url:
+            return FakeResp(200, {"chart": {"result": [{"meta": {"regularMarketPrice": 210.5, "currency": "USD", "fullExchangeName": "NYSE", "marketState": "CLOSED", "regularMarketTime": 1798770000}}]}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("ai_app.web_research.httpx.get", fake_get_tsmc)
+    qt_tsmc = eng.fetch_market_quote("TSMC")
+    assert qt_tsmc["ok"] is True and qt_tsmc["symbol"] == "TSM" and qt_tsmc["price"] == 210.5

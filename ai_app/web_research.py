@@ -276,7 +276,7 @@ class WebResearchEngine:
                 headers=headers,
                 timeout=6.0,
             )
-            if cr.status_code == 404 and clean != symbol:
+            if cr.status_code in (400, 404):
                 sr = httpx.get(
                     "https://query1.finance.yahoo.com/v1/finance/search",
                     params={"q": clean, "quotesCount": 3, "newsCount": 0},
