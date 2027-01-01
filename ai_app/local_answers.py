@@ -102,7 +102,7 @@ def calendar_answer(text, now=None):
     return formatted
 
 def number_answer(text):
-    s = re.sub(r"^(?:what is|calculate|find|convert) ","",text.lower().strip().rstrip("?"))
+    s = re.sub(r"^(?:what is|calculate|find|convert) (?:the )?","",text.lower().strip().rstrip("?"))
     num = r"(\d{1,12}(?:\.\d{1,8})?)"
     def fmt(value):
         return format(value, "f").rstrip("0").rstrip(".") if "." in str(value) else format(value,"f")

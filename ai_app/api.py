@@ -510,6 +510,7 @@ def _on_startup() -> None:
 
 @app.on_event("shutdown")
 def _release_owned_worker():
+    title_queue.stop()
     policy.shutdown.set()
     if engine.workload.acquire(timeout=5):
         try:
@@ -596,27 +597,6 @@ def get_telemetry() -> dict[str, Any]:
     }
 
 
-def _generate_smart_title(prompt: str) -> str:
-    raw = (prompt or "").strip().splitlines()[0].strip()
-    if not raw:
-        return "New chat"
-    cleaned = re.sub(
-        r"^(?:please\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+(?:to\s+)?|write\s+(?:a|an)\s+|"
-        r"create\s+(?:a|an)\s+|how\s+(?:can|do)\s+i\s+|explain\s+(?:to\s+me\s+)?|what\s+is\s+|tell\s+me\s+about\s+)",
-        "",
-        raw,
-        flags=re.IGNORECASE,
-    ).strip()
-    cleaned = re.sub(r"[?.!,;:]+$", "", cleaned).strip()
-    words = (cleaned or raw).split()
-    if len(words) > 7:
-        words = words[:7]
-    title = " ".join(words)[:64].strip()
-    if title and title[0].isascii() and title[0].islower():
-        title = title[0].upper() + title[1:]
-    return title or "New chat"
-
-
 @app.get("/api/chats")
 def list_chats(
     q: str = "",
@@ -630,6 +610,7 @@ def list_chats(
         query = sess.query(
             Chat.id,
             Chat.title,
+            Chat.title_state,
             Chat.pinned,
             Chat.archived,
             Chat.project_id,
@@ -672,6 +653,7 @@ def list_chats(
             {
                 "id": r.id,
                 "title": r.title,
+                "title_pending": r.title_state in ("open","draft"),
                 "pinned": bool(r.pinned),
                 "archived": bool(r.archived),
                 "project_id": r.project_id,
@@ -763,7 +745,7 @@ def create_chat(req: ChatCreateReq | None = None) -> dict[str, Any]:
     title = (req.title if req else "New chat")[:200]
     pid = req.project_id if req else None
     with db.session() as sess:
-        sess.add(Chat(id=cid, title=title, project_id=pid, created_at=now, updated_at=now))
+        sess.add(Chat(id=cid, title=title, title_state="open" if title=="New chat" else "manual", project_id=pid, created_at=now, updated_at=now))
     return {"id": cid, "title": title, "created_at": now, "updated_at": now}
 
 
@@ -947,13 +929,20 @@ def get_chat(chat_id: str) -> dict[str, Any]:
         }
 
 
+@app.get("/api/chats/{chat_id}/title")
+def chat_title(chat_id: str):
+    with db.session() as sess:
+        chat = _require_user_chat(sess, chat_id)
+        return {"title":chat.title, "pending":chat.title_state in ("open","draft")}
+
+
 @app.patch("/api/chats/{chat_id}")
 def patch_chat(chat_id: str, req: ChatPatchReq) -> dict[str, Any]:
     with db.session() as sess:
         c = _require_user_chat(sess, chat_id)
         if req.title is not None:
             c.title = req.title.strip()[:200] or "New chat"
-            title_queue.mark_manual(chat_id)
+            c.title_state = "manual"
         if req.pinned is not None:
             c.pinned = req.pinned
         if req.archived is not None:
@@ -1367,15 +1356,16 @@ def chat_stream(req: ChatMessageReq):
         sess.add(user_msg)
         sess.flush()
         user_msg_id = user_msg.id
-        if chat.title == "New chat" and not clean_message and resolved_image_paths:
+        needs_title = chat.title_state in ("open", "draft", "generic")
+        if needs_title and chat.title == "New chat" and not clean_message and resolved_image_paths:
             chat.title = "Image conversation"
 
         chat.updated_at = utc_now()
         raw_history = isolated_history(active_msgs[-99:]) + [{"role":"user", "content":user_msg.content}]
         chat_project_id = chat.project_id
-    if clean_message and not req.temporary:
+    if clean_message and needs_title and not req.temporary:
         try:
-            title_queue.set_immediate_fallback(req.chat_id, clean_message)
+            title_queue.enqueue(req.chat_id, clean_message, "")
         except Exception:
             logging.warning("Immediate title unavailable for chat %s", req.chat_id)
     if clean_message:
@@ -1680,7 +1670,7 @@ def _build_generation_response(
             embedder.trigger_backfill()
         except Exception:
             pass
-        if mode == "chat" and content and not local_answer and not getattr(req, "temporary", False):
+        if mode == "chat" and content and not getattr(req, "temporary", False):
             try:
                 title_queue.enqueue(chat_id, prompt, content)
             except Exception:

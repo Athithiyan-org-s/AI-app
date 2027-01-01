@@ -66,6 +66,7 @@ class Chat(Base):
     __tablename__ = "chats"
     id = Column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex)
     title = Column(String(255), nullable=False, default="New chat")
+    title_state = Column(String(16), nullable=True)
     pinned = Column(Boolean, default=False)
     archived = Column(Boolean, default=False)
     project_id = Column(String(64), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
@@ -345,6 +346,7 @@ class DatabaseManager:
         Base.metadata.create_all(self.engine)
         if self.is_postgres:
             with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_state VARCHAR(16)"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chats_classification ON chats(classification)"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS ix_messages_chat_id_id ON messages(chat_id, id)"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chats_title_tsv ON chats USING GIN (to_tsvector('simple', COALESCE(title, '')))"))
@@ -365,6 +367,8 @@ class DatabaseManager:
                 conn.execute(text("ALTER TABLE projects ADD COLUMN archived BOOLEAN DEFAULT 0"))
 
             chat_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(chats)")).fetchall()}
+            if "title_state" not in chat_cols:
+                conn.execute(text("ALTER TABLE chats ADD COLUMN title_state VARCHAR(16)"))
             if "archived" not in chat_cols:
                 conn.execute(text("ALTER TABLE chats ADD COLUMN archived BOOLEAN DEFAULT 0"))
             if "classification" not in chat_cols:

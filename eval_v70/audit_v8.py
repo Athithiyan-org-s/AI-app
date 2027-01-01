@@ -19,6 +19,7 @@ def main():
     if api.CONFIG.llama_server_exe() is not None:
         raise RuntimeError("Concurrent inference disabled during the audit")
     api.db.init_schema()
+    api.title_queue.start()
     server = uvicorn.Server(uvicorn.Config(api.app, host="127.0.0.1", port=18048,
                                          lifespan="off", log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
@@ -46,6 +47,76 @@ def main():
                 page.locator("#"+name).click()
 
             page.wait_for_timeout(2400)
+            if os.getenv("V8_TITLES"):
+                def submit(question, label):
+                    page.fill("#message",question)
+                    click("send")
+                    page.wait_for_timeout(2400)
+                    shot("title-"+label)
+                    title = page.inner_text("#conv-title")
+                    assert title in page.locator(".chat-title-text").all_inner_texts(), title
+                    assert page.title().startswith(title), title
+                    print(label, ascii(page.inner_text("#conv-title")), ascii(page.title()),
+                          ascii(page.locator("main").inner_text()[-350:]),flush=True)
+                if os.getenv("V8_TITLES")=="modes":
+                    cases = [
+                        ("Instant", "Convert 3072 MiB to GiB"),
+                        ("Low", "What is 500 / 20?"),
+                        ("Medium", "Find the median of 4, 26, 19"),
+                        ("High", "Calculate 12% off 1500"),
+                        ("Extra High", "What is 74 + 189?"),
+                    ]
+                    for index,(level,prompt) in enumerate(cases):
+                        click("new-chat")
+                        click("model-pill")
+                        slider = page.locator("#ms-slider")
+                        slider.press("Home")
+                        for _ in range(index):
+                            slider.press("ArrowRight")
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(350)
+                        print("effort",ascii(page.inner_text("#model-pill-label")),flush=True)
+                        submit(prompt,level.replace(" ","-"))
+                    page.reload(wait_until="load")
+                    page.wait_for_timeout(1800)
+                    shot("modes-after-reload")
+                    print("restored",ascii(page.inner_text("#model-pill-label")),flush=True)
+                elif os.getenv("V8_TITLES")=="restart":
+                    page.keyboard.press("Control+k")
+                    page.fill("#search-modal-input","River team totals")
+                    page.wait_for_timeout(800)
+                    page.keyboard.press("Enter")
+                    shot("title-restored")
+                    submit("What is 135 / 9?", "renamed-reply")
+                else:
+                    click("new-chat")
+                    submit("What is 187 + 246?", "addition")
+                    submit("What is 15% of that?", "stable")
+                    click("new-chat")
+                    submit("Hello!", "greeting")
+                    submit("What is 740 - 289?", "refined")
+                    page.once("dialog",lambda dialog:dialog.accept("River team totals"))
+                    click("conv-header-btn")
+                    click("ctm-rename")
+                    page.wait_for_timeout(650)
+                    shot("title-manual")
+                    for label,question in [
+                        ("units","Convert 2048 MiB to GiB"),
+                        ("writing","Draft an email requesting a deadline extension"),
+                        ("coding","Debug my PostgreSQL connection pool"),
+                        ("comparison","Compare SQLite with PostgreSQL"),
+                        ("stats","Find the median of 17, 4, 39, 8, 10"),
+                        ("tamil","91 + 53 \u0b8e\u0bb5\u0bcd\u0bb5\u0bb3\u0bb5\u0bc1?"),
+                        ("file","Create a PDF from this CSV:\nSite,Count\nOak,8\nAsh,19"),
+                        ("discount","Calculate 18% off 2400"),
+                    ]:
+                        click("new-chat")
+                        submit(question,label)
+                    page.reload(wait_until="load")
+                    page.wait_for_timeout(1500)
+                    shot("title-reload")
+                browser.close()
+                return
             if os.getenv("V8_UPLOAD"):
                 fixture = root / "warehouse.csv"
                 fixture.write_text("Item,Units\nFolders,17\nNotebooks,8\nPens,24",encoding="utf8")
@@ -202,6 +273,7 @@ def main():
             page.wait_for_timeout(12000)
             browser.close()
     finally:
+        api.title_queue.stop()
         server.should_exit = True
         thread.join(3)
 

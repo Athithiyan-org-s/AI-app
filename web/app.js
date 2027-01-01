@@ -592,6 +592,7 @@ function renderHistory() {
   const activeChat = state.chats.find(c => c.id === state.selected);
   if ($("conv-header-btn")) {
     const activeTitle = displayChatTitle(activeChat?.title);
+    if (activeTitle) document.title = activeTitle + " \u00b7 ThinkFrame AI";
     const hasProject = Boolean(activeChat?.project_id);
     $("conv-header-btn").hidden = !activeChat;
     if ($("conv-proj-icon")) $("conv-proj-icon").hidden = !hasProject;
@@ -872,7 +873,7 @@ const _pendingAutoTitleIds = new Set();
 function _pollAutoTitle(chatId) {
   if (!chatId || _pendingAutoTitleIds.has(chatId) || state.deletedChatIds.has(chatId)) return;
   _pendingAutoTitleIds.add(chatId);
-  const delays = [1500, 3000, 6000];
+  const delays = [350, 900, 1800, 3500, 6000];
   let attempt = 0;
   const tick = async () => {
     if (state.deletedChatIds.has(chatId)) {
@@ -880,27 +881,22 @@ function _pollAutoTitle(chatId) {
       return;
     }
     try {
-      const chat = await api("/api/chats/" + encodeURIComponent(chatId));
-      const newTitle = String(chat?.title || "").trim();
-      if (newTitle && newTitle !== "New chat" && newTitle !== "Untitled") {
-        const idx = state.chats.findIndex(c => c.id === chatId);
-        if (idx >= 0) {
-          state.chats[idx] = { ...state.chats[idx], title: newTitle };
-        }
-        if (state.selected === chatId) {
-          const titleEl = $("conv-title");
-          if (titleEl) {
-            const formatted = displayChatTitle(newTitle);
-            titleEl.textContent = formatted;
-            titleEl.title = formatted;
-          }
-        }
+      const current = state.chats.find(c => c.id === chatId);
+      if (!current) return _pendingAutoTitleIds.delete(chatId);
+      const previous = current.title;
+      const chat = await api("/api/chats/" + encodeURIComponent(chatId) + "/title");
+      const entry = state.chats.find(c => c.id === chatId);
+      if (!entry || entry.title !== previous || state.deletedChatIds.has(chatId)) {
+        return _pendingAutoTitleIds.delete(chatId);
+      }
+      if (chat.title && chat.title !== previous) {
+        entry.title = chat.title;
         _saveChatsCache(state.chats, state.chatsNextCursor);
         renderHistory();
         try { _chatsSyncChannel?.postMessage({ type: "refresh" }); } catch {}
-        _pendingAutoTitleIds.delete(chatId);
-        return;
       }
+      entry.title_pending = chat.pending;
+      if (!chat.pending) return _pendingAutoTitleIds.delete(chatId);
     } catch {}
     if (++attempt < delays.length) {
       setTimeout(tick, delays[attempt]);
@@ -4369,7 +4365,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         if (state.selected !== generationChatId || state.deletedChatIds.has(generationChatId)) return;
         const curEntry = state.chats.find(c => c.id === state.selected);
         const curTitle = String(curEntry?.title || "").trim();
-        if (!curTitle || curTitle === "New chat" || curTitle === "Untitled") {
+        if (curEntry?.title_pending || !curTitle || curTitle === "New chat" || curTitle === "Untitled") {
           _pollAutoTitle(state.selected);
         }
       }).catch(error => {

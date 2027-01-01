@@ -162,3 +162,19 @@ def test_buffered_artifact_retry():
                                    req_id="one", db=None, artifact_id="same"))
     assert result[-1] == ("text","valid")
     assert calls == ["one","one"]
+
+
+def test_scalar_context_and_csv_boundaries():
+    from ai_app.local_answers import scalar_followup
+    from ai_app.artifact_pipeline import csv_export
+    from ai_app.artifact_intent import ArtifactIntent
+    prior = [{"role":"assistant","content":"625"}]
+    assert scalar_followup("And 8% of that?",prior) == "50"
+    assert scalar_followup("8% of it?",[]) is None
+    assert scalar_followup("8% of it?",[{"role":"assistant","content":"625 or 75"}]) is None
+    intent = ArtifactIntent("create","xlsx","data.xlsx","Data")
+    request = "Create an Excel spreadsheet from this CSV.\n\nFile: stock.csv\n"
+    assert csv_export(intent,request+'Item,Units\n"Pen, blue",3')["sections"][0]["table"]["rows"] == [["Pen, blue","3"]]
+    assert csv_export(intent,request+"Item,Units\nPen,3,1") is None
+    assert csv_export(intent,request+"Item,Units\nPen,3\n\nFile: b.csv\nName,Count") is None
+    assert csv_export(intent,"Summarize this CSV:\na,b\n1,2") is None
