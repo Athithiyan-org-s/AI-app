@@ -43,7 +43,9 @@ _GREETING_RE = re.compile(
 from .media_intent import media_intent
 
 _INTERNET_RE = re.compile(
-    r"\b(?:latest|current|today|news|recent|2025|2026|2027|release\s+notes|official\s+docs|documentation\s+for|"
+    r"\b(?:latest|current|news|recent|2025|2026|2027|release\s+notes|official\s+docs|documentation\s+for|"
+    r"today(?:'s)?\s+(?:news|weather|forecast|temperature|date|price|stock|rate|match|score|headlines)|"
+    r"(?:news|weather|date|price|stock|score|rate)\s+(?:for\s+)?today|"
     r"search\s+the\s+web|look\s+up|browse|website|url|http[s]?://|weather|temperature|forecast|"
     r"(?<!original\s)(?<!sale\s)(?<!selling\s)price|"
     r"stock(?:\s+price)?|share\s+price|market\s+cap|ticker|nasdaq|nyse|crypto|bitcoin|exchange\s+rate|"
@@ -197,6 +199,8 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         exclusions = re.findall(r"\bno ([a-z]+(?: [a-z]+)?)(?=[”\".,;!]| and no |$)",low)
         if exclusions and not re.search(r"\b(?:explain|summari[sz]e|review|translate)\b",low):
             constraints["visual_exclusions"] = list(dict.fromkeys("no "+x for x in exclusions))
+    if re.search(r"\b(?:with|include|add|show|insert|plus|append)\s+(?:a |the )?(?:grand )?totals? row\b|\bput (?:the )?totals? (?:in|inside) (?:the )?table\b",low):
+        constraints["total_row"] = True
     if "release_safety" in constraints and re.search(r"\b(?:three|3)[ -]bullets?\b",low):
         constraints["bullet_count"]=3
     if re.search(r"\b(?:as a|in a|using a|with a|use a|return a) (?:markdown |comparison )?table\b", low):
