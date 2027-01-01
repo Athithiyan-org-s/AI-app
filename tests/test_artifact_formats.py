@@ -34,3 +34,25 @@ def test_json_and_source_are_content_only():
     assert export_bytes("py", "print(42)\n", "Name") == b"print(42)\n"
     with pytest.raises(ValueError):
         export_bytes("json", "NaN", "Name")
+
+def test_editable_numeric_cells_keep_ids_and_untrusted_text_literal():
+    from openpyxl import load_workbook
+    data=export_bytes("xlsx","Depot,Order ID,Delivered,Gap,Note\nHill,45,38,+3,=A1\nPier,001,16,-2,test","Data")
+    sheet=load_workbook(io.BytesIO(data)).active
+    assert list(sheet.values)[1:] == [("Hill","45",38,3,"=A1"),("Pier","001",16,-2,"test")]
+    assert sheet["E2"].data_type == "s"
+    assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == "A1:E3"
+
+
+def test_document_tables_and_presentation_text_are_available(tmp_path):
+    from docx import Document
+    from pptx import Presentation
+    from ai_app.documents import extract_text_from_file
+    doc=Document()
+    doc.add_table(rows=1,cols=1).cell(0,0).text="Goal 31"
+    doc.save(tmp_path/"goals.docx")
+    assert "Goal 31" in extract_text_from_file(tmp_path/"goals.docx")
+    deck=Presentation()
+    deck.slides.add_slide(deck.slide_layouts[1]).shapes.title.text="Delivery rules"
+    deck.save(tmp_path/"rules.pptx")
+    assert "Slide 1:\nDelivery rules" in extract_text_from_file(tmp_path/"rules.pptx")

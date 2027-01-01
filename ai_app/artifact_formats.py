@@ -5,8 +5,7 @@ import csv
 import io
 import json
 import re
-from xml.sax.saxutils import escape
-from zipfile import ZipFile, ZIP_DEFLATED
+
 
 SOURCE = {"py", "js", "ts", "jsx", "tsx", "html", "css", "sql", "java", "c", "cpp", "rs", "go", "sh", "ps1", "yaml", "xml"}
 MIME = {
@@ -39,30 +38,50 @@ def table_rows(content: str) -> list[list[str]]:
 
 
 def spreadsheet(rows):
-    output = io.BytesIO()
-    ns = "http://schemas.openxmlformats.org/"
-    package = ns + "package/2006/"
-    rel = ns + "officeDocument/2006/relationships"
-    sheet = ns + "spreadsheetml/2006/main"
-    def link(kind, target):
-        return f'<Relationships xmlns="{package}relationships"><Relationship Id="rId1" Type="{rel}/{kind}" Target="{target}"/></Relationships>'
-    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml",
-            f'<Types xmlns="{package}content-types">'
-            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
-        archive.writestr("_rels/.rels", link("officeDocument", "xl/workbook.xml"))
-        archive.writestr("xl/_rels/workbook.xml.rels", link("worksheet", "worksheets/sheet1.xml"))
-        archive.writestr("xl/workbook.xml", f'<workbook xmlns="{sheet}" xmlns:r="{rel}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>')
-        with archive.open("xl/worksheets/sheet1.xml", "w") as xml:
-            xml.write(f'<worksheet xmlns="{sheet}"><sheetData>'.encode())
-            for row in rows:
-                if any(len(v) > 32767 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", v) for v in row):
-                    raise ValueError("A cell is too long or contains invalid control characters.")
-                cells = "".join(f'<c t="inlineStr"><is><t xml:space="preserve">{escape(v)}</t></is></c>' for v in row)
-                xml.write(f"<row>{cells}</row>".encode("utf-8"))
-            xml.write(b"</sheetData></worksheet>")
+    """Export editable data; generated values never become active spreadsheet formulas."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    if not rows or len(rows)>50000 or len(rows)*len(rows[0])>200000:
+        raise ValueError("Split the spreadsheet into smaller tables.")
+    book = Workbook()
+    ws = book.active
+    ws.title = "Data"
+    ws.freeze_panes = "A2"
+    ws.sheet_view.showGridLines = False
+    ws.row_dimensions[1].height = 25
+    widths = [12]*len(rows[0])
+    identifiers = {i for i,key in enumerate(rows[0])
+                   if re.search(r"(?i)\b(?:id|code|sku|zip|postal|phone|account|barcode|serial|identifier)\b",key)}
+    header = PatternFill("solid",fgColor="203B54")
+    alternate = PatternFill("solid",fgColor="EDF4F8")
+    for r, row in enumerate(rows,1):
+        for col, raw in enumerate(row):
+            if len(raw)>32767 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]",raw):
+                raise ValueError("A cell is too long or contains invalid control characters.")
+            cell = ws.cell(r,col+1)
+            number = raw.strip().replace("−","-")
+            if (r>1 and col not in identifiers and re.fullmatch(r"[+-]?(?:0|[1-9]\d*)(?:\.\d+)?",number)
+                    and len(number.lstrip("+-").replace(".",""))<=15):
+                cell.value = float(number) if "." in number else int(number)
+                decimals = len(number.partition(".")[2])
+                fmt = "#,##0" + ("."+"0"*decimals if decimals else "")
+                cell.number_format = "+"+fmt+";-"+fmt+";0" if number.startswith("+") else fmt
+            else:
+                cell.value = raw
+                cell.data_type = "s"
+            if r==1:
+                cell.fill=header
+                cell.font=Font(name="Calibri",bold=True,color="FFFFFF")
+            elif r%2==0:
+                cell.fill=alternate
+            cell.alignment=Alignment(vertical="center",wrap_text=True)
+            widths[col]=min(56,max(widths[col],len(raw)+4))
+    ws.auto_filter.ref=ws.dimensions
+    for col,width in enumerate(widths,1):
+        ws.column_dimensions[get_column_letter(col)].width=width
+    output=io.BytesIO()
+    book.save(output)
     return output.getvalue()
 
 
@@ -80,7 +99,7 @@ def export_bytes(fmt: str, content: str, title: str) -> bytes:
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
         for row in table_rows(content):
-            writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) and not re.fullmatch(r"-?\d+(\.\d+)?", v) else v for v in row])
+            writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) and not re.fullmatch(r"[+-]?\d+(\.\d+)?", v) else v for v in row])
         return stream.getvalue().encode("utf-8-sig")
     if fmt == "pptx":
         from pptx import Presentation

@@ -332,3 +332,59 @@ def capacity_revision(prompt, history):
     if not previous or not capacity_profit(previous):
         return None
     return capacity_profit(previous,reserved_count=count,summary=True)
+
+
+def shift_capacity(text):
+    """Two staffing intervals, one fixed assignment and equal breaks per producer."""
+    s = " ".join(text.lower().replace("–", "-").split())
+    if re.search(r"\b(?:json|table|translate|code|ignore|simulate|overtime|lunch|setup|clean.up|another|additional|extra|staggered starts)\b",s):
+        return None
+    clock = r"(\d{1,2}(?::[0-5]\d)?)"
+    staff = r"(?:volunteers?|workers?|staff|employees?|people|packers?|helpers?)"
+    shift = re.search(r"\b(\d{1,3}) "+staff+r" (?:working )?from "+clock+r"(?: to |-)"+clock+r"\b",s)
+    departures = re.findall(r"\b(\d{1,3}) (?:"+staff+" )?(?:leave|depart|finish) at "+clock+r"\b",s)
+    rate = re.findall(r"\b(\d{1,3}) (?:volunteer[- ]|person[- ]|worker[- ])?minutes? (?:per|for each) ([a-z]+)\b",s)
+    pauses = re.findall(r"\b(\d{1,2})[- ]minutes? break\b",s)
+    posts = re.findall(r"\b(one|\d{1,2}) (?:person|"+staff+r") (?:must |will )?(?:staff|cover|handle|run|be at) (?:the )?([a-z]+) (?:throughout|for the (?:whole|entire) shift)\b",s)
+    if not shift or any(len(items)!=1 for items in (departures,rate,pauses,posts)):
+        return None
+    if not re.search(r"\b(?:every|each|all) (?:remaining|other) "+staff+r" (?:takes?|gets?|needs?|has|have) (?:one|a) ",s):
+        return None
+    unit = rate[0][1]
+    targets = re.findall(r"\b(\d{1,7}) "+re.escape(unit)+r"(?:es|s)?\b",s)
+    if len(targets)!=1 or re.search(r"\b(?:am|pm|midnight|noon)\b",s):
+        return None
+    def minutes(value):
+        hour, _, minute = value.partition(":")
+        if int(hour)>23:
+            raise ValueError("hour")
+        return int(hour)*60+int(minute or 0)
+    def fmt(t):
+        return f"{t//60}:{t%60:02d}"
+    start, end = map(minutes, shift.groups()[1:])
+    leave = minutes(departures[0][1])
+    early = int(departures[0][0])
+    fixed = int(posts[0][0].replace("one","1"))
+    total = int(shift[1])-fixed
+    late = total-early
+    pause, duration, goal = int(pauses[0]), int(rate[0][0]), int(targets[0])
+    if not (start<leave<end and early>0 and fixed>0 and late>0 and duration and goal and pause>0
+            and early*pause<=leave-start and late*pause<=end-leave):
+        return None
+    first, second = total*(leave-start), late*(end-leave)
+    free = first+second-total*pause
+    required = duration*goal
+    whole = early*((leave-start-pause)//duration)+late*((end-start-pause)//duration)
+    pooled = free//duration
+    verdict = "No" if required>free else "Only with handoffs" if goal>whole else "Feasible on paper"
+    if not re.search(r"\b(?:capacity|promise|enough|can|feasible|meet|possible|target)\b",s):
+        return None
+    answer = (f"**{verdict}.** Reserve {fixed} for {posts[0][1]} throughout. "
+              f"{total} × {leave-start} + {late} × {end-leave} − {total} × {pause} = **{free} working minutes**. "
+              f"The target needs {goal} × {duration} = {required} minutes.\n\n"
+              f"Rotate {pause}-minute breaks one at a time: {early} early leavers from {fmt(leave-early*pause)} to {fmt(leave)}, "
+              f"then {late} others from {fmt(leave)} to {fmt(leave+late*pause)}.\n\n"
+              f"Capacity is {pooled} with pooled work. Without handoffs, individual shifts allow at most {whole}. "
+              "Allow a margin for delays.")
+    limit = re.search(r"\b(?:under|within|at most) (\d+) words",s)
+    return None if limit and len(answer.split())>=int(limit[1]) else answer

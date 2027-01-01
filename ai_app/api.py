@@ -1524,7 +1524,7 @@ def _build_generation_response(
     from .section_engine import plan_sections, run_sections, section_preference
     original_input = prompt
     section_plan = plan_sections(prompt, raw_history[:-1]) if (
-        mode != "continue" and not image_paths and not getattr(req, "autonomous", False)
+        mode != "continue" and not image_paths and "\n\nFile: " not in prompt and not getattr(req, "autonomous", False)
     ) else None
     scope = section_scope(prompt) if section_plan or not analysis_parts(prompt)[1] else None
     if section_plan and not scope:
@@ -2906,6 +2906,7 @@ def _build_generation_response(
                 timing["finish"] = (terminal.get("stats") or {}).get("finish_reason") or terminal.get("code")
                 timing["completed_ms"] = elapsed()
                 if execution:
+                    timing.update(execution.runtime_profile)
                     timing.update(final_role=execution.role,attempts=execution.attempt,models_attempted=len(execution.tried))
                 policy.log.info("request=%s metrics=%s",req_id,timing)
                 logging.info("generation %s intent=%s terminal=%s metrics=%s", req_id, route.category, terminal.get("type"), timing)
@@ -3799,7 +3800,7 @@ def extract_attachment(file: UploadFile = File(...)) -> dict[str, str]:
     import tempfile
     import zipfile
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".pdf", ".docx", ".xls", ".xlsx"):
+    if suffix not in (".pdf", ".docx", ".xls", ".xlsx", ".pptx"):
         raise HTTPException(415, "Unsupported attachment format.")
     raw = file.file.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:
@@ -3808,7 +3809,7 @@ def extract_attachment(file: UploadFile = File(...)) -> dict[str, str]:
         with tempfile.TemporaryDirectory(dir=CONFIG.uploads_dir) as directory:
             path = Path(directory) / ("document" + suffix)
             path.write_bytes(raw)
-            if suffix in (".docx", ".xlsx"):
+            if suffix in (".docx", ".xlsx", ".pptx"):
                 with zipfile.ZipFile(path) as archive:
                     if sum(i.file_size for i in archive.infolist()) > 32 * 1024 * 1024:
                         raise HTTPException(413, "The expanded document is too large.")

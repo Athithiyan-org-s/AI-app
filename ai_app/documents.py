@@ -70,7 +70,28 @@ def extract_text_from_file(path: Path) -> str:
     if ext == ".docx":
         from docx import Document
         doc = Document(str(path))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+        from docx.table import Table
+        parts = []
+        for item in doc.iter_inner_content():
+            if isinstance(item,Table):
+                parts.extend(" | ".join(cell.text for cell in row.cells) for row in item.rows)
+            elif item.text.strip():
+                parts.append(item.text)
+        return "\n".join(parts)
+    if ext == ".pptx":
+        from pptx import Presentation
+        deck = Presentation(str(path))
+        parts = []
+        for index, slide in enumerate(deck.slides, 1):
+            lines = []
+            for shape in slide.shapes:
+                if shape.has_text_frame and shape.text.strip():
+                    lines.append(shape.text)
+                elif shape.has_table:
+                    lines.extend(" | ".join(cell.text for cell in row.cells) for row in shape.table.rows)
+            if lines:
+                parts.append(f"Slide {index}:\n" + "\n".join(lines))
+        return "\n\n".join(parts)
     if ext in (".xlsx", ".xls"):
         try:
             import pandas as pd
@@ -162,7 +183,7 @@ class KnowledgeManager:
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 path.write_bytes(raw_bytes)
-                if path.suffix.lower() in (".docx", ".xlsx"):
+                if path.suffix.lower() in (".docx", ".xlsx", ".pptx"):
                     with zipfile.ZipFile(path) as archive:
                         if sum(i.file_size for i in archive.infolist()) > 64 * 1024 * 1024:
                             raise ValueError("Expanded document exceeds 64 MB.")

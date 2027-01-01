@@ -155,7 +155,7 @@ def number_answer(text):
         return f"{minutes//60} h {minutes%60} min" + (" (overnight)" if b<a else "")
 
 def verified_answer(text, now=None):
-    from .calculations import capacity_profit, date_answer, quadratic, sales_answer
+    from .calculations import shift_capacity, capacity_profit, date_answer, quadratic, sales_answer
     if not 1 <= len(text) <= 5000:
         return None
     try:
@@ -165,7 +165,7 @@ def verified_answer(text, now=None):
             factual = grounded_facts(text) or calendar_facts(text)
             if factual:
                 return factual
-            return (capacity_profit(text) or sales_answer(text) or quadratic(text) or date_answer(text,now)
+            return (shift_capacity(text) or capacity_profit(text) or sales_answer(text) or quadratic(text) or date_answer(text,now)
                     or calendar_answer(text.strip(),now) or number_answer(text))
     except (ValueError, DecimalException, OverflowError):
         return None

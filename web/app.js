@@ -3680,7 +3680,7 @@ async function submit(event) {
       return;
     }
   } else if (attachment) {
-    message = [message, "File: " + attachment.name + "\n" + attachment.text].filter(Boolean).join("\n\n");
+    message = [message || "Summarize the attached files.", "File: " + attachment.name + "\n" + attachment.text].filter(Boolean).join("\n\n");
   }
   if (attachedMeta?.files) {
     for (const item of attachedMeta.files.slice(1)) {
@@ -3723,8 +3723,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
   // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
   const temporary = Boolean(state.temporaryChat);
-  if (temporary && (uploadedFile || state.attachedResources.length)) {
-    status("Temporary chats support text only.", true);
+  if (temporary && (uploadedFile?.kind === "image" || state.attachedResources.length)) {
+    status("Use a saved chat for images and linked resources.", true);
     return;
   }
   stopPlayback();
@@ -3944,7 +3944,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
-        else if (uploadedFile) payload.uploaded_file = uploadedFile;
+        else if (uploadedFile && !temporary) payload.uploaded_file = uploadedFile;
       } else if (targetMessageId != null) {
         if (retryObj?.source) {
           payload.branch_id = retryObj.source.branch_id || "main";
@@ -5737,13 +5737,14 @@ async function processSelectedFile(file, others = []) {
       let prepared;
       if (/^image\/(png|jpeg|webp)$/i.test(item.type) || /\.(png|jpe?g|webp)$/i.test(item.name)) {
         prepared = await normalizeTFMImage(item);
-      } else if (/\.(pdf|docx|xlsx?)$/i.test(item.name)) {
+      } else if (/\.(pdf|docx|pptx|xlsx?)$/i.test(item.name)) {
         if (item.size > 8 * 1024 * 1024) throw Error("Choose a document smaller than 8 MB.");
         const data = new FormData();
         data.append("file", item);
         const result = await api("/api/documents/extract", {method: "POST", body: data});
         prepared = {name: item.name, text: result.text};
       } else {
+        if (!/\.(txt|md|csv|json|py|js|ts|html|xml|css|sql|yaml|yml|tsx|jsx)$/i.test(item.name)) throw Error("Unsupported file type. Choose a document, image or text file.");
         if (item.size > 48000) throw Error("Choose a text file under 48 KB.");
         const fileText = await item.text();
         if (fileText.includes("\u0000")) throw Error("Choose a UTF-8 text document.");

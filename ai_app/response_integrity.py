@@ -15,6 +15,9 @@ def unwrap(text):
 def analysis_parts(text):
     """Recognize a transformation with a delimited source, not a quoted request alone."""
     raw = unwrap(text)
+    task, marker, files = raw.partition("\n\nFile: ")
+    if marker and "\n" in files:
+        return task.strip() or "Summarize the attached files.", "File: " + files
     # Retain the original numbered user turn. Individual tasks own their data
     # boundaries; extracting one nested JSON object here would corrupt later revisions.
     if re.search(r"(?m)^[ \t]{0,3}1[.)][ \t]+",raw) and not re.match(

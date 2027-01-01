@@ -153,3 +153,15 @@ def test_sentence_boundaries_include_quotes_and_abbreviations():
     from ai_app.response_quality import prose_sentences
     assert len(prose_sentences('Ask Dr. Jones. Can you attend?')) == 2
     assert len(prose_sentences('They said "Yes." Please reply.')) == 2
+
+def test_shift_capacity_accounts_for_breaks_and_fixed_duty():
+    from ai_app.local_answers import verified_answer
+    from ai_app.calculations import shift_capacity
+    query = ("8 workers from 8:30 to 11:30, 3 leave at 9:30. One person must cover reception throughout. "
+             "Each remaining worker takes a 10-minute break. Work takes 7 person-minutes per parcel. Can we meet 120 parcels?")
+    result = verified_answer(query)
+    assert "830 working minutes" in result and "840 minutes" in result
+    assert "118 with pooled work" in result and "at most 117" in result
+    assert "9:00 to 9:30" in result
+    assert shift_capacity(query + " Another 2 leave at 10:45.") is None
+    assert shift_capacity(query.replace("9:30","15:00")) is None

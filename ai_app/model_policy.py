@@ -287,6 +287,7 @@ class Execution:
         self.remaining=bounded("ALTERNATIVE_ATTEMPTS",4,4)+1
         self.deadline=time.monotonic()+bounded("RECOVERY_SECONDS",300,600)
         self.role=None
+        self.runtime_profile = {}
         self.attempt=0
         self.load_ms=0
         self.corrections=bounded("CORRECTION_ATTEMPTS",2,4)
@@ -367,6 +368,9 @@ class Execution:
             finished=False
             if available>=min(128,opts["max_tokens"]):
                 opts["max_tokens"]=min(available,opts["max_tokens"])
+                self.runtime_profile = dict(output_budget=opts["max_tokens"], context_limit=ctx,
+                                            reasoning_allocation="shared", temperature=opts.get("temperature"),
+                                            reasoning_observed=False)
                 record(self.role,"inference")
                 try:
                     for event in self.engine.stream_chat(messages,**opts):
@@ -381,6 +385,8 @@ class Execution:
                         if event["type"]=="stats" and not released:
                             error={"type":"error","code":"empty_response","message":"No answer was generated."}
                             break
+                        if event["type"]=="reasoning":
+                            self.runtime_profile["reasoning_observed"] = True
                         event["attempt_id"]=self.attempt_id
                         if event["type"]=="stats":
                             finished=True
