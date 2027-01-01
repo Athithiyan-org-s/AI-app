@@ -70,3 +70,6 @@ node_modules/
 /desktop/ThinkFrame.ico
 
 /eval_v49/.live/
+
+# Isolated Codex audit databases, uploads, and local browser evidence
+/.v65-data/
