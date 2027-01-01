@@ -4206,8 +4206,23 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   background: var(--bg);
 }
 
+#memory-filter {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  margin: 4px 0 8px;
+  border: 1px solid var(--border);
+  color: inherit;
+  background: var(--bg);
+  border-radius: 8px;
+}
+#memory-filter-status { color: var(--muted); font-size: 13px; }
+.memory-item[hidden] { display: none; }
+.memory-item > span { overflow-wrap: anywhere; flex: 1; }
 .memory-head {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 8px;

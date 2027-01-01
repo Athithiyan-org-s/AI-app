@@ -5220,11 +5220,24 @@ syncWelcomeState();
 const memoryScope = () => $("memory-scope")?.value || null;
 const memoryQuery = id => id ? "?project_id=" + encodeURIComponent(id) : "";
 let memoryLoad = 0;
+function filterMemories() {
+  const query = $("memory-filter").value.trim().normalize().toLocaleLowerCase();
+  const rows = $("memory-list").querySelectorAll(".memory-item");
+  let count = 0;
+  for (const row of rows) {
+    row.hidden = !row.firstElementChild.textContent.normalize().toLocaleLowerCase().includes(query);
+    if (!row.hidden) count++;
+  }
+  $("memory-filter-status").textContent = query && rows.length
+    ? (count ? count + " of " + rows.length + " memories" : "No matching memories here.") : "";
+}
+$("memory-filter")?.addEventListener("input",filterMemories);
 async function loadMemoriesUI() {
   const list = $("memory-list"), scope = $("memory-scope");
   if (!list || !scope) return;
   const seq = ++memoryLoad;
   const project = memoryScope();
+  $("memory-filter-status").textContent = "";
   list.textContent = "Loading…";
   try {
     const [items, projects] = await Promise.all([api("/api/memories" + memoryQuery(project)), api("/api/projects")]);
@@ -5257,16 +5270,21 @@ async function loadMemoriesUI() {
       row.append(txt, edit, del);
       list.append(row);
     }
+    filterMemories();
   } catch {
     if (seq === memoryLoad) list.textContent = "Unable to load memories.";
   }
 }
-$("memory-scope")?.addEventListener("change", loadMemoriesUI);
+$("memory-scope")?.addEventListener("change", () => {
+  $("memory-filter").value = "";
+  loadMemoriesUI();
+});
 $("memory-add")?.addEventListener("click", async () => {
   const content = window.prompt("What should ThinkFrame remember in this scope?")?.trim();
   if (!content) return;
   try {
     await api("/api/memories", json("POST", {content, project_id:memoryScope()}));
+    $("memory-filter").value = "";
     await loadMemoriesUI();
   } catch (e) { status(e.message, true); }
 });

@@ -8,13 +8,13 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/theme-init.js?v=2"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=59">
+  <link rel="stylesheet" href="/styles.css?v=60">
   <script src="/vendor/katex/katex.min.js" defer></script>
   <script src="/vendor/prism.min.js" defer></script>
   <script src="/snippet-preview.js?v=1" defer></script>
   <script src="/markdown.js?v=16" defer></script>
   <script src="/widgets.js?v=7" defer></script>
-  <script src="/app.js?v=92" defer></script>
+  <script src="/app.js?v=93" defer></script>
   <script src="/desktop.js?v=4" defer></script>
 </head>
 <body>
@@ -725,6 +725,8 @@
               <button type="button" id="memory-add" class="action-btn">Add</button>
               <button type="button" id="clear-memories-btn" class="action-btn">Clear all</button>
             </div>
+            <input type="search" id="memory-filter" autocomplete="off" placeholder="Search saved memories" aria-label="Search saved memories in selected scope" aria-controls="memory-list">
+            <div id="memory-filter-status" role="status"></div>
             <div id="memory-list" class="memory-list">Loading…</div>
           </div>
         </section>

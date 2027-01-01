@@ -75,9 +75,9 @@ def attach_idle(api):
     return idle
 
 
-def main():
+def main(private_pg=None):
     root = Path(".v65-data/audit").resolve()
-    if (os.getenv("THINKFRAME_TEST_MODE") != "1" or os.getenv("THINKFRAME_DATABASE_URL")
+    if (os.getenv("THINKFRAME_TEST_MODE") != "1" or (os.getenv("THINKFRAME_DATABASE_URL") or None) != private_pg
             or Path(os.environ["THINKFRAME_DB"]).resolve() != root / "audit.sqlite"
             or os.getenv("THINKFRAME_LLAMA_PORT") != "19847"
             or Path(os.environ["THINKFRAME_BIN_DIR"]).resolve() != root.parent / "empty"):
@@ -118,6 +118,43 @@ def main():
                 page.locator("#"+name).click()
 
             page.wait_for_timeout(2400)
+            if os.getenv("V8_MEMORY"):
+                click("account-menu-btn")
+                click("acct-personalization")
+                page.locator("#memory-add").wait_for()
+                page.wait_for_timeout(600)
+                for value in ["Prefer metric units for river depths","Prefer concise summaries of articles"]:
+                    page.once("dialog",lambda d:d.accept(value))
+                    click("memory-add")
+                    page.get_by_text(value,exact=True).wait_for()
+                shot("memory-list-"+os.environ["V8_MEMORY"])
+                print("scope",ascii(page.inner_text("#memory-scope")),flush=True)
+                print("search",page.locator("#memory-filter").count(),flush=True)
+                if page.locator("#memory-filter").count():
+                    page.fill("#memory-filter","river")
+                    assert page.locator("#memory-list .memory-item:visible").count()==1
+                    shot("memory-filter")
+                    page.select_option("#memory-scope",value="a")
+                    page.get_by_text("River samples use metric units",exact=True).wait_for()
+                    assert "concise summaries" not in page.inner_text("#memory-list")
+                    page.once("dialog",lambda d:d.accept("River samples use centimetres"))
+                    page.locator("#memory-list button").first.click()
+                    page.get_by_text("River samples use centimetres",exact=True).wait_for()
+                    page.select_option("#memory-scope",value="b")
+                    page.get_by_text("No memories saved here.",exact=True).wait_for()
+                    shot("memory-isolated")
+                click("settings-back-btn")
+                click("new-chat")
+                page.fill("#message","What is 179 + 625?")
+                click("send")
+                page.get_by_text("804",exact=True).wait_for()
+                page.reload(wait_until="load")
+                page.wait_for_timeout(1700)
+                shot("postgres-reload")
+                assert page.inner_text("#conv-title")=="Simple Addition"
+                print("PASS PostgreSQL chat title and response",flush=True)
+                browser.close()
+                return
             if os.getenv("V8_BORROW"):
                 for i, question in enumerate([
                     "Explain why a steel spoon feels colder than a wooden spoon in the same room. Use two short sentences.",
