@@ -60,7 +60,7 @@ from .response_quality import (
     is_incomplete_prompt,
     ContinuationPrefix,
     language_signal,
-    needs_bounded_continuation, continuation_window, has_unclosed_code_fence,
+    needs_bounded_continuation, continuation_window, has_unclosed_code_fence, has_repeated_paragraphs,
     postprocess_response,
     validate_response_quality,
 )
@@ -2595,6 +2595,8 @@ def _build_generation_response(
             scale=8 if route.constraints.get("target_language")=="Tamil" else 3
             response_budget=max(128,min(max_ctx//2,requested_words*scale+96))
         response_budget = min(response_budget, route.constraints.get("effort_cap", response_budget))
+        if reasoning and not requested_words and not json_only:
+            response_budget = max(response_budget, min(route.constraints.get("effort_cap", 2560), 2560))
         if section_plan:
             # The executor packs each task independently. Do not truncate or summarize
             # the original numbered prompt as if it were one model input.
@@ -2795,7 +2797,7 @@ def _build_generation_response(
             if not stream_error or parts:
                 full = "".join(parts)
                 # Bound follow-up turns independently of the per-call inference cap.
-                limit = route.constraints.get("continuation_limit", 2)
+                limit = max(3, route.constraints.get("continuation_limit", 3))
                 if scope and limit:
                     limit = max(limit, 4)
                 cont_steps = 0
@@ -2815,10 +2817,11 @@ def _build_generation_response(
                             execution.role = None
                             execution.tried.discard(role)
                             execution.acquire(role)
-                    elif (cont_steps >= limit or
-                          not (last_stats.get("finish_reason") == "length" and
-                               (scope or needs_bounded_continuation(full, "length"))
-                               or has_unclosed_code_fence(full))):
+                    elif (
+                        cont_steps >= limit
+                        or has_repeated_paragraphs(full)
+                        or not (last_stats.get("finish_reason") == "length" or has_unclosed_code_fence(full))
+                    ):
                         break
                     tail, continuation_room = continuation_window(
                         full, remaining, lambda text: count_tokens(text, engine.base_url)
@@ -3045,6 +3048,9 @@ def _build_generation_response(
                     thought_duration_s = round(thinking_ms/1000) if thinking_ms >= 1000 else 0
                     enriched_stats = {
                         **last_stats,
+                        "done_reason": last_stats.get("finish_reason") or "stop",
+                        "truncated": last_stats.get("finish_reason") == "length",
+                        "continuation_steps": cont_steps,
                         "context_prep_ms": context_prep_ms,
                         "model_load_ms": timing["model_init_ms"],
                         "reasoning_measured": thinking_ms > 0,

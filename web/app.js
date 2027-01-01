@@ -132,7 +132,7 @@ function describeIncompleteStats(stats) {
       label: "This answer is incomplete."
     };
   }
-  if (stats.cancelled) return {isIncomplete:true, canContinue:true, label:"Response stopped."};
+  if (stats.cancelled) return {isIncomplete: false, canContinue: true, label: ""};
   if (stats.interrupted || term === "stream_interrupted" || term === "stream_idle_timeout" || term === "edge_budget_exceeded" || term === "timeout" || term === "cold_start_timeout") {
     return {
       isIncomplete: true,
@@ -2333,12 +2333,14 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         if (versions) entry.actions.prepend(versions);
         return;
       }
-      const incompleteInfo = describeIncompleteStats(effectiveStats);
+      const isStillGenerating = Boolean(options.liveGeneration || message.generation_status === "generating");
+      const incompleteInfo = isStillGenerating ? null : describeIncompleteStats(effectiveStats);
       renderGeneratedImage(entry, message.metadata?.generated_image, isLast);
-      const incomplete = Boolean(incompleteInfo?.isIncomplete || (isLast && interrupted));
+      const incomplete = Boolean(!isStillGenerating && (incompleteInfo?.isIncomplete || (isLast && interrupted && !effectiveStats?.cancelled)));
+      const canContinue = Boolean(!isStillGenerating && (incompleteInfo?.canContinue || (isLast && interrupted)));
       attachAssistantToolbar(entry, message.content, {
         source: message,
-        canContinue: incomplete,
+        canContinue,
         stats: effectiveStats,
         incompleteNote: incomplete ? (incompleteInfo?.label || "Response was interrupted before finishing.") : "",
         messageId: message.id,

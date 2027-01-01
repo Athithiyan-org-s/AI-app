@@ -623,7 +623,7 @@ def classify_request(
             category="general_knowledge",
             model_role="ministral-instruct",
             reasoning_effort="fast",
-            max_tokens=int(512 * lang_scale),
+            max_tokens=int(1024 * lang_scale),
             temperature=0.3,
             top_p=0.92,
             repeat_penalty=1.06,
@@ -652,11 +652,11 @@ def classify_request(
 EFFORTS = ("instant", "low", "medium", "high", "extra_high")
 _PROFILES = {
     # context class, max output, sampling ceiling, bounded continuations, private review guidance
-    "instant": ("fast", 2048, 0.7, 1, ""),
-    "low": ("fast", 1280, 0.35, 1, "Use a direct solution and check its key assumption."),
-    "medium": ("standard", 2048, 0.3, 1, "Break down dependencies and verify the conclusion against the request."),
-    "high": ("deep", 3072, 0.25, 2, "Check constraints, edge cases and an independent way to verify the result."),
-    "extra_high": ("deep", 4096, 0.2, 2, "Compare viable approaches, look for counterexamples and independently validate the chosen result against every constraint."),
+    "instant": ("fast", 2048, 0.7, 3, ""),
+    "low": ("fast", 1536, 0.35, 3, "Use a direct solution and check its key assumption."),
+    "medium": ("standard", 2560, 0.3, 3, "Break down dependencies and verify the conclusion against the request."),
+    "high": ("deep", 3584, 0.25, 4, "Check constraints, edge cases and an independent way to verify the result."),
+    "extra_high": ("deep", 4096, 0.2, 4, "Compare viable approaches, look for counterexamples and independently validate the chosen result against every constraint."),
 }
 
 
