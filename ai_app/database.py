@@ -181,6 +181,26 @@ class GeneratedImage(Base):
     created_at = Column(String(64), default=utc_now)
 
 
+class Artifact(Base):
+    __tablename__ = "artifacts"
+    id = Column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex)
+    chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    message_id = Column(Integer, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(String(64), default="local-user", index=True)
+    filename = Column(String(255), nullable=False)
+    format = Column(String(32), nullable=False)
+    mime_type = Column(String(128), nullable=False)
+    file_size = Column(Integer, default=0)
+    page_count = Column(Integer, nullable=True)
+    storage_ref = Column(Text, nullable=False)
+    version = Column(Integer, default=1)
+    status = Column(String(32), default="generating")  # generating | ready | failed | cancelled
+    validation_status = Column(String(32), default="pending")  # pending | valid | invalid
+    parent_artifact_id = Column(String(64), nullable=True)
+    spec_json = Column(Text, default="{}")
+    created_at = Column(String(64), default=utc_now)
+
+
 class Setting(Base):
     __tablename__ = "settings"
     key = Column(String(128), primary_key=True)
@@ -563,3 +583,111 @@ class DatabaseManager:
                 status=status,
                 detail_json=json.dumps(detail or {}, ensure_ascii=False),
             ))
+
+    @staticmethod
+    def _artifact_dict(row: Artifact) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "chat_id": row.chat_id,
+            "message_id": row.message_id,
+            "user_id": row.user_id,
+            "filename": row.filename,
+            "format": row.format,
+            "mime_type": row.mime_type,
+            "file_size": row.file_size,
+            "size_bytes": row.file_size,
+            "page_count": row.page_count,
+            "version": row.version,
+            "status": row.status,
+            "validation_status": row.validation_status,
+            "parent_artifact_id": row.parent_artifact_id,
+            "created_at": row.created_at,
+            "download_url": f"/api/artifacts/{row.id}/download",
+            "preview_url": f"/api/artifacts/{row.id}/preview",
+        }
+
+    def create_artifact(
+        self,
+        *,
+        artifact_id: str,
+        chat_id: str,
+        filename: str,
+        fmt: str,
+        mime_type: str,
+        storage_ref: str,
+        user_id: str = "local-user",
+        message_id: int | None = None,
+        version: int = 1,
+        parent_artifact_id: str | None = None,
+        spec: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self.session() as db:
+            row = Artifact(
+                id=artifact_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                user_id=user_id,
+                filename=filename,
+                format=fmt,
+                mime_type=mime_type,
+                storage_ref=storage_ref,
+                version=version,
+                status="generating",
+                validation_status="pending",
+                parent_artifact_id=parent_artifact_id,
+                spec_json=json.dumps(spec or {}, ensure_ascii=False),
+            )
+            db.add(row)
+            db.flush()
+            return self._artifact_dict(row)
+
+    def update_artifact(self, artifact_id: str, **fields: Any) -> dict[str, Any] | None:
+        with self.session() as db:
+            row = db.get(Artifact, artifact_id)
+            if not row:
+                return None
+            for k, v in fields.items():
+                if k == "spec" and isinstance(v, dict):
+                    row.spec_json = json.dumps(v, ensure_ascii=False)
+                elif hasattr(row, k):
+                    setattr(row, k, v)
+            db.flush()
+            return self._artifact_dict(row)
+
+    def get_artifact(self, artifact_id: str, user_id: str | None = None, include_internal: bool = False) -> dict[str, Any] | None:
+        with self.session() as db:
+            row = db.get(Artifact, artifact_id)
+            if not row:
+                return None
+            if user_id and row.user_id != user_id:
+                return None
+            out = self._artifact_dict(row)
+            if include_internal:
+                out["storage_ref"] = row.storage_ref
+                try:
+                    out["spec"] = json.loads(row.spec_json or "{}")
+                except Exception:
+                    out["spec"] = {}
+            return out
+
+    def list_chat_artifacts(self, chat_id: str, user_id: str | None = None) -> list[dict[str, Any]]:
+        with self.session() as db:
+            q = db.query(Artifact).filter(Artifact.chat_id == chat_id)
+            if user_id:
+                q = q.filter(Artifact.user_id == user_id)
+            rows = q.order_by(Artifact.created_at.asc()).all()
+            return [self._artifact_dict(r) for r in rows]
+
+    def list_message_artifacts(self, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        if not message_ids:
+            return {}
+        with self.session() as db:
+            rows = db.query(Artifact).filter(
+                Artifact.message_id.in_(message_ids),
+                Artifact.status == "ready",
+            ).order_by(Artifact.created_at.asc()).all()
+            grouped: dict[int, list[dict[str, Any]]] = {}
+            for r in rows:
+                if r.message_id is not None:
+                    grouped.setdefault(r.message_id, []).append(self._artifact_dict(r))
+            return grouped
