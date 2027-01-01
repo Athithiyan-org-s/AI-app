@@ -28,7 +28,27 @@ def test_completion_gate_blocks_missing_v5_capabilities():
                  matched_efforts=["Instant","Medium","High","Extra High"], scores=full_state["metrics"])
             for j,role in enumerate(("developer","professional","student","researcher","designer","business_owner","everyday"))
         ]) for i in range(3)]
+    import copy
+    assert not check_completion_gate(full_state,spec)["allowed"]
+    modes = {}
+    for name in ("Instant","Medium","High","Extra High"):
+        mode = modes[name] = copy.deepcopy(full_state)
+        for review in mode["reviewed_rounds"]:
+            review["reasoning_benefit_evidence"] = "fixture"
+            for case in review["cases"]:
+                case["evidence_id"] += name
+                case["runtime"] = dict(effort=name.lower().replace(" ","_"), model=spec["approved_models"][0],
+                    request_id=case["evidence_id"], configuration_verified=True, output_budget=512,
+                    reasoning_allocation="shared", first_token_ms=250, completion_ms=2000)
+    full_state["mode_reviews"] = modes
     assert check_completion_gate(full_state,spec)["allowed"]
+    medium = modes["Medium"]["reviewed_rounds"][0]["cases"][0]["runtime"]
+    medium["effort"]="instant"
+    assert not check_completion_gate(full_state,spec)["allowed"]
+    medium["effort"]="medium"
+    modes["High"]["failure_queue"].append("pending")
+    assert not check_completion_gate(full_state,spec)["allowed"]
+    modes["High"]["failure_queue"].clear()
     full_state["reviewed_rounds"][-1]["cases"][0]["evidence_id"] = "0-developer"
     assert not check_completion_gate(full_state,spec)["allowed"]
     full_state["reviewed_rounds"][-1]["cases"][0]["evidence_id"] = "2-developer"

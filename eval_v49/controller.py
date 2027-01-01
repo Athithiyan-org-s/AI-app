@@ -56,7 +56,58 @@ def check_health(app_url: str = "http://127.0.0.1:8000", approved_models: list[s
 
 
 def check_completion_gate(state: dict[str, Any] | None = None, spec: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Strict V5.0 completion gate: blocks GOAL_COMPLETE while any capability or quality gate is unmet."""
+    """Independently audit each mode and the cross-mode evidence."""
+    state = load_state() if state is None else state
+    spec = spec or load_spec()
+    result = _quality_gate(state, spec)
+    modes = ("Instant", "Medium", "High", "Extra High")
+    result["modes"] = {}
+    evidence = set()
+    count = spec["acceptance_gates"]["min_consecutive_unseen_rounds"]
+    common = [None] * count
+    for name in modes:
+        record = state.get("mode_reviews", {}).get(name, {})
+        if not record:
+            result["reasons"].append("missing_mode:"+name)
+            continue
+        checked = _quality_gate(record, spec)
+        errors = checked["reasons"]
+        rounds = record.get("reviewed_rounds", [])[-count:]
+        if record.get("evaluated_revision") != state.get("evaluated_revision"):
+            errors.append("different_revision")
+        for index, review in enumerate(rounds):
+            matched = set()
+            for case in review.get("cases", []):
+                key = case.get("evidence_id")
+                if not isinstance(key,str) or key in evidence:
+                    errors.append("invalid_mode_evidence")
+                else:
+                    evidence.add(key)
+                runtime = case.get("runtime",{})
+                if (runtime.get("effort") != name.lower().replace(" ","_")
+                        or runtime.get("model") not in spec["approved_models"]
+                        or not runtime.get("request_id") or not runtime.get("configuration_verified")
+                        or not isinstance(runtime.get("output_budget"),int) or runtime["output_budget"] <= 0
+                        or runtime.get("reasoning_allocation") is None
+                        or not all(type(runtime.get(field)) in (int,float) and math.isfinite(runtime[field])
+                                   and runtime[field]>=0 for field in ("first_token_ms","completion_ms"))
+                        or runtime["first_token_ms"] > runtime["completion_ms"]):
+                    errors.append("unverified_runtime")
+                if set(modes) <= set(case.get("matched_efforts",[])):
+                    matched.add(case.get("objective_digest"))
+            common[index] = matched if common[index] is None else common[index] & matched
+            if name != "Instant" and not review.get("reasoning_benefit_evidence"):
+                errors.append("missing_reasoning_benefit_review")
+        result["modes"][name] = {"metrics":record.get("metrics",{}),"allowed":not errors,"reasons":errors}
+        if errors:
+            result["reasons"].append("mode_failed:"+name)
+    if not all(common):
+        result["reasons"].append("missing_matched_objectives")
+    result["allowed"] = not result["reasons"]
+    return result
+
+
+def _quality_gate(state, spec):
     if state is None:
         state = load_state()
     spec = spec or load_spec()
