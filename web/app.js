@@ -3721,8 +3721,8 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
 
   // Snapshot effort for the entire generation/retry flow. Auto leaves existing routing unchanged.
   const temporary = Boolean(state.temporaryChat);
-  if (temporary && (uploadedFile?.kind === "image" || state.attachedResources.length)) {
-    status("Use a saved chat for images and linked resources.", true);
+  if (temporary && state.attachedResources.length) {
+    status("Use a saved chat for linked resources.", true);
     return;
   }
   stopPlayback();
@@ -3942,7 +3942,7 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
       if (reqType === "chat") {
         payload.message = message;
         if (uploadedFile?.files) payload.uploaded_files = uploadedFile.files.filter(f => f.kind === "image");
-        else if (uploadedFile && !temporary) payload.uploaded_file = uploadedFile;
+        else if (uploadedFile && (!temporary || uploadedFile.kind === "image")) payload.uploaded_file = uploadedFile;
       } else if (targetMessageId != null) {
         if (retryObj?.source) {
           payload.branch_id = retryObj.source.branch_id || "main";

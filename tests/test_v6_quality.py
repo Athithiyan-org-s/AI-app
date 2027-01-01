@@ -165,3 +165,15 @@ def test_shift_capacity_accounts_for_breaks_and_fixed_duty():
     assert "9:00 to 9:30" in result
     assert shift_capacity(query + " Another 2 leave at 10:45.") is None
     assert shift_capacity(query.replace("9:30","15:00")) is None
+
+def test_sheet_labels_and_total_are_part_of_requested_table():
+    from ai_app.router import classify_request
+    from ai_app.response_quality import adapt_delivery
+    from ai_app.response_integrity import frame_source
+    p="Report revenue for each sheet with a totals row."
+    route=classify_request(p)
+    adapt_delivery(route,p,[],source_turns=[dict(role="user",content=frame_source("Read","## Sheet: West\n## Sheet: East"))])
+    table="| Location | Revenue |\n| --- | --- |\n| West | 2 |\n| East | 3 |"
+    assert "contract:missing_total_row" in contract_errors(table,route.constraints)
+    assert not contract_errors(table+"\n| Total | 5 |",route.constraints)
+    assert "contract:missing_worksheet_name" in contract_errors(table.replace("East","West"),route.constraints)

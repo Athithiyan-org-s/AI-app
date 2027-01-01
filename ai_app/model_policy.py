@@ -220,6 +220,16 @@ def admission(spec,hw,commit,minimum=1024,vision=0,cpu=False):
         return dict(ctx_size=ctx,n_gpu_layers=layers,batch_size=batch,
                     threads=max(2,min(hw.physical_cores or 8,8)),flash_attn=bool(layers),
                     kv_type="q8_0" if layers else "f16")
+    # On runtimes with an explicit CPU projector switch, keep the projector
+    # entirely on the host and reserve GPU space for the decoder and its cache.
+    if spec.role==INSTANT and vision and minimum<=2048 and not cpu:
+        kv = 256
+        layers = min(spec.layers,int(spec.layers*max(0,free-640-kv)/(weights*1.18)))
+        host = weights-int(weights*layers/spec.layers*.8)+vision+kv+512
+        if layers and ram >= host+1280 and commit is not None and commit >= host+1536:
+            return dict(ctx_size=2048,n_gpu_layers=layers,batch_size=64,
+                        threads=max(2,min(hw.physical_cores or 8,8)),flash_attn=True,
+                        kv_type="q8_0",cpu_projector=True)
     # A short, text-only 3B request can fit with a small microbatch.
     # Split KV between the GPU and host layers rather than charging the
     # entire cache to both physical memories; --mmap avoids full weight commit.
