@@ -570,7 +570,8 @@ class DatabaseManager:
             else:
                 rows = conn.execute(
                     text("SELECT message_id, chat_id, content FROM fts_messages WHERE fts_messages MATCH :q LIMIT :lim"),
-                    {"q": safe_q, "lim": limit},
+                    # Quote each literal separately to preserve implicit AND without parsing FTS operators.
+                    {"q": " ".join(f'"{term}"' for term in safe_q.split()), "lim": limit},
                 ).fetchall()
         return [{"message_id": r[0], "chat_id": r[1], "content": r[2]} for r in rows]
 

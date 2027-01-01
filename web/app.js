@@ -7780,6 +7780,24 @@ function highlightText(container, text, query) {
 }
 
 let searchDebounceTimer = null;
+let searchRevision = 0;
+
+function invalidateSearch() {
+  clearTimeout(searchDebounceTimer);
+  searchRevision++;
+  $("search-results")?.replaceChildren();
+  $("search-modal-input")?.removeAttribute("aria-activedescendant");
+}
+
+function selectSearchRow(rows, index) {
+  searchSelectedIndex = index;
+  rows.forEach((row, i) => {
+    row.classList.toggle("is-selected", i === index);
+    row.setAttribute("aria-selected", String(i === index));
+  });
+  $("search-modal-input").setAttribute("aria-activedescendant", rows[index].id);
+  rows[index].scrollIntoView({ block: "nearest" });
+}
 let searchSelectedIndex = 0;
 let searchLastResults = [];
 
@@ -7789,10 +7807,13 @@ async function runSearchModalQuery() {
   const box = $("search-results");
   if (!inp || !box) return;
   const q = inp.value.trim();
+  invalidateSearch();
+  const revision = searchRevision;
   const pid = projSel?.value || "";
   const url = `/api/chats/search?q=${encodeURIComponent(q)}&limit=30` + (pid ? `&project_id=${encodeURIComponent(pid)}` : "");
   try {
     const items = await api(url);
+    if (revision !== searchRevision) return;
     searchLastResults = Array.isArray(items) ? items : [];
     searchSelectedIndex = 0;
     box.replaceChildren();
@@ -7806,6 +7827,7 @@ async function runSearchModalQuery() {
     searchLastResults.forEach((item, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.id = "chat-match-" + idx;
       btn.className = "search-result-item" + (idx === 0 ? " is-selected" : "");
       btn.setAttribute("role", "option");
       const top = document.createElement("div");
@@ -7830,8 +7852,9 @@ async function runSearchModalQuery() {
       });
       box.append(btn);
     });
+    selectSearchRow([...box.children], 0);
   } catch {
-    box.textContent = "Search unavailable.";
+    if (revision === searchRevision) box.textContent = "Search unavailable.";
   }
 }
 
@@ -7855,10 +7878,11 @@ async function openSearchDialog() {
 }
 
 $("search-modal-input")?.addEventListener("input", () => {
-  clearTimeout(searchDebounceTimer);
+  invalidateSearch();
   searchDebounceTimer = setTimeout(runSearchModalQuery, 140);
 });
 $("search-project-filter")?.addEventListener("change", runSearchModalQuery);
+$("search-dialog")?.addEventListener("close", invalidateSearch);
 $("search-dialog")?.addEventListener("click", e => {
   if (e.target === $("search-dialog")) $("search-dialog").close();
 });
@@ -7871,17 +7895,12 @@ $("search-dialog")?.addEventListener("keydown", e => {
   const box = $("search-results");
   const rows = box ? [...box.querySelectorAll(".search-result-item")] : [];
   if (!rows.length) return;
-  if (e.key === "ArrowDown") {
+  if (document.activeElement !== $("search-modal-input")) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
-    searchSelectedIndex = (searchSelectedIndex + 1) % rows.length;
-    rows.forEach((r, i) => r.classList.toggle("is-selected", i === searchSelectedIndex));
-    rows[searchSelectedIndex]?.scrollIntoView({ block: "nearest" });
-  } else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    searchSelectedIndex = (searchSelectedIndex - 1 + rows.length) % rows.length;
-    rows.forEach((r, i) => r.classList.toggle("is-selected", i === searchSelectedIndex));
-    rows[searchSelectedIndex]?.scrollIntoView({ block: "nearest" });
-  } else if (e.key === "Enter" && document.activeElement === $("search-modal-input")) {
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    selectSearchRow(rows, (searchSelectedIndex + step + rows.length) % rows.length);
+  } else if (e.key === "Enter") {
     e.preventDefault();
     rows[searchSelectedIndex]?.click();
   }
