@@ -758,10 +758,48 @@ def consolidate_python_blocks(text):
             + "\n" + fence + text[blocks[-1].end():])
 
 
+def _fit_python_examples(text, requested):
+    """Keep implementation checks intact. Only trim trailing literal call examples."""
+    match = _CODE_BLOCK_RE.fullmatch(text)
+    if not match or match[1].lower() not in ("python", "py", ""):
+        return text
+    body = match[2]
+    try:
+        tree = ast.parse(body)
+        examples = [node for node in tree.body if isinstance(node, ast.Assert)]
+        if len(examples) <= requested or len(examples) != sum(isinstance(n, ast.Assert) for n in ast.walk(tree)):
+            return text
+        if tree.body[-len(examples):] != examples:
+            return text
+        names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        lines = body.splitlines(keepends=True)
+        for node in examples:
+            check = node.test
+            if (node.lineno != node.end_lineno or node.col_offset or node.msg
+                    or len(lines[node.lineno-1].rstrip().encode()) != node.end_col_offset
+                    or not isinstance(check, ast.Compare) or len(check.ops) != 1
+                    or not isinstance(check.ops[0], ast.Eq)):
+                return text
+            call = check.left
+            if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                    or call.func.id not in names or call.keywords):
+                return text
+            for value in [*call.args, check.comparators[0]]:
+                ast.literal_eval(value)
+        start = examples[requested].lineno - 1
+        if len(lines) - start != len(examples) - requested:
+            return text
+        return text[:match.start(2)] + "".join(lines[:start]) + text[match.end(2):]
+    except (SyntaxError, TypeError, ValueError, RecursionError):
+        return text
+
+
 def refine_prose(text,c):
     """Keep negative design constraints and apply meaning-preserving copy edits."""
     if c.get("single_python_block") and not c.get("only_json"):
         text = consolidate_python_blocks(text)
+        if c.get("exact_assert_count") and c.get("assert_count"):
+            text = _fit_python_examples(text, c["assert_count"])
     if c.get("aggregate_examples") and not c.get("only_json"):
         text = _CODE_BLOCK_RE.sub(_verified_aggregate_examples, text)
     if c.get("only_json") or c.get("only_code") or not text.strip() or chr(96)*3 in text:

@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from ai_app.math_engine import response_contains_math_result
+
 DEFAULT_EVAL = ROOT / "data" / "eval" / "eval_500.jsonl"
 _PY_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 
@@ -83,9 +88,8 @@ def score_response(scenario: dict[str, Any], reply: str) -> dict[str, Any]:
         if not any(k in low for k in chk["any_keyword"]):
             res["passed"] = False
 
-    if chk.get("exact_number"):
-        nums = re.findall(r"-?\d+", stripped)
-        res["math_ok"] = chk["exact_number"] in nums
+    if chk.get("exact_number") is not None:
+        res["math_ok"] = response_contains_math_result(stripped, str(chk["exact_number"]))
         if not res["math_ok"]:
             res["passed"] = False
 
