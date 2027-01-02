@@ -408,6 +408,7 @@ class LlamaCppEngine:
         tool_choice: str = "auto",
         request_id: str = "",
         stall_timeout_s: float = 25.0,
+        reasoning_budget_tokens: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream OpenAI-compatible chat completions with watchdog and real socket cancellation."""
         if not self.is_running():
@@ -465,6 +466,8 @@ class LlamaCppEngine:
             "stream": True,
             "cache_prompt": True,
         }
+        if reasoning_budget_tokens is not None:
+            payload["reasoning_budget_tokens"] = reasoning_budget_tokens
         if stop:
             payload["stop"] = stop
         if tools:

@@ -1,0 +1,76 @@
+"""Startup recovery must claim only fresh, matching, resumable checkpoints."""
+import json
+
+
+def test_restart_claims_independent_text_answers_once(tmp_path, monkeypatch):
+    from ai_app import api
+    from ai_app.database import Chat, DatabaseManager, Message
+
+    database = DatabaseManager(tmp_path / "restart.sqlite", database_url="sqlite://")
+    monkeypatch.setattr(api, "db", database)
+    with database.session() as session:
+        for key in ("first", "second", "stopped", "mismatch", "old", "missing"):
+            session.add(Chat(id=key))
+            session.flush()
+            parent = Message(chat_id=key, role="user", content="Design a SaaS deployment plan.")
+            session.add(parent)
+            session.flush()
+            meta = {"request_id": "other" if key == "mismatch" else key}
+            if key != "missing":
+                meta["restart_text"] = {"effort": "high"}
+            row = Message(chat_id=key, role="assistant", parent_id=parent.id,
+                          content="Monitoring and log aggregation (ELK", generation_id=key,
+                          generation_status="generating", metadata_json=json.dumps(meta))
+            if key == "stopped":
+                row.finish_reason = "cancel_requested"
+            if key == "old":
+                row.updated_at = "2020-01-01T00:00:00+00:00"
+            session.add(row)
+
+    claims = api._claim_restart()
+    assert {req.chat_id for req in claims} == {"first", "second"}
+    assert not api._claim_restart()
+    with database.session() as session:
+        for req in claims:
+            row = session.get(Message, req.message_id)
+            assert row.generation_id == req.source_generation_id == req.chat_id
+            assert row.content.endswith("(ELK")
+            assert req.thinking_effort == "high"
+        assert session.query(Message).filter_by(generation_id="stopped").one().generation_status == "cancelled"
+
+    seen = []
+
+    def acquire(execution, preferred=None):
+        execution.role = "ministral-instruct"
+        return execution.role
+
+    def generate(messages, **options):
+        seen.append(messages)
+        yield {"type": "delta", "text": " stack)."}
+        yield {"type": "stats", "stats": {"finish_reason": "length"}}
+        if len(seen) > 1:
+            raise AssertionError("unexpected retry")
+
+    def stream(messages, **options):
+        if not seen:
+            yield from generate(messages, **options)
+            return
+        seen.append(messages)
+        yield {"type": "delta", "text": "Section 6 covers testing. Section 7 covers deployment."}
+        yield {"type": "stats", "stats": {"finish_reason": "stop"}}
+
+    monkeypatch.setattr(api.policy.Execution, "acquire", acquire)
+    monkeypatch.setattr(api.engine, "stream_chat", stream)
+    monkeypatch.setattr(api.engine.telemetry, "context_length", 4096)
+    monkeypatch.setattr(api.engine.telemetry, "active_model", "ministral-instruct")
+    req = claims[0]
+    api._resume_restart(req)
+    assert len(seen) == 2
+    assert [m["role"] for m in seen[0]] == ["system", "user", "assistant", "user"]
+    assert "Design a SaaS deployment plan." in seen[0][1]["content"]
+    with database.session() as session:
+        row = session.get(Message, req.message_id)
+        assert row.generation_status == "completed"
+        assert row.generation_id == req.source_generation_id
+        assert row.content.count("Monitoring") == 1
+        assert "(ELK stack)." in row.content and "Section 7" in row.content

@@ -478,9 +478,9 @@ def _recent_resources():
 
 
 def _claim_restart():
-    """Consume a single recent text checkpoint before accepting requests."""
+    """Claim recent text checkpoints once, under row locks."""
     from datetime import datetime
-    candidate = None
+    candidates = []
     with db.session() as sess:
         stale = sess.query(Message).filter(Message.generation_status.in_(
             ["preparing", "generating", "queued", "streaming"])).with_for_update().all()
@@ -492,8 +492,8 @@ def _claim_restart():
             m.generation_status = "interrupted" if (m.content or "").strip() else "failed"
             m.finish_reason = "server_restart"
             stamp, m.updated_at = m.updated_at, utc_now()
-            if (len(stale) != 1 or status != "generating" or m.role != "assistant"
-                    or not m.generation_id or not m.parent_id or len(m.content.strip()) < 24):
+            if (status not in ("generating", "streaming") or m.role != "assistant"
+                    or not m.generation_id or not m.parent_id or not (m.content or "").strip()):
                 continue
             try:
                 meta = json.loads(m.metadata_json or "{}")
@@ -513,9 +513,10 @@ def _claim_restart():
                     version_index=m.selected_version or 0, use_web_search=False, use_memory=False,
                     thinking_effort=opts.get("effort"), language=opts.get("language"),
                     response_length=opts.get("length"), skip_thinking=bool(opts.get("skip")))
+                candidates.append(candidate)
             except (ValueError, TypeError, IndexError, AttributeError, HTTPException):
                 continue
-    return candidate
+    return candidates
 
 
 def _resume_restart(req):
@@ -538,9 +539,9 @@ def _on_startup() -> None:
         logging.warning("Generation recovery unavailable (%s)",type(exc).__name__)
 
     def _bg_init() -> None:
-        if restart is not None:
+        for checkpoint in restart or ():
             try:
-                _resume_restart(restart)
+                _resume_restart(checkpoint)
             except Exception as exc:
                 logging.warning("Checkpoint preserved (%s)", type(exc).__name__)
         _recent_resources()
@@ -1581,6 +1582,19 @@ def continue_stream(req: RetryReq):
     return _continue_selected(req)
 
 
+def _resume_instruction(tail: str, *, open_block: bool) -> str:
+    line = tail.rsplit("\n", 1)[-1].strip()
+    if open_block:
+        start = "Resume inside the existing block. Do not reopen its fence."
+    elif 16 <= len(line) <= 120 and not line.endswith((".", "!", "?", ":")):
+        # A verbatim anchor lets the prefix filter verify and consume the overlap.
+        start = ("Begin by copying the unfinished final line exactly, then complete it "
+                 "on that same line. Final line (quoted data): " + json.dumps(line, ensure_ascii=False))
+    else:
+        start = "Start directly after the final character of the excerpt."
+    return start + " Finish all remaining requirements in order. Preserve formatting. No introduction."
+
+
 def _continue_selected(req, restart=False):
     _check_saved_effort(req)
     with db.session() as sess:
@@ -1599,7 +1613,9 @@ def _continue_selected(req, restart=False):
                 break
         if not context_msgs or context_msgs[-1].role != "user" or target_msg.parent_id not in (None, context_msgs[-1].id):
             raise HTTPException(409, "The original user turn is no longer selected.")
-        raw_history = isolated_history(context_msgs[-98:]) + [
+        # isolated_history deliberately drops the unpaired original user turn.
+        raw_history = isolated_history(context_msgs[-99:-1]) + [
+            {"role": "user", "content": user_prompt},
             {"role": "assistant", "content": partial},
             {"role": "user", "content": "Continue directly from where you stopped to finish cleanly. Do not repeat earlier text."},
         ]
@@ -2073,6 +2089,7 @@ def _build_generation_response(
         required_input=max((len(t.body)+len(t.context) for t in section_plan[1]),default=0) if section_plan else len(prompt)
         minimum=max(1024,min(8192,required_input//3+1024))
         execution=policy.Execution(hf_manager,engine,optimizer,req_id,primary,routing_reason,minimum)
+        execution.effort = effective_effort
         timing.update(route_reason=routing_reason,preferred=primary)
         if not supplied_spec and not section_plan and (not engine.is_running() or engine._resident_role!=primary):
             yield emit({"type":"status","phase":"loading"})
@@ -2318,7 +2335,7 @@ def _build_generation_response(
         attached_res = getattr(req, "attached_resources", []) or []
         if attached_res:
             connector_context = connector_registry.build_attached_context(attached_res)
-        auto_provs = [] if source_data or is_simple_social or getattr(req, "temporary", False) else connector_registry.select_connectors_for_prompt(prompt, attached_res)
+        auto_provs = [] if mode == "continue" or source_data or is_simple_social or getattr(req, "temporary", False) else connector_registry.select_connectors_for_prompt(prompt, attached_res)
         if auto_provs:
             conn_notes = [
                 f"{p}: {'connected' if connector_registry.get(p) and connector_registry.get(p).is_connected() else 'not connected'}"
@@ -2740,12 +2757,15 @@ def _build_generation_response(
                 effective_project_id, references, prior_topic, getattr(req, "custom_instructions", None),
                 getattr(req, "attached_resources", None), getattr(req, "uploaded_files", None), getattr(req, "uploaded_file", None)))
                 and media_action == "text" and not initial_artifact and not route.needs_internet
-                and re.match(r"(?i)^(explain|why|what is|how does)\s", prompt.strip())):
-            restart_meta["restart_text"] = {"effort": getattr(req, "thinking_effort", None),
+                and not getattr(req, "selected_plugins", None)
+                and not getattr(req, "selected_skills", None)):
+            restart_meta["restart_text"] = {"effort": effective_effort,
                                             "language": getattr(req, "language", None),
                                             "length": getattr(req, "response_length", None),
                                             "skip": getattr(req, "skip_thinking", False)}
-        inference_history = list(raw_history)
+        # Pack the original request first. A synthetic continuation turn would
+        # otherwise displace it when the answer fills the available window.
+        inference_history = list(raw_history[:-2] if continue_base else raw_history)
         if prior_topic and not source_data and not image_paths:
             inference_history = [{"role": "user", "content":
                 "Unanswered topic (reference only): " + json.dumps(prior_topic, ensure_ascii=False)
@@ -2800,6 +2820,10 @@ def _build_generation_response(
         if requested_words and not json_only and not route.constraints.get("only_code"):
             scale=8 if route.constraints.get("target_language")=="Tamil" else 3
             response_budget=max(128,min(max_ctx//2,requested_words*scale+96))
+        if not requested_words and not route.constraints.get("concise") and (
+                task_plan.is_multipart or route.constraints.get("deliverable")
+                or "code_generation" in route.intents or route.constraints.get("require_table")):
+            response_budget = max(response_budget, min(max_ctx // 3, 2048))
         response_budget = min(response_budget, route.constraints.get("effort_cap", response_budget))
         if reasoning and not requested_words and not json_only:
             response_budget = max(response_budget, min(route.constraints.get("effort_cap", 2560), 2560))
@@ -2823,6 +2847,17 @@ def _build_generation_response(
         if remaining < 64 and not section_plan:
             yield emit({"type": "error", "code": "context_limit", "message": "The latest request exceeds the available context. Shorten it or split the attachment."})
             return
+        if continue_base:
+            tail, remaining = continuation_window(
+                continue_base, remaining, lambda text: count_tokens(text, engine.base_url))
+            if not remaining:
+                yield emit({"type": "error", "code": "context_limit",
+                            "message": "There is too little context to resume this response."})
+                return
+            packed_messages.extend([
+                {"role": "assistant", "content": tail},
+                {"role": "user", "content": _resume_instruction(tail, open_block=has_unclosed_code_fence(continue_base))},
+            ])
         response_budget = min(response_budget, remaining)
         context_prep_ms = max(0, elapsed(ctx_t0) - timing["retrieval_ms"])
         timing["context_ms"] = context_prep_ms
@@ -3031,25 +3066,21 @@ def _build_generation_response(
                         cont_steps >= limit
                         or len(full) >= 28000
                         or has_repeated_paragraphs(full)
-                        or not (last_stats.get("finish_reason") == "length" or has_unclosed_code_fence(full))
+                        or not (last_stats.get("finish_reason") == "length" or has_unclosed_code_fence(continue_base + full))
                     ):
                         break
                     tail, continuation_room = continuation_window(
                         full, remaining, lambda text: count_tokens(text, engine.base_url)
                     )
+                    if not continuation_room and not stream_error:
+                        last_stats.update(finish_reason="length", termination_reason="context_limit")
                     if not continuation_room or engine.cancelled(req_id):
                         break
                     if not stream_error:
                         cont_steps += 1
                     stream_error = False
                     failure_event = None
-                    instruction = (
-                        "Continue immediately after the last character of the answer excerpt. "
-                        "Finish the current section and any remaining requested sections in order. "
-                        "Do not repeat text or add an introduction."
-                    )
-                    if has_unclosed_code_fence(full):
-                        instruction += " Resume inside the open code block, completing any partial line. Do not reopen the fence."
+                    instruction = _resume_instruction(tail, open_block=has_unclosed_code_fence(continue_base + full))
                     if cont_steps >= limit:
                         instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
                     elif cont_steps >= 2:
@@ -3059,9 +3090,10 @@ def _build_generation_response(
                         {"role": "user", "content": instruction},
                     ]
                     # Automatic continuation runs silently in the backend without exposing a status banner.
+                    generation_state.publish(req_id, {"type": "status", "phase": "recovering"})
                     yield emit({"type": "heartbeat"})
                     cont_filter = StreamingThinkFilter()
-                    overlap = ContinuationPrefix(full)
+                    overlap = ContinuationPrefix(continue_base + full)
                     before_step = dict(last_stats)
                     cont_parts: list[str] = []
                     published_cont = 0
@@ -3106,7 +3138,7 @@ def _build_generation_response(
                     tail_c = overlap.feed(cont_filter.flush(), final=True)
                     if guard:
                         tail_c = guard.feed(tail_c, final=True)
-                    if tail_c and not user_cancelled and not stream_error:
+                    if tail_c and not user_cancelled:
                         cont_parts.append(tail_c)
                     candidate_seg = "".join(cont_parts)
                     seg_ok, seg_reason = validate_continuation_segment(full, candidate_seg)
@@ -3116,6 +3148,8 @@ def _build_generation_response(
                             stream_error = True
                             failure_event = {"type": "error", "code": "stream_interrupted"}
                         last_stats = before_step
+                        if not user_cancelled and not stream_error:
+                            last_stats.update(finish_reason="length", termination_reason=seg_reason)
                         full = "".join(parts)
                         break
                     repaired_prefix = resumed_code_prefix(full, candidate_seg)

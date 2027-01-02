@@ -305,6 +305,7 @@ class Execution:
         self.recovery = Recovery(engine, request_id, self.deadline)
         self.role=None
         self.runtime_profile = {}
+        self.effort = "auto"
         self.attempt=0
         self.load_ms=0
         self.corrections=bounded("CORRECTION_ATTEMPTS",2,4)
@@ -396,6 +397,12 @@ class Execution:
                 self.runtime_profile = dict(output_budget=opts["max_tokens"], context_limit=ctx,
                                             reasoning_allocation="shared", temperature=opts.get("temperature"),
                                             reasoning_observed=False)
+                if self.role in (REASON, DEEP):
+                    # Reserve at least half the actual post-packing capacity for visible output.
+                    share = {"low": 20, "medium": 30, "high": 40, "extra_high": 50}.get(self.effort, 30)
+                    budget = min(max(0, opts["max_tokens"] - 128), opts["max_tokens"] * share // 100)
+                    opts["reasoning_budget_tokens"] = budget
+                    self.runtime_profile["reasoning_budget_tokens"] = budget
                 record(self.role,"inference")
                 try:
                     for event in self.engine.stream_chat(messages,**opts):
