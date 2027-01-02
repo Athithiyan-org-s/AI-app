@@ -706,7 +706,7 @@ def configure_effort(route: TaskRoute, requested: str, prompt: str, history: lis
         cap = min(cap, dict(instant=128, low=192, medium=256, high=384, extra_high=512)[level])
     elif (route.constraints.get("concise") and len(prompt) < 180 and not history
           and not route.needs_math and not route.constraints.get("deliverable")
-          and set(route.intents) <= {"general_conversation", "general_knowledge"}):
+          and route.category == "general_knowledge" and set(route.intents) == {"question_answering"}):
         cap = min(cap, dict(instant=384, low=512, medium=768, high=1024, extra_high=1280)[level])
     route.constraints.update(effort_cap=cap, continuation_limit=continuations, review=review)
     if level == "instant":

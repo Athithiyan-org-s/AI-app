@@ -668,3 +668,15 @@ def test_codex_prompt_streams_before_completion(client):
     assert types.count("delta") >= 2
     assert "".join(e["text"] for e in events if e["type"] == "delta").startswith(draft)
     assert next(i for i,e in enumerate(events) if e.get("phase") == "generating") < types.index("delta")
+
+
+@pytest.mark.parametrize("text", ["Hello", "Briefly explain rain."])
+def test_short_requests_preserve_effort_with_bounded_budget(text):
+    from ai_app.router import configure_effort, classify_request
+    caps = []
+    for level in ("instant", "medium", "high", "extra_high"):
+        route = classify_request(text)
+        assert configure_effort(route, level, text, [], reasoning_available=True, context_limit=8192) == level
+        caps.append(route.constraints["effort_cap"])
+    assert caps == sorted(set(caps))
+    assert caps[-1] <= 1280
