@@ -44,20 +44,14 @@ def test_restart_claims_independent_text_answers_once(tmp_path, monkeypatch):
         execution.role = "ministral-instruct"
         return execution.role
 
-    def generate(messages, **options):
-        seen.append(messages)
-        yield {"type": "delta", "text": " stack)."}
-        yield {"type": "stats", "stats": {"finish_reason": "length"}}
-        if len(seen) > 1:
-            raise AssertionError("unexpected retry")
-
     def stream(messages, **options):
-        if not seen:
-            yield from generate(messages, **options)
-            return
         seen.append(messages)
-        yield {"type": "delta", "text": "Section 6 covers testing. Section 7 covers deployment."}
-        yield {"type": "stats", "stats": {"finish_reason": "stop"}}
+        if len(seen) == 1:
+            yield {"type": "delta", "text": " stack)."}
+            yield {"type": "stats", "stats": {"finish_reason": "length"}}
+        else:
+            yield {"type": "delta", "text": " Section 6 covers testing. Section 7 covers deployment."}
+            yield {"type": "stats", "stats": {"finish_reason": "stop"}}
 
     monkeypatch.setattr(api.policy.Execution, "acquire", acquire)
     monkeypatch.setattr(api.engine, "stream_chat", stream)
@@ -74,3 +68,23 @@ def test_restart_claims_independent_text_answers_once(tmp_path, monkeypatch):
         assert row.generation_id == req.source_generation_id
         assert row.content.count("Monitoring") == 1
         assert "(ELK stack)." in row.content and "Section 7" in row.content
+
+def test_numbered_resume_and_phase_identity():
+    from ai_app.api import GenerationQueue, _remaining_sections
+
+    prompt = "Write section 3 on monitoring, section 4 on testing and section 5 on deployment."
+    answer = "3. Monitoring\n- Metrics.\n\n**4. Testing**\n- Unit tests."
+    assert _remaining_sections(prompt, answer) == ["5"]
+    assert not _remaining_sections(prompt, answer + "\n5. Deployment")
+    assert not _remaining_sections(prompt, "Unnumbered overview.")
+
+    queue = GenerationQueue()
+    assert queue.begin("one", "a", 1)
+    assert queue.begin("two", "b", 2)
+    queue.publish("one", {"type": "status", "phase": "recovering"})
+    assert queue.status("a")["lifecycle"] == "automatically_recovering"
+    assert queue.status("b")["lifecycle"] == "queued"
+    queue.publish("one", {"type": "delta", "text": "suffix"})
+    assert queue.status("a")["lifecycle"] == "streaming"
+    queue.request_cancel("one")
+    assert queue.status("a")["lifecycle"] == "user_stopped"

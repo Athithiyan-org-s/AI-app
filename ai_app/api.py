@@ -1582,7 +1582,18 @@ def continue_stream(req: RetryReq):
     return _continue_selected(req)
 
 
-def _resume_instruction(tail: str, *, open_block: bool) -> str:
+def _remaining_sections(prompt: str, answer: str) -> list[str]:
+    """Only track explicit numbered sections when the answer uses that numbering."""
+    requested = list(dict.fromkeys(re.findall(r"(?i)\bsection\s+(\d{1,2})\b", prompt)))
+    if len(requested) < 2 or has_unclosed_code_fence(answer):
+        return []
+    headings = set(re.findall(r"(?im)^[ \t]*(?:#{1,6}\s+)?(?:\*\*)?(?:section\s+)?(\d{1,2})[.):]\s+", answer))
+    if requested[0] not in headings:
+        return []
+    return [number for number in requested if number not in headings]
+
+
+def _resume_instruction(tail: str, *, open_block: bool, remaining_sections=()) -> str:
     line = tail.rsplit("\n", 1)[-1].strip()
     if open_block:
         start = "Resume inside the existing block. Do not reopen its fence."
@@ -1592,6 +1603,8 @@ def _resume_instruction(tail: str, *, open_block: bool) -> str:
                  "on that same line. Final line (quoted data): " + json.dumps(line, ensure_ascii=False))
     else:
         start = "Start directly after the final character of the excerpt."
+    if remaining_sections:
+        start += " Then write the remaining numbered sections: " + ", ".join(remaining_sections) + "."
     return start + " Finish all remaining requirements in order. Preserve formatting. No introduction."
 
 
@@ -1764,7 +1777,7 @@ def _build_generation_response(
         if getattr(req, "temporary", False):
             return {"structured_response": enriched_stats.get("structured_response")}
         fin_reason = str(enriched_stats.get("finish_reason") or "")
-        gen_stat = "truncated" if fin_reason == "length" else "completed"
+        gen_stat = "truncated" if enriched_stats.get("truncated") or fin_reason == "length" else "completed"
         if mode == "retry" and target_message_id is not None:
             res_info = _append_message_version(chat_id, target_message_id, content, model_name, enriched_stats, req)
         elif mode == "continue" and target_message_id is not None:
@@ -2856,7 +2869,9 @@ def _build_generation_response(
                 return
             packed_messages.extend([
                 {"role": "assistant", "content": tail},
-                {"role": "user", "content": _resume_instruction(tail, open_block=has_unclosed_code_fence(continue_base))},
+                {"role": "user", "content": _resume_instruction(
+                    tail, open_block=has_unclosed_code_fence(continue_base),
+                    remaining_sections=_remaining_sections(prompt, continue_base))},
             ])
         response_budget = min(response_budget, remaining)
         context_prep_ms = max(0, elapsed(ctx_t0) - timing["retrieval_ms"])
@@ -3047,6 +3062,11 @@ def _build_generation_response(
                     limit = max(limit, 6)
                 cont_steps = 0
                 while not user_cancelled and not engine.cancelled(req_id):
+                    combined = continue_base + full
+                    missing = _remaining_sections(prompt, combined) if (continue_base or cont_steps) else []
+                    open_block = has_unclosed_code_fence(combined)
+                    if not stream_error and (open_block or missing) and last_stats.get("finish_reason") == "stop":
+                        last_stats.update(truncated=True, termination_reason="open_block" if open_block else "missing_sections")
                     if stream_error:
                         if not full.strip() or not recovery.wait(failure_event, len(full)):
                             break
@@ -3066,21 +3086,21 @@ def _build_generation_response(
                         cont_steps >= limit
                         or len(full) >= 28000
                         or has_repeated_paragraphs(full)
-                        or not (last_stats.get("finish_reason") == "length" or has_unclosed_code_fence(continue_base + full))
+                        or not (last_stats.get("finish_reason") == "length" or open_block or missing)
                     ):
                         break
                     tail, continuation_room = continuation_window(
                         full, remaining, lambda text: count_tokens(text, engine.base_url)
                     )
                     if not continuation_room and not stream_error:
-                        last_stats.update(finish_reason="length", termination_reason="context_limit")
+                        last_stats.update(truncated=True, termination_reason="context_limit")
                     if not continuation_room or engine.cancelled(req_id):
                         break
                     if not stream_error:
                         cont_steps += 1
                     stream_error = False
                     failure_event = None
-                    instruction = _resume_instruction(tail, open_block=has_unclosed_code_fence(continue_base + full))
+                    instruction = _resume_instruction(tail, open_block=open_block, remaining_sections=missing)
                     if cont_steps >= limit:
                         instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
                     elif cont_steps >= 2:
@@ -3149,7 +3169,7 @@ def _build_generation_response(
                             failure_event = {"type": "error", "code": "stream_interrupted"}
                         last_stats = before_step
                         if not user_cancelled and not stream_error:
-                            last_stats.update(finish_reason="length", termination_reason=seg_reason)
+                            last_stats.update(truncated=True, termination_reason=seg_reason)
                         full = "".join(parts)
                         break
                     repaired_prefix = resumed_code_prefix(full, candidate_seg)
@@ -3377,7 +3397,7 @@ def _build_generation_response(
                     enriched_stats = {
                         **last_stats,
                         "done_reason": last_stats.get("finish_reason") or "stop",
-                        "truncated": last_stats.get("finish_reason") == "length",
+                        "truncated": bool(last_stats.get("truncated") or last_stats.get("finish_reason") == "length"),
                         "continuation_steps": cont_steps,
                         "context_prep_ms": context_prep_ms,
                         "model_load_ms": timing["model_init_ms"],
@@ -3474,7 +3494,8 @@ def _build_generation_response(
                     except Exception as exc:
                         logging.error("Could not checkpoint %s (%s)",req_id,type(exc).__name__)
         if failure_event:
-            yield emit({"type":"error", "code":"generation_failed", "message":"The response could not be completed."})
+            yield emit({"type":"error", "code": failure_event.get("code") or "generation_failed",
+                        "message":"The response could not be completed."})
 
     detached = threading.Event()
     started = threading.Event()
@@ -3607,6 +3628,15 @@ def _build_generation_response(
                 if terminal["type"] != "done" and engine.cancelled(req_id):
                     terminal = {"type": "cancelled"}
                 terminal["request_id"] = req_id
+                if terminal["type"] == "cancelled":
+                    terminal["lifecycle"] = "user_stopped"
+                elif terminal["type"] == "done":
+                    terminal["lifecycle"] = ("recoverable_failure" if (terminal.get("stats") or {}).get("truncated")
+                                             else "completed")
+                else:
+                    terminal["lifecycle"] = ("recoverable_failure" if terminal.get("code") in {
+                        "stream_interrupted", "stream_idle_timeout", "timeout", "out_of_memory",
+                        "generation_failed", "model_initialization_failed"} else "unrecoverable_failure")
                 {"done": generation_state.complete, "cancelled": generation_state.cancel,
                  "error": generation_state.fail}[terminal["type"]](req_id)
                 enqueue(terminal)
@@ -3783,7 +3813,7 @@ def _finalize_version(m: Message, meta: dict[str, Any]) -> None:
     elif meta.get("interrupted") or m.finish_reason == "interrupted":
         m.generation_status = "interrupted"
     else:
-        m.generation_status = "truncated" if m.finish_reason == "length" else "completed"
+        m.generation_status = "truncated" if meta.get("truncated") or m.finish_reason == "length" else "completed"
     m.generation_id = meta.get("request_id") or m.generation_id
     m.updated_at = utc_now()
 
@@ -4004,7 +4034,12 @@ class GenerationState:
         with self._lock:
             if conversation_id and self.chat_id and conversation_id != self.chat_id:
                 return {"state": "idle", "request_id": None, "chat_id": None, "other_active_chat_id": self.chat_id}
-            return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id, "target_message_id": self._target if self.request_id else None}
+            lifecycle = {"queued": "queued", "reasoning": "thinking", "streaming": "streaming",
+                         "recovering": "automatically_recovering"}.get(self._phase, self.state)
+            if self.state == "cancelled":
+                lifecycle = "user_stopped"
+            return {"state": self.state, "lifecycle": lifecycle, "request_id": self.request_id,
+                    "chat_id": self.chat_id, "target_message_id": self._target if self.request_id else None}
 
 
 class GenerationQueue:
