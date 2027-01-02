@@ -719,8 +719,40 @@ def _verified_aggregate_examples(match):
 
 def refine_prose(text,c):
     """Keep negative design constraints and apply meaning-preserving copy edits."""
+def consolidate_python_blocks(text):
+    """Join split implementation and example blocks without losing surrounding text."""
+    blocks = list(_CODE_BLOCK_RE.finditer(text))
+    if not blocks or any(m[1].lower() not in ("", "py", "python") for m in blocks):
+        return text
+    if len(blocks) == 1 and not has_unclosed_code_fence(text):
+        return text
+    bodies = [b[2].strip("\n") for b in blocks]
+    if has_unclosed_code_fence(text):
+        return text
+    try:
+        tree = ast.parse("\n\n".join(bodies))
+    except (SyntaxError, ValueError, RecursionError):
+        return text
+    names = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if not tree.body or len(names) != len(set(names)):
+        return text
+    parts = [bodies[0]]
+    for previous, current, body in zip(blocks, blocks[1:], bodies[1:]):
+        aside = text[previous.end():current.start()].strip()
+        if aside:
+            if len(aside) > 120 or "\n" in aside or chr(96)*3 in aside:
+                return text
+            parts.append("# " + aside.strip("*# :"))
+        parts.append(body)
+    fence = chr(96)*3
+    return (text[:blocks[0].start()] + fence + "python\n" + "\n\n".join(parts)
+            + "\n" + fence + text[blocks[-1].end():])
+
+
     if c.get("aggregate_examples") and not c.get("only_json"):
         text = _CODE_BLOCK_RE.sub(_verified_aggregate_examples, text)
+    if c.get("single_python_block") and not c.get("only_json"):
+        text = consolidate_python_blocks(text)
     if c.get("only_json") or c.get("only_code") or not text.strip() or chr(96)*3 in text:
         return text
     missing = [part for part in c.get("visual_exclusions",[]) if part not in text.lower()]
@@ -1130,6 +1162,8 @@ def validate_response_quality(
     )
     if "contract:invalid_python" in issues or "contract:single_python_block" in issues:
         hints.append("Rewrite the complete solution as a single syntactically valid Python block. Check indentation and finish all strings and expressions. Use simple test inputs and exact expected values.")
+    if "contract:missing_python_assertions" in issues:
+        hints.append(f"Include at least {c['assert_count']} actual assert statements in the same Python block. Comments and print calls do not count.")
     if "contract:bullet_count" in issues:
         hints.append(f"Return exactly {c['bullet_count']} top-level Markdown bullets, each starting with '- '.")
     if "contract:unrequested_commitment" in issues:

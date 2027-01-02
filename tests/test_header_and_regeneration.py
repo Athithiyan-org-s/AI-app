@@ -705,3 +705,25 @@ def test_automatic_continuation_emits_validated_paragraphs_once(client):
     assert events[-1]["type"] == "done"
     assert len(chunks) >= 3
     assert "".join(chunks).strip() == (first + middle + last).strip()
+
+
+def test_repair_after_rejected_short_python_continuation(client):
+    fence = chr(96) * 3
+    start = fence + "python\ndef twice(x):\n    return x *"
+    repaired = start + " 2\nassert twice(6) == 12\n" + fence
+    attempts = iter([(start, "length"), ("There is no previous conversation in our history.", "stop"),
+                     (repaired, "stop")])
+
+    def generate(messages, **options):
+        text, reason = next(attempts)
+        yield from _fake_stream(text, finish_reason=reason)(messages, **options)
+
+    with patch.object(api.engine, "stream_chat", side_effect=generate) as worker:
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
+            "message": "Write a Python function named twice to double a number. Include one executable assert. Return one Python code block.",
+        }))
+    assert events[-1]["type"] == "done", events[-1]
+    assert worker.call_count == 3
+    assert len({event["request_id"] for event in events}) == 1
+    assert "".join(e["text"] for e in events if e["type"] == "delta").strip() == repaired

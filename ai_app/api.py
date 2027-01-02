@@ -3201,7 +3201,18 @@ def _build_generation_response(
                     timing["validation_issues"] = len(q_res["issues"])
                     timing["validation_categories"] = [re.split(r"[^a-z_]",issue.removeprefix("contract:"))[0] for issue in q_res["issues"][:6]]
                     repair_room = 0
-                    if not guard and (defer_display or prompt_draft or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
+                    # A rejected continuation may leave a short, invalid code draft.
+                    # Permit one full repair when it fits, retaining the original if repair fails.
+                    recover_code = bool(
+                        defer_display and cont_steps and not continue_base
+                        and (route.constraints.get("single_python_block") or route.constraints.get("assert_count"))
+                        and len(full) <= response_budget * 3
+                        and any(issue.startswith(("contract:invalid_python", "contract:single_python_block",
+                                                 "contract:missing_python_assertions")) for issue in q_res["issues"])
+                    )
+                    if (not guard and (defer_display or prompt_draft or not full.strip())
+                            and (last_stats.get("finish_reason") != "length" or recover_code)
+                            and not q_res["ok"] and q_res["retryable"]):
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
                     max_corr_passes = 2 if (
                         expected_math_val
@@ -3263,7 +3274,8 @@ def _build_generation_response(
                                         f"Your numerical answer is incorrect. The verified calculation result is {expected_math_val} "
                                         f"({expected_math_exact}). Rewrite the response using {expected_math_val} as the exact final numerical answer."
                                     )
-                            if last_stats.get("finish_reason") != "length" and (quality["ok"] or len(quality["issues"]) <= len(q_res["issues"])):
+                            if last_stats.get("finish_reason") != "length" and (
+                                quality["ok"] or (not recover_code and len(quality["issues"]) <= len(q_res["issues"]))):
                                 full = candidate
                                 q_res = quality
                             else:

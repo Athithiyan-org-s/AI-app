@@ -49,3 +49,29 @@ def test_followup_classification_for_memory_and_revision_prompts() -> None:
         route = classify_request(p, has_history=True)
         assert "follow_up" in route.intents, f"Expected follow_up for {p!r}, got {route.intents}"
         assert route.context_strategy != "topic_change", f"Unexpected topic_change for {p!r}"
+
+
+def test_merge_separate_python_example_and_implementation():
+    from ai_app.response_quality import refine_prose, contract_errors
+    fence = chr(96)*3
+    implementation = f"{fence}python\ndef double(x):\n    return 2*x\n{fence}"
+    examples = f"{fence}python\nassert double(3) == 6\n{fence}"
+    c = {"single_python_block": True, "assert_count": 1}
+    result = refine_prose(implementation + "\n**Test:**\n" + examples, c)
+    assert result.count(fence) == 2 and "assert double(3)" in result
+    assert not contract_errors(result, c)
+    conflicting = implementation + "\n" + implementation.replace("2*x", "x+x")
+    assert refine_prose(conflicting, c) == conflicting
+
+
+def test_short_arithmetic_needs_no_symbolic_subprocess(monkeypatch):
+    from ai_app.math_engine import evaluate_math
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Arithmetic should not need another interpreter")
+
+    monkeypatch.setattr("ai_app.math_engine.subprocess.Popen", unexpected)
+    assert evaluate_math("Calculate (147 * 23) - 89. Return only the number.")["result"] == "3292"
+    assert evaluate_math("0.1 + 0.2")["result"] == "0.3"
+    assert evaluate_math("2 / 8")["result"] == "0.25"
+    assert not evaluate_math("2 * 8", cancelled=lambda: True)["ok"]

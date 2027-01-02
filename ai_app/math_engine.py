@@ -288,6 +288,20 @@ def evaluate_math(expression_or_code: str, timeout: int = 10, *, cancelled=None)
     if not code and not eq_str:
         return {"ok": False, "error": "Empty expression."}
 
+    # Avoid starting a symbolic interpreter for exact arithmetic. The existing
+    # bounded evaluator cross-checks the fraction against a decimal calculation.
+    if __package__ and not eq_str and re.fullmatch(r"[\d.()+*/ \t-]+", code):
+        from .calculations import arithmetic, display
+        if cancelled and cancelled():
+            return {"ok": False, "error": "Cancelled"}
+        try:
+            value = arithmetic(code)
+            result = display(value).replace(",", "")
+            if "/" not in result and len(result) <= 128:
+                return {"ok": True, "result": result, "exact": str(value), "kind": "arithmetic"}
+        except (ArithmeticError, SyntaxError, ValueError):
+            pass
+
     try:
         with subprocess.Popen([sys.executable, "-I", __file__], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,
