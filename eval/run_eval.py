@@ -19,6 +19,12 @@ DEFAULT_EVAL = ROOT / "data" / "eval" / "eval_500.jsonl"
 _PY_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 
 
+if __package__:
+    from .scoped_http import authorize_evaluation
+else:
+    from scoped_http import authorize_evaluation
+
+
 def _post_json(base_url: str, path: str, payload: dict[str, Any]) -> str:
     req = urllib.request.Request(
         base_url.rstrip("/") + path,
@@ -26,6 +32,7 @@ def _post_json(base_url: str, path: str, payload: dict[str, Any]) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    authorize_evaluation(req)
     with urllib.request.urlopen(req, timeout=90) as resp:
         return resp.read().decode("utf-8", errors="replace")
 

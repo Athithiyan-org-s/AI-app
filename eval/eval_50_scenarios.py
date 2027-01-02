@@ -480,10 +480,17 @@ def build_scenarios() -> list[dict[str, Any]]:
     ]
 
 
+if __package__:
+    from .scoped_http import authorize_evaluation
+else:
+    from scoped_http import authorize_evaluation
+
+
 def _post_json(base_url: str, path: str, payload: dict[str, Any] | None = None, method: str = "POST") -> tuple[int, str]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(base_url.rstrip("/") + path, data=data, headers=headers, method=method)
+    authorize_evaluation(req)
     with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.status, resp.read().decode("utf-8", errors="replace")
 

@@ -381,31 +381,7 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS ix_messages_chat_id_id ON messages(chat_id, id)"
             ))
 
-            # One-time, conservative reclassification of clearly internal benchmark runs.
-            marker = conn.execute(
-                text("SELECT value_json FROM settings WHERE key = 'migration_benchmark_classification_v1'")
-            ).fetchone()
-            if marker is None:
-                backup_dir = self.db_path.parent / "backups"
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    import shutil
-                    backup_path = backup_dir / (self.db_path.stem + ".classification_backup.sqlite3")
-                    if not backup_path.exists():
-                        shutil.copy2(self.db_path, backup_path)
-                except OSError:
-                    pass
-                conn.execute(text(
-                    "UPDATE chats SET classification = 'benchmark' "
-                    "WHERE classification = 'user' AND ("
-                    "  title LIKE 'bench-%' OR title LIKE 'E300 %' OR title LIKE 'E300-%' "
-                    "  OR title LIKE 'Live E2E%' OR title LIKE 'E2E %' OR title LIKE 'TF-%'"
-                    ")"
-                ))
-                conn.execute(text(
-                    "INSERT INTO settings(key, value_json, updated_at) VALUES ('migration_benchmark_classification_v1', 'true', :ts)"
-                ), {"ts": utc_now()})
-
+            # Only an explicit provenance migration may reclassify existing records.
             msg_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(messages)")).fetchall()}
             if "parent_id" not in msg_cols:
                 conn.execute(text("ALTER TABLE messages ADD COLUMN parent_id INTEGER"))

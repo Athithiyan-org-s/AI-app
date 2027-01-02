@@ -320,11 +320,19 @@ def _vram_used_mb() -> int:
         return 0
 
 
+if __package__:
+    from .scoped_http import authorize_evaluation
+else:
+    from scoped_http import authorize_evaluation
+
+
 def _http_json(url: str, payload: dict[str, Any]) -> str:
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST",
     )
+    if payload.get("include_internal") or payload.get("classification"):
+        authorize_evaluation(req)
     with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
@@ -357,37 +365,29 @@ def run_mode(mode: str, cases: list[dict[str, Any]], api_url: str, llama_url: st
                     if timings.get("predicted_per_second"):
                         gen_tps = float(timings["predicted_per_second"])
             else:
-                # Improved ThinkFrame AI /api/chat (persisted per-case for multi-turn, then deleted)
+                # Preserve classified runs for evaluation review.
                 chat_id = None
-                try:
-                    for turn in c["turns"]:
-                        if chat_id is None:
-                            created = json.loads(_http_json(f"{api_url}/api/chats", {"title": c["id"], "classification": "evaluation"}))
-                            chat_id = created.get("id", "bench")
-                        raw = _http_json(f"{api_url}/api/chat", {
-                            "chat_id": chat_id, "message": turn, "use_web_search": False, "use_memory": False, "include_internal": True,
-                        })
-                        chunks = []
-                        for line in raw.splitlines():
-                            if not line.strip():
-                                continue
-                            ev = json.loads(line)
-                            if ev.get("type") == "reset":
-                                chunks.clear()
-                            elif ev.get("type") == "delta":
-                                chunks.append(ev.get("text", ""))
-                            elif ev.get("type") == "done":
-                                st = ev.get("stats") or {}
-                                if st.get("gen_tps"):
-                                    gen_tps = float(st["gen_tps"])
-                        reply = "".join(chunks)
-                finally:
-                    if chat_id:
-                        try:
-                            del_req = urllib.request.Request(f"{api_url}/api/chats/{chat_id}", method="DELETE")
-                            urllib.request.urlopen(del_req, timeout=10).close()
-                        except Exception:
-                            pass
+                for turn in c["turns"]:
+                    if chat_id is None:
+                        created = json.loads(_http_json(f"{api_url}/api/chats", {"title": c["id"], "classification": "evaluation"}))
+                        chat_id = created["id"]
+                    raw = _http_json(f"{api_url}/api/chat", {
+                        "chat_id": chat_id, "message": turn, "use_web_search": False, "use_memory": False, "include_internal": True,
+                    })
+                    chunks = []
+                    for line in raw.splitlines():
+                        if not line.strip():
+                            continue
+                        ev = json.loads(line)
+                        if ev.get("type") == "reset":
+                            chunks.clear()
+                        elif ev.get("type") == "delta":
+                            chunks.append(ev.get("text", ""))
+                        elif ev.get("type") == "done":
+                            st = ev.get("stats") or {}
+                            if st.get("gen_tps"):
+                                gen_tps = float(st["gen_tps"])
+                    reply = "".join(chunks)
         except Exception as exc:
             err_msg = f"request_error:{type(exc).__name__}"
 

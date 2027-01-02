@@ -240,7 +240,10 @@ plugins_mgr = PluginsManager(db, connector_registry.creds)
 workflow_engine = CrossAppWorkflowEngine(connector_registry, dev_agent)
 voice_engine = LocalVoiceEngine(CONFIG)
 
+from .evaluation_scope import EvaluationScope, require_evaluator
+
 app = FastAPI(title="ThinkFrame AI V3", version="3.0.0")
+app.add_middleware(EvaluationScope)
 
 app.add_middleware(
     CORSMiddleware,
@@ -677,6 +680,8 @@ def list_chats(
     classification: str | None = None,
     archived_only: bool = False,
 ) -> dict[str, Any]:
+    if include_internal:
+        require_evaluator()
     from sqlalchemy import func
 
     with db.session(read_only=True) as sess:
@@ -752,6 +757,8 @@ def list_chats(
 
 @app.get("/api/chats/search")
 def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, include_internal: bool = False) -> list[dict[str, Any]]:
+    if include_internal:
+        require_evaluator()
     q_clean = q.strip()
     limit = max(1, min(limit, 100))
     results: dict[str, dict[str, Any]] = {}
@@ -823,6 +830,10 @@ def create_chat(req: ChatCreateReq | None = None) -> dict[str, Any]:
     title = (req.title if req else "New chat")[:200]
     pid = req.project_id if req else None
     cls = (req.classification if req and getattr(req, "classification", None) in ("user", "evaluation", "benchmark", "internal") else "user")
+    if cls != "user":
+        require_evaluator()
+        if pid:
+            raise HTTPException(422, "Evaluation chats cannot join personal projects.")
     t_state = "manual" if cls != "user" else ("open" if title == "New chat" else "manual")
     with db.session() as sess:
         sess.add(Chat(id=cid, title=title, title_state=t_state, project_id=pid, classification=cls, created_at=now, updated_at=now))
@@ -972,6 +983,8 @@ def _serialize_message(m: Message) -> dict[str, Any]:
 
 def _get_chat_or_404(sess, chat_id: str, require_user_classification: bool = True) -> Chat:
     """Get a chat by ID, optionally filtering out benchmark/internal conversations."""
+    if not require_user_classification:
+        require_evaluator()
     c = sess.get(Chat, chat_id)
     if not c:
         raise HTTPException(status_code=404, detail="Chat not found")

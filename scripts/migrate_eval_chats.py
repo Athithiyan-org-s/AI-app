@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ def load_eval_provenance() -> dict[str, set[str]]:
     return provenance
 
 
-def migrate_confirmed_eval_chats(*, dry_run: bool = False) -> dict[str, Any]:
+def migrate_confirmed_eval_chats(*, dry_run: bool = True) -> dict[str, Any]:
     provenance = load_eval_provenance()
     db = DatabaseManager(CONFIG.db_path)
     confirmed: list[dict[str, str]] = []
@@ -63,18 +64,24 @@ def migrate_confirmed_eval_chats(*, dry_run: bool = False) -> dict[str, Any]:
             else:
                 skipped.append({"id": c.id, "title": c.title, "reason": "unconfirmed_provenance"})
 
-    backup_path = ""
-    if confirmed and not dry_run:
-        backup_dir = DATA_DIR / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bp = backup_dir / f"eval_classification_migration_{ts}.json"
-        bp.write_text(json.dumps({"migrated": confirmed, "skipped": skipped}, indent=2), encoding="utf-8")
-        backup_path = str(bp)
+        backup_path = ""
+        if confirmed and not dry_run:
+            backup_dir = DATA_DIR / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            bp = backup_dir / f"eval_classification_migration_{ts}.json"
+            with bp.open("x", encoding="utf-8") as backup:
+                json.dump({"migrated": confirmed, "skipped": skipped}, backup, indent=2)
+                backup.flush()
+                os.fsync(backup.fileno())
+            backup_path = str(bp)
 
     return {"confirmed_count": len(confirmed), "skipped_count": len(skipped), "backup_path": backup_path}
 
 
 if __name__ == "__main__":
-    res = migrate_confirmed_eval_chats(dry_run=False)
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true")
+    res = migrate_confirmed_eval_chats(dry_run=not parser.parse_args().apply)
     print(json.dumps(res, indent=2))
