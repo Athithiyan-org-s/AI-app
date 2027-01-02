@@ -255,12 +255,19 @@ def build_system_prompt(
         if c.get("deliverable") in ("email", "e-mail", "letter") and re.search(r"(?i)\b(short|brief|concise)\b", prompt):
             task_notes.append("Keep the message brief. Use a greeting, one short paragraph and a sign-off. Do not add attachments, proposals, promises or commentary unless requested.")
         if not c.get("plain_output") and not (c.get("only_code") or c.get("only_json")):
-            task_notes.append("Put the standalone draft inside one Markdown fence labelled writing. Keep any separately requested explanation outside. Never include interface labels, editor controls or export options in the draft.")
+            task_notes.append("Open the standalone draft with ```writing on its own line (NOT ```markdown followed by 'writing') and close it with ```. Keep any brief 1-2 sentence introduction outside the ```writing block. Never include interface labels, editor controls or export options in the draft.")
         if "prompt_generation" in intent_list:
+            rev_note = ""
+            if c.get("prompt_revision") == "shorten":
+                rev_note = " Shorten the previous prompt cleanly while preserving EVERY requirement, constraint, and acceptance criterion."
+            elif c.get("prompt_revision") == "combine":
+                rev_note = " Consolidate ALL previously discussed requirements and constraints into ONE unified, non-redundant prompt."
+            elif c.get("prompt_revision") == "codex_goal":
+                rev_note = " Format the prompt as a clear, actionable Codex goal with Objective, Scope & Constraints, Implementation Requirements, and Acceptance Criteria."
             task_notes.append(
-                "Write the actual reusable prompt addressed to its recipient (such as an AI coding agent) inside ONE clean Markdown fence labelled writing — NEVER as # comments inside a python/code block, and NEVER write the implementation code or unit tests yourself. "
-                "Write ONLY clear instructions, specifications, architecture/API contracts, edge cases, active constraints (preserving all user rejections and corrections accurately), and acceptance criteria for the recipient agent to execute. "
-                "Do not repeat the same bullet list across sections and do not invent an unrelated stack."
+                "Generate the actual reusable prompt addressed to its target agent/generator inside ONE ```writing fence (exact opening line: ```writing). NEVER write the implementation code or unit tests yourself, and NEVER wrap the prompt as # comments in a python block. "
+                "Adapt structure to the domain: for coding/Codex/Antigravity/UI/apps include Objective, Requirements, Constraints (preserving user non-goals), and Acceptance Criteria concisely; for realistic image generation write a vivid, direct scene prompt (subject, environment, lighting, camera/lens, composition, textures—no academic jargon); for reports/Excel/AI training include data, layout/metrics, and quality criteria."
+                + rev_note
             )
         elif c.get("deliverable") == "revision":
             task_notes.append("Return the revised draft in full. Apply the requested change while retaining unaffected requirements, facts, voice and target audience.")
@@ -778,8 +785,12 @@ def contract_errors(text, c):
             r"(?i)\b(?:i|we|our team)(?:['’]ll|\s+(?:will|shall|promise to|guarantee to|commit to))\s+(?!(?:not|never)\b)\w+"
             r"|\b(?:expect|you can expect)\s+(?:a |our )?(?:reply|response|update)\s+(?:by|within|soon|shortly)\b",text):
         errors.append("contract:unrequested_commitment")
-    if c.get("instruction_artifact") and re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]",text):
-        errors.append("contract:instructions_only")
+    if c.get("instruction_artifact"):
+        if c.get("deliverable") == "prompt":
+            if not re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:writing|prompt|markdown)\b", text) and re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]", text):
+                errors.append("contract:instructions_only")
+        elif re.search(r"(?im)^\s*(?:\x60{3,}|~{3,})\s*(?:python|py|ts|javascript|java|js|bash|sql|html|css|cpp|powershell|sh)\b|^\s*(?:def |class |function )\w+[(:]",text):
+            errors.append("contract:instructions_only")
     if c.get("bullet_count") and len(re.findall(r"(?m)^\s*[-*•]\s+",text))!=c["bullet_count"]:
         errors.append("contract:bullet_count")
     if c.get("release_safety"):
@@ -1202,6 +1213,15 @@ def postprocess_response(
                     chosen = ("python", "\n\n".join(pieces))
             lang_label = chosen[0] or target_lang or "python"
             return f"```{lang_label}\n{chosen[1].strip()}\n```"
+
+    # Normalize ```markdown\nwriting\n or ```text\nwriting\n into ```writing\n
+    out = re.sub(
+        r"(?im)^(\s*`{3,})\s*(?:markdown|md|text|txt)?\s*\r?\n\s*(?:writing|prompt)\s*\r?\n",
+        r"\1writing\n",
+        out,
+    )
+    if c.get("deliverable") == "prompt" and not re.search(r"(?im)^\s*`{3,}\s*(?:writing|prompt)\b", out):
+        out = re.sub(r"(?im)^(\s*`{3,})\s*(?:markdown|md|text|txt)\s*\r?\n", r"\1writing\n", out, count=1)
 
     # Strip arbitrary self-imposed sentence limit headers like "**Only 10 sentences:**"
     if not re.search(r"\b\d+\s+(?:sentences?|lines?|words?)\b", prompt or "", re.IGNORECASE):

@@ -628,7 +628,8 @@
         const lang = (fence[2] || "").toLowerCase();
         const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
         const openNestedRe = new RegExp(`^\\s*${fenceChar}{3,}\\s*[a-zA-Z0-9_+-]+\\s*$`);
-        const isWriting = lang === "writing" || lang === "thinkframe-writing" || lang === "prompt";
+        const isWriting = lang === "writing" || lang === "thinkframe-writing" || lang === "prompt"
+          || (lang === "markdown" && /^\s*(?:writing|prompt)\s*(?:\r?\n|$)/i.test(lines.slice(i + 1, i + 4).join("\n")));
         const code = [];
         i++;
         if (isWriting) {
@@ -647,6 +648,12 @@
             } else {
               code.push(curLine);
               i++;
+            }
+          }
+          if (lang === "markdown") {
+            const lblIdx = code.findIndex(l => l.trim());
+            if (lblIdx >= 0 && /^(?:writing|prompt)$/i.test(code[lblIdx].trim())) {
+              code.splice(lblIdx, 1);
             }
           }
           const rawBody = code.join("\n").trim();

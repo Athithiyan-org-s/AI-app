@@ -69,8 +69,10 @@ _PURE_ARITH_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_GEN_RE = re.compile(
-    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+)?(?:(?:detailed|complete|better|system|advanced|master|professional|comprehensive|development|implementation|consolidated|architectural|technical|bug[- ]fixing|ui/ux|design|research|training|autonomous|directly\s+usable|reusable|effective|good|perfect|best|ai|coding|high-quality)[,\s]+){0,8}prompt)\b"
-    r"|\bprompt\s+(?:for|to)\s+(?:app|application|build|create|develop|generate|write|an?\s+ai)\b",
+    r"\b(?:(?:give|write|create|generate|craft|make|build|improve|refine|rewrite|optimize|combine|consolidate|update|shorten|expand)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+|this\s+|all\s+)?(?:(?:detailed|complete|better|system|advanced|master|professional|comprehensive|development|implementation|consolidated|architectural|technical|bug[- ]fixing|ui/ux|design|research|training|autonomous|directly\s+usable|reusable|effective|good|perfect|best|ai|coding|high-quality|previous|updated|full|separate|shorter|concise)[,\s]+){0,8}prompt)\b"
+    r"|\bprompt\s+(?:for|to|kudu|thanga|podu|ezhuthu|venum|sollu)\b"
+    r"|\b(?:previous|updated|full|separate|complete|shorter)\s+prompt\b"
+    r"|\b(?:give|write|turn|format|convert)\s+(?:it|this|that)\s+(?:as|into)\s+(?:a\s+|an\s+)?(?:codex|antigravity)\s+(?:goal|prompt|task)\b",
     re.IGNORECASE,
 )
 _APP_DEV_RE = re.compile(
@@ -388,6 +390,12 @@ def classify_request(
         intents.append("prompt_generation")
         constraints.setdefault("deliverable", "prompt")
         constraints.pop("only_code", None)
+        if re.search(r"\b(?:shorter|concise|brief|compact|condense)\b", low):
+            constraints["prompt_revision"] = "shorten"
+        elif re.search(r"\b(?:combine|consolidate|merge|all\s+previously|updated\s+full)\b", low):
+            constraints["prompt_revision"] = "combine"
+        elif re.search(r"\bcodex\s+goal\b", low):
+            constraints["prompt_revision"] = "codex_goal"
     if needs_app_dev:
         intents.append("application_development")
     if needs_review:

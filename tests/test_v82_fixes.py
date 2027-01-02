@@ -91,6 +91,35 @@ def test_detect_artifact_intent_supports_py_file() -> None:
     assert intent is not None
     assert intent.format == "py"
 
+
+def test_prompt_generation_routing_and_writing_normalization() -> None:
+    from ai_app.response_quality import contract_errors, postprocess_response
+    from ai_app.router import classify_request
+
+    for p in (
+        "Give me a prompt to create a professional PDF report.",
+        "Create a prompt to generate an Excel dashboard.",
+        "AI chat app create panna detailed prompt kudu.",
+    ):
+        assert detect_artifact_intent(p, []) is None
+        r = classify_request(p, has_history=False)
+        assert "prompt_generation" in r.intents
+
+    for fu in (
+        "Make the previous prompt shorter without missing any requirements.",
+        "Combine all previously discussed requirements into one complete prompt.",
+        "Give me the updated full prompt.",
+        "Give it as a Codex goal.",
+        "Give me a separate prompt.",
+    ):
+        r = classify_request(fu, has_history=True)
+        assert "prompt_generation" in r.intents
+
+    raw = "Here is the prompt:\n\n```markdown\nwriting\n# Login Prompt\n- Responsive UI\n```"
+    cleaned = postprocess_response("Give me a prompt to create a login page.", raw, constraints={"deliverable": "prompt"})
+    assert "```writing\n# Login Prompt" in cleaned
+    assert not contract_errors(cleaned, {"instruction_artifact": True, "deliverable": "prompt"})
+
 def test_chart_units_and_missing_data(tmp_path):
     import pytest
     from ai_app.chart_engine import build_chart_spec
