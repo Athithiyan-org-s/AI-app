@@ -202,32 +202,32 @@ def response_contains_math_result(text: str, expected_val: str) -> bool:
     """Verify whether the authoritative numerical result appears as the answer in the model's response."""
     if not text or not expected_val:
         return False
-    norm_exp = expected_val.strip().rstrip("%")
-    norm_text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
-    try:
-        exp_num = Decimal(norm_exp)
-    except Exception:
-        exp_num = None
-    # If the response leads with a prominent standalone number (e.g. "**1,083** ..."), it must match expected_val.
-    lead_m = re.match(r"^\s*\*{0,2}([$€£₹]?\s*-?\d+(?:\.\d+)?)", norm_text)
-    if lead_m and exp_num is not None:
-        lead_num = re.sub(r"[^0-9.\-]", "", lead_m.group(1))
-        if lead_num:
-            try:
-                if abs(Decimal(lead_num) - exp_num) > Decimal("0.01"):
-                    return False
-            except Exception:
-                pass
-    if re.search(rf"(?<![\w.]){re.escape(norm_exp)}(?![\w.])", norm_text):
-        return True
-    if exp_num is not None:
-        for tok in re.findall(r"-?\d+(?:\.\d+)?", norm_text):
-            try:
-                if abs(Decimal(tok) - exp_num) <= Decimal("0.01"):
-                    return True
-            except Exception:
-                continue
-    return False
+    def normalize(value):
+        return re.sub(r"(?<=\d),(?=\d{3}\b)", "", value.replace("\u2212", "-").replace("**", ""))
+
+    expected = normalize(expected_val.strip())
+    visible = normalize(text)
+    number = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+    scalar = re.fullmatch(rf"[$\u20ac\u00a3\u20b9]?\s*({number})\s*(%?)", expected)
+    if not scalar:
+        return expected in visible
+    value = Decimal(scalar[1])
+    token = rf"[$\u20ac\u00a3\u20b9]?\s*({number})(?!\d|\.\d)\s*(%?)"
+
+    def matches(match):
+        return Decimal(match[1]) == value and match[2] == scalar[2]
+
+    # An explicit conclusion takes precedence over intermediate operands.
+    conclusions = list(re.finditer(
+        rf"\b(?:answer|result|total)\s*(?:is\b|[:=])\s*{token}", visible, re.I
+    ))
+    if conclusions:
+        return matches(conclusions[-1])
+    lead = re.match(rf"^\s*{token}", visible)
+    if lead and not re.match(r"[-+*/=\u00d7\u00f7]", visible[lead.end():]):
+        return matches(lead)
+    numbers = list(re.finditer(rf"(?<![\w.]){token}", visible))
+    return bool(numbers and matches(numbers[-1]))
 
 
 def evaluate_math(expression_or_code: str, timeout: int = 10, *, cancelled=None) -> dict[str, Any]:

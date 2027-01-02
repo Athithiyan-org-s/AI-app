@@ -110,3 +110,14 @@ def test_chart_units_and_missing_data(tmp_path):
     render_interactive_chart_html(spec, out)
     doc = out.read_text(encoding="utf-8")
     assert "A &lt; B" in doc and "A < B" not in doc
+
+
+def test_verified_answer_is_not_an_intermediate_or_nearby_number():
+    check = response_contains_math_result
+    assert not check("Using 427, the final answer is 428.", "427")
+    assert not check("Result: -427", "427")
+    assert not check("Total: 12.01", "12")
+    assert not check("Answer: 12%", "12")
+    assert check("Answer: **$1,200.00**", "1200")
+    assert check("17 * 24 + 19 = 427.", "427")
+    assert check("Result: 12.0%", "12%")
