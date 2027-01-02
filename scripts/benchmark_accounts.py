@@ -21,7 +21,7 @@ async def main():
     from ai_app.account_api import create_app
     from ai_app import api
     from ai_app.accounts import accounts, principal, provision, Sessions
-    from ai_app.database import UserPlugin, UserSkill
+
 
     app = create_app()
     store = Sessions(api.db.engine)
@@ -56,14 +56,37 @@ async def main():
             assert (await client.put("/api/preferences", headers=a, json={"effort":"high"})).is_success
             assert (await client.get("/api/preferences", headers=b)).json()["effort"] == "auto"
             assert (await client.get("/api/preferences", headers=again)).json()["effort"] == "high"
+            plugin_secret = secrets.token_urlsafe(24)
+            created = await client.post("/api/plugins", headers=a, json={
+                "name":"PrivatePlugin", "auth_type":"bearer", "auth_secret":plugin_secret})
+            assert created.is_success and plugin_secret not in created.text
+            plugin_id = created.json()["plugin"]["id"]
+            assert (await client.post("/api/skills", headers=a, json={
+                "name":"PrivateSkill", "content_md":"Use short lines."})).is_success
+            art_id = secrets.token_hex(16)
             marker = principal.set(store.resolve(a["Authorization"][7:]))
             try:
-                with api.db.session() as db:
-                    db.add(UserPlugin(id="ownerplugin", name="PrivatePlugin"))
-                    db.add(UserSkill(id="ownerskill", name="PrivateSkill", content_md="Use short lines."))
+                assert api.plugins_mgr.creds.load("plugin:" + plugin_id)["secret"] == plugin_secret
+                relative = "artifacts/" + chat + "/sample.txt"
+                sample = api.db.db_path.parent / relative
+                sample.parent.mkdir(parents=True, exist_ok=True)
+                sample.write_bytes(b"Inventory sample")
+                api.db.create_artifact(artifact_id=art_id, chat_id=chat, filename="sample.txt",
+                                       fmt="txt", mime_type="text/plain", storage_ref=relative)
+                api.db.update_artifact(art_id, status="ready", file_size=sample.stat().st_size)
                 assert api.generation_state.begin("probe", chat)
             finally:
                 principal.reset(marker)
+            marker = principal.set(store.resolve(b["Authorization"][7:]))
+            try:
+                assert api.plugins_mgr.creds.load("plugin:" + plugin_id) is None
+            finally:
+                principal.reset(marker)
+            for action in ("download", "preview"):
+                endpoint = "/api/artifacts/" + art_id + "/" + action
+                assert (await client.get(endpoint, headers=b)).status_code == 404
+                result = await client.get(endpoint, headers=again)
+                assert result.is_success and b"Inventory sample" in result.content
             assert (await client.get("/api/generation-state", headers=b)).json()["request_id"] is None
             assert (await client.get("/api/generation-state", headers=a)).json()["request_id"] == "probe"
             assert not (await client.post("/api/cancel", headers=b, json={

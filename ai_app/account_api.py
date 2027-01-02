@@ -13,7 +13,8 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
 
-from .accounts import Sessions, metadata, principal, scope_database, sessions
+from .accounts import Sessions, metadata, principal, scope_database, sessions, schema_name
+from .connectors.credentials import CredentialStore
 from .database import Setting, utc_now
 
 
@@ -27,6 +28,24 @@ class Preferences(BaseModel):
     language: str = Field("Auto", max_length=64)
 
 
+class PluginCredentials:
+    """Resolve the directory per call. No fallback to desktop credentials."""
+    def __init__(self, root):
+        self.root = root
+
+    def _store(self):
+        return CredentialStore(self.root / schema_name(principal.get()["id"]))
+
+    def save(self, provider, data):
+        return self._store().save(provider, data)
+
+    def load(self, provider):
+        return self._store().load(provider)
+
+    def delete(self, provider):
+        return self._store().delete(provider)
+
+
 class AccessGate:
     def __init__(self, app, store):
         self.app, self.store = app, store
@@ -35,7 +54,7 @@ class AccessGate:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope)
-        if request.url.path in ("/api/health", "/api/session/login"):
+        if scope["path"] in ("/api/health", "/api/session/login"):
             return await self.app(scope, receive, send)
         header = request.headers.get("authorization", "")
         token = header[7:] if header.startswith("Bearer ") else ""
@@ -59,6 +78,8 @@ def create_app():
     metadata.create_all(db.engine)
     scope_database(db)
     store = Sessions(db.engine)
+    api.plugins_mgr.creds = PluginCredentials(db.db_path.parent / "account_credentials")
+    api.connector_registry = None
 
     class AccountQueue(api.GenerationQueue):
         completed = failed = cancelled = 0
@@ -212,6 +233,7 @@ def create_app():
         "list_chats", "get_chat", "chat_title", "create_chat", "patch_chat", "search_chats",
         "create_project", "list_projects", "patch_project", "list_chat_artifacts_endpoint",
         "download_artifact_endpoint", "preview_artifact_endpoint", "list_user_plugins", "list_skills",
+        "create_user_plugin", "toggle_user_plugin", "create_or_import_skill", "toggle_skill",
         "add_memory", "search_memories", "edit_memory", "delete_memory", "cancel_chat",
         "follow_generation", "generation_state_endpoint",
     }
