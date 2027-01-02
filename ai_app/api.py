@@ -3053,7 +3053,8 @@ def _build_generation_response(
                         {"role": "assistant", "content": tail},
                         {"role": "user", "content": instruction},
                     ]
-                    yield emit({"type":"status","phase":"continuing"})
+                    # Automatic continuation runs silently in the backend without exposing a status banner.
+                    yield emit({"type": "heartbeat"})
                     cont_filter = StreamingThinkFilter()
                     overlap = ContinuationPrefix(full)
                     before_step = dict(last_stats)
@@ -3874,7 +3875,7 @@ class GenerationState:
                 self._phase = phase if phase in (
                     "searching", "processing_document", "analyzing_image", "calculating",
                     "creating_image", "creating_file", "generating", "validating", "queued", "streaming",
-                    "sections", "constraints", "loading", "context", "recovering", "continuing", "drafting") else "preparing"
+                    "sections", "constraints", "loading", "context", "recovering", "drafting") else "generating" if phase == "continuing" else "preparing"
 
     def snapshot(self, chat_id, request_id, revision, offset, *, progress=False):
         with self._lock:

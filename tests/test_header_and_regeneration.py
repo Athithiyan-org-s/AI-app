@@ -700,8 +700,8 @@ def test_automatic_continuation_emits_validated_paragraphs_once(client):
             "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
             "message": "Describe the stages of building a subscription service.",
         }))
-    start = next(i for i,e in enumerate(events) if e.get("phase") == "continuing")
-    chunks = [e["text"] for e in events[start:] if e["type"] == "delta"]
+    assert all(e.get("phase") != "continuing" for e in events)
+    chunks = [e["text"] for e in events if e["type"] == "delta"]
     assert events[-1]["type"] == "done"
-    assert len(chunks) >= 2
-    assert "".join(chunks).strip() == (middle + last).strip()
+    assert len(chunks) >= 3
+    assert "".join(chunks).strip() == (first + middle + last).strip()

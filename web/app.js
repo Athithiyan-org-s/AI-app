@@ -1522,7 +1522,6 @@ function createThinkingPanel(initial = null) {
     queued: "Waiting for available resources",
     preparing: "Preparing context",
     drafting: "Generating response",
-    continuing: "Continuing response",
     creating_file: "Creating file",
     creating_image: "Creating image"
   };
@@ -1622,7 +1621,7 @@ function createThinkingPanel(initial = null) {
         describe(steps.length ? "Reasoning activity" : "");
         return;
       }
-      if (phase === "streaming" && !section && !["reconnecting","recovering","continuing","validating"].includes(next)) return;
+      if (phase === "streaming" && !section && !["reconnecting","recovering"].includes(next)) return;
       phase = element.dataset.state = next;
       element.hidden = false;
       const activity = tools[next];
@@ -2712,8 +2711,8 @@ async function selectChat(id, opts = {}) {
       } catch {}
       state.drafts.delete(id);
       updateUrlForChat(null, true);
-      newChat(true, { skipPush: true });
-      status("Conversation not found.", true);
+      newChat(true, { skipPush: true, replaceUrl: true });
+      if (!restoring) status("Conversation not found.", true);
       return;
     }
     if (restoring && getChatIdFromUrl()===id) {
@@ -3106,7 +3105,8 @@ async function followReply(chatId, requestId, targetId) {
   } finally {
     cancelAnimationFrame(frame);
     waiting?.destroy();
-    if (current()) recovery = null;
+    article?.querySelector(".message-text")?.classList.remove("is-streaming");
+    if (recovery === controller) recovery = null;
   }
 }
 
@@ -3147,10 +3147,11 @@ async function syncBackendGenerationState() {
       if (st.chat_id === selected && !recovery && phase !== "cancelling" && existing?.state !== "cancelling") void followReply(selected, st.request_id, st.target_message_id);
     }
     const entry = getSelectedGenState();
+    const wasBusy = state.busy;
     state.busy = Boolean(active);
     state.activeRequestId = entry?.requestId || null;
     state.generationState = entry?.state || "idle";
-    if (changed) {
+    if (changed || wasBusy !== state.busy) {
       renderHistory();
       syncIndicators();
       updateControls();
