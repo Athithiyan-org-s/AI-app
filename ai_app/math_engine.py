@@ -15,9 +15,18 @@ _PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _SUFFIX_RE = re.compile(
-    r"\s*(?:reply\s+with\s+(?:just\s+)?(?:the\s+)?(?:final\s+)?number\.?|give\s+(?:the\s+)?final\s+number\.?)\s*$",
+    r"(?:[?!,;:.]\s*|\s+)(?=(?:reply|respond|answer|return|give|output|print|show|only|just)\b)(?:(?:reply|respond|answer|return|give|output|print|show)"
+    r"(?:\s+with)?\s+)?(?:(?:just|only)\s+)?(?:the\s+)?(?:final\s+)?"
+    r"(?:number|numeric(?:al)?\s+(?:answer|result)|answer|result)(?:\s+only)?[.!]?\s*$",
     re.IGNORECASE,
 )
+
+
+def number_only_request(raw: str) -> bool:
+    match = _SUFFIX_RE.search(raw)
+    return bool(match and re.search(r"\b(?:only|just|number|numeric|numerical)\b", match[0], re.I)
+                and re.search(r"\d", raw[:match.start()]))
+
 
 # Common unit conversion factors to SI base
 _UNIT_FACTORS: dict[str, tuple[str, float]] = {

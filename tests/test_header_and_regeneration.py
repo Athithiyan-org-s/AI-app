@@ -494,3 +494,29 @@ def test_rejected_drafts_are_not_published_or_marked_complete(client, task, bad_
     turns = client.get("/api/chats/" + cid).json()["messages"]
     assert all(not m["content"] and m["generation_status"] != "completed"
                for m in turns if m["role"] == "assistant")
+
+
+@pytest.mark.parametrize("effort", ["instant", "medium", "high", "extra_high"])
+def test_number_only_computation(client, effort):
+    with patch.object(api.engine, "stream_chat", side_effect=AssertionError("Unexpected inference")) as model:
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": effort,
+            "message": "Calculate (147 * 23) - 89. Return only the number.",
+        }))
+        assert events[-1]["type"] == "done", events[-1]
+        assert "".join(e["text"] for e in events if e["type"] == "delta") == str(147 * 23 - 89)
+        model.assert_not_called()
+
+
+def test_admit_before_writing_and_release_failed_requests(client, monkeypatch):
+    queue = api.GenerationQueue(2)
+    monkeypatch.setattr(api, "generation_state", queue)
+    assert queue.begin("first", "A")
+    body = {"chat_id": "missing", "message": "Hello", "idempotency_key": "retry"}
+    for _ in range(2):
+        assert client.post("/api/chat", json=body).status_code == 404
+        assert not queue.status("missing")["request_id"]
+    assert queue.begin("second", "B")
+    with patch.object(api, "_prepare_chat") as prepare:
+        assert client.post("/api/chat", json=body).status_code == 409
+        prepare.assert_not_called()

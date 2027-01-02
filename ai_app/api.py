@@ -45,7 +45,7 @@ from .github_integration import GitHubClient, disconnect_github, save_github_tok
 from .hf_manager import HuggingFaceManager
 from .image_gen import ImageGenerator
 from .inference import LlamaCppEngine
-from .math_engine import evaluate_math
+from .math_engine import evaluate_math, number_only_request
 from .logic_engine import evaluate_logic
 from .optimizer import HybridOptimizer
 from . import model_policy as policy
@@ -1310,8 +1310,18 @@ def _turn_images(message):
 @app.post("/api/chat")
 def chat_stream(req: ChatMessageReq):
     _check_saved_effort(req)
-    if generation_state.status()["request_id"]:
-        raise HTTPException(409, "A response is already in progress.")
+    chat_id = "temporary" if req.temporary else req.chat_id
+    admission = uuid.uuid4().hex
+    if not generation_state.begin(admission, chat_id, key=req.idempotency_key):
+        raise HTTPException(409, "A response is already in progress or the queue is full.")
+    try:
+        return _prepare_chat(req, admission)
+    except BaseException:
+        generation_state.reject(admission, req.idempotency_key)
+        raise
+
+
+def _prepare_chat(req: ChatMessageReq, admission: str):
     if req.temporary:
         if req.image_paths or req.autonomous or req.attached_resources:
             raise HTTPException(400, "Linked resources require a saved chat.")
@@ -1336,7 +1346,7 @@ def chat_stream(req: ChatMessageReq):
                 turn["content"] = frame_source(task,data)
         turns.append({"role": "user", "content": req.message})
         req.use_memory = req.use_web_search = False
-        return _build_generation_response(chat_id="temporary", prompt=req.message, raw_history=turns, req=req, selected_images=images)
+        return _build_generation_response(admission=admission, chat_id="temporary", prompt=req.message, raw_history=turns, req=req, selected_images=images)
     saved_attachments: list[dict[str, Any]] = []
     resolved_image_paths = list(req.image_paths or [])
     if any(not Path(p).resolve().is_relative_to(CONFIG.uploads_dir.resolve()) for p in resolved_image_paths):
@@ -1448,6 +1458,7 @@ def chat_stream(req: ChatMessageReq):
     if clean_message:
         _index_saved_answer(user_msg_id, req.chat_id, clean_message)
     return _build_generation_response(
+        admission=admission,
         chat_id=req.chat_id,
         prompt=clean_message,
         prior_topic=prior_topic,
@@ -1607,6 +1618,7 @@ def _build_generation_response(
     target_message_id: int | None = None,
     continue_base: str = "",
     prior_topic: str = "",
+    admission: str | None = None,
     restart_id: str | None = None,
     selected_images: list[str | bytes] | None = None,
     branch_id: str = "main",
@@ -1764,7 +1776,7 @@ def _build_generation_response(
                 pass
         return res_info
 
-    req_id = restart_id or uuid.uuid4().hex[:12]
+    req_id = admission or restart_id or uuid.uuid4().hex[:12]
     execution = None
     durable_msg_id: int | None = None
     published_sequence = -1
@@ -1971,7 +1983,8 @@ def _build_generation_response(
         math_context = ""
         expected_math_val = ""
         expected_math_exact = ""
-        if route.needs_math and not scope and not source_data and mode != "continue":
+        numeric_only = number_only_request(prompt) and not image_paths
+        if (route.needs_math or numeric_only) and not scope and not source_data and mode != "continue":
             yield emit({"type": "status", "phase": "calculating"})
             mres = evaluate_math(prompt,cancelled=lambda:engine.cancelled(req_id))
             if engine.cancelled(req_id):
@@ -1982,7 +1995,7 @@ def _build_generation_response(
                     val = val.split(".")[0]
                 elif "." in val and len(val.split(".")[1]) > 6 and val.rstrip("0").endswith("."):
                     val = val.rstrip("0").rstrip(".")
-                if not (json_only or source_data or route.constraints.get("sentence_count") or route.constraints.get("only_code")) and route.is_pure_arithmetic and route.category == "mathematics" and not route.needs_internet:
+                if not (json_only or source_data or route.constraints.get("sentence_count") or route.constraints.get("only_code")) and (numeric_only or (route.is_pure_arithmetic and route.category == "mathematics")) and not route.needs_internet:
                     reply = val
                     yield emit({"type": "delta", "text": reply})
                     saved_info = _save_final(reply, "sympy-deterministic", {**mres, "deterministic": True, "ttft_ms": elapsed()})
@@ -3362,7 +3375,7 @@ def _build_generation_response(
         # durable checkpoint and never submits another inference request.
         import queue
         events = queue.SimpleQueue()
-        if not generation_state.begin(req_id, chat_id, target_message_id, continue_base, getattr(req, 'idempotency_key', None)):
+        if not admission and not generation_state.begin(req_id, chat_id, target_message_id, continue_base, getattr(req, 'idempotency_key', None)):
             yield json.dumps({"type": "error", "code": "busy", "message": "Another response is active."}) + "\n"
             return
 
@@ -3883,6 +3896,14 @@ class GenerationQueue:
                 item.publish(request_id, {"type": "status", "phase": "queued"})
             self._active[request_id] = item
             return True
+
+    def reject(self, request_id, key):
+        """Release pre-stream reservations when validation or persistence fails."""
+        with self._condition:
+            item = self._active.get(request_id)
+            if item and key:
+                self._recent.pop((item.chat_id, hashlib.sha256(key.encode()).digest()), None)
+            self.fail(request_id)
 
     def drain_when_idle(self):
         with self._condition:

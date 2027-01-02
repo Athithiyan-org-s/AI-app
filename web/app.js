@@ -2614,7 +2614,7 @@ async function selectChat(id, opts = {}) {
     if (loadId!==state.loadId || (restoring && getChatIdFromUrl()!==id)) return;
     if (!Array.isArray(chat.messages) || String(chat.id)!==String(id)) throw Error("Conversation unavailable.");
     const live = chat.messages?.at(-1)?.role==="user" ?
-      await api("/api/generation-state").catch(()=>null) : null;
+      await api("/api/generation-state?conversation_id=" + encodeURIComponent(id)).catch(()=>null) : null;
     if (loadId !== state.loadId || (restoring && getChatIdFromUrl()!==id)) return;
     resetTemporaryChat();
     state.selected = id;
@@ -3073,7 +3073,7 @@ async function syncBackendGenerationState() {
   if (owned && (!selected || selected !== state.generatingChatId || state.liveArticle?.isConnected)) return;
   checkingGeneration = true;
   try {
-    const st = await api("/api/generation-state");
+    const st = selected ? await api("/api/generation-state?conversation_id=" + encodeURIComponent(selected)) : {};
     if (owned !== state.controller || selected !== state.selected || state.temporaryChat) return;
     const active = st.request_id && st.chat_id && st.chat_id !== "temporary";
     if (replayCheckpoint && replayCheckpoint.requestId !== st.request_id) replayCheckpoint = null;
@@ -3084,7 +3084,7 @@ async function syncBackendGenerationState() {
     }
     let changed = false;
     for (const [id, entry] of state.chatGenerations) {
-      if (!entry.remote || (active && id === st.chat_id && entry.requestId === st.request_id)) continue;
+      if (id !== selected || !entry.remote || (active && id === st.chat_id && entry.requestId === st.request_id)) continue;
       if (id === selected) {
         const saved = await api("/api/chats/" + encodeURIComponent(id));
         if (state.controller || selected !== state.selected) return;
