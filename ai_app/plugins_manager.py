@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -24,6 +25,73 @@ _SAFE_STDIO_BINS = {"npx", "node", "python", "python3", "uvx", "uv", "deno", "bu
 _MAX_ZIP_BYTES = 5 * 1024 * 1024
 _MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
 _MAX_ZIP_ENTRIES = 100
+
+
+def _initialize_http(client, url, headers):
+    hello = client.post(url, headers=headers, json={
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                   "clientInfo": {"name": "ThinkFrame-AI", "version": "3.0.0"}},
+    })
+    hello.raise_for_status()
+    response = hello.json()
+    if response.get("id") != 1 or not isinstance(response.get("result"), dict):
+        raise ValueError("MCP initialization failed.")
+    if session := hello.headers.get("Mcp-Session-Id"):
+        headers["Mcp-Session-Id"] = session
+    if protocol := response["result"].get("protocolVersion"):
+        headers["MCP-Protocol-Version"] = protocol
+    client.post(url, headers=headers, json={
+        "jsonrpc": "2.0", "method": "notifications/initialized",
+    }).raise_for_status()
+
+
+def _stdio_request(command, args, request, timeout):
+    """Negotiate one local MCP session before discovery or invocation."""
+    with subprocess.Popen(
+        [command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding="utf-8", shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as proc:
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+
+        def send(payload):
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+
+        def receive(expected):
+            while line := proc.stdout.readline(4 * 1024 * 1024):
+                if not line.endswith("\n"):
+                    raise ValueError("Incomplete or oversized MCP message.")
+                if not line.lstrip().startswith("{"):
+                    continue
+                obj = json.loads(line)
+                if obj.get("id") == expected and ("result" in obj or "error" in obj):
+                    return obj
+            raise RuntimeError("MCP server timed out or closed before responding.")
+
+        try:
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "ThinkFrame-AI", "version": "3.0.0"},
+            }})
+            hello = receive(1)
+            if not isinstance(hello.get("result"), dict):
+                raise ValueError("MCP initialization failed.")
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            send(request)
+            return receive(request["id"])
+        finally:
+            timer.cancel()
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def _validate_http_url(url: str) -> str:
@@ -369,18 +437,7 @@ class PluginsManager:
         try:
             if transport in ("http", "sse"):
                 with httpx.Client(timeout=8.0) as client:
-                    init_req = {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": {},
-                            "clientInfo": {"name": "ThinkFrame-AI", "version": "3.0.0"},
-                        },
-                    }
-                    r1 = client.post(url, json=init_req, headers=headers)
-                    r1.raise_for_status()
+                    _initialize_http(client, url, headers)
                     for idx, (method, key) in enumerate(
                         [("tools/list", "tools"), ("resources/list", "resources"), ("prompts/list", "prompts")], start=2
                     ):
@@ -398,31 +455,12 @@ class PluginsManager:
                         except Exception:
                             pass
             else:
-                # Stdio JSON-RPC discovery
-                proc = subprocess.Popen(
-                    [command, *args],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    shell=False,
-                )
-                try:
-                    msgs = [
-                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ThinkFrame-AI", "version": "3.0.0"}}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                    ]
-                    out, err = proc.communicate("\n".join(msgs) + "\n", timeout=8)
-                    for line in out.splitlines():
-                        line = line.strip()
-                        if not line.startswith("{"):
-                            continue
-                        obj = json.loads(line)
-                        if obj.get("id") == 2:
-                            tools = (obj.get("result") or {}).get("tools") or []
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
+                response = _stdio_request(command, args, {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+                }, 8)
+                tools = (response.get("result") or {}).get("tools")
+                if not isinstance(tools, list):
+                    raise ValueError("MCP tool discovery failed.")
         except Exception as exc:
             status_val = "error"
             err_msg = str(exc)
@@ -476,36 +514,18 @@ class PluginsManager:
         req = {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments or {}}}
         if transport in ("http", "sse"):
             with httpx.Client(timeout=15.0) as client:
+                _initialize_http(client, url, headers)
                 resp = client.post(url, json=req, headers=headers)
                 resp.raise_for_status()
                 body = resp.json()
-                if "error" in body:
-                    return {"ok": False, "error": body["error"]}
-                return {"ok": True, "result": body.get("result")}
-        proc = subprocess.Popen(
-            [command, *args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            shell=False,
-        )
-        try:
-            init_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ThinkFrame-AI", "version": "3.0.0"}}})
-            out, _ = proc.communicate(init_msg + "\n" + json.dumps(req) + "\n", timeout=15)
-            for line in out.splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                obj = json.loads(line)
-                if obj.get("id") == 10:
-                    if "error" in obj:
-                        return {"ok": False, "error": obj["error"]}
-                    return {"ok": True, "result": obj.get("result")}
-            return {"ok": False, "error": "No tool response received from stdio MCP server."}
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+                if body.get("id") != req["id"]:
+                    return {"ok": False, "error": "Mismatched MCP response."}
+        else:
+            body = _stdio_request(command, args, req, 15)
+        if "error" in body:
+            return {"ok": False, "error": body["error"]}
+        result = body.get("result")
+        return {"ok": isinstance(result, dict) and not result.get("isError"), "result": result}
 
     def execute_user_plugin_tool(
         self,

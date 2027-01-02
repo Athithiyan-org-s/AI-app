@@ -592,3 +592,65 @@ def test_keyset_history_and_archives(client):
     assert collect(False) == list(reversed(range(30))) + list(reversed(range(30, 330)))
     assert collect(True) == list(reversed(range(330, 450)))
     assert client.get("/api/chats?cursor=invalid").status_code == 400
+
+
+def test_custom_stdio_session(client, tmp_path):
+    import sys
+    from ai_app.plugins_manager import PluginsManager
+
+    script = tmp_path / "inventory.py"
+    script.write_text("""
+import json
+def reply(req, result):
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}), flush=True)
+hello = json.loads(input())
+assert hello["method"] == "initialize"
+reply(hello, {"protocolVersion":"2024-11-05","capabilities":{"tools":{}}})
+assert json.loads(input())["method"] == "notifications/initialized"
+req = json.loads(input())
+if req["method"] == "tools/list":
+    reply(req, {"tools":[{"name":"subtotal","inputSchema":{"type":"object"}}]})
+else:
+    assert req["method"] == "tools/call"
+    values = req["params"]["arguments"]["values"]
+    reply(req, {"isError": not values, "content":[{"type":"text","text":str(sum(values))}]})
+""", encoding="utf-8")
+    mgr = PluginsManager(api.db, None)
+    config = dict(name="Inventory", transport="stdio", command=sys.executable, args=[str(script)])
+    with pytest.raises(ValueError, match="authorization"):
+        mgr.add_mcp_server(config)
+    sid = mgr.add_mcp_server(dict(config, authorized=True))["id"]
+    assert mgr.connect_mcp_server(sid)["tools"][0]["name"] == "subtotal"
+    mgr = PluginsManager(api.db, None)
+    result = mgr.call_mcp_tool(sid, "subtotal", {"values":[19, 25, 6]})
+    assert result["ok"] and result["result"]["content"][0]["text"] == "50"
+    assert not mgr.call_mcp_tool(sid, "subtotal", {"values":[]})["ok"]
+    mgr.toggle_mcp_server(sid, False)
+    with pytest.raises(ValueError, match="disabled"):
+        mgr.call_mcp_tool(sid, "subtotal", {"values":[1]})
+
+
+def test_http_mcp_negotiates_session_before_call(client, monkeypatch):
+    import httpx
+    from ai_app.plugins_manager import PluginsManager
+
+    methods = []
+    def respond(request):
+        payload = json.loads(request.content)
+        methods.append(payload["method"])
+        if payload["method"] == "initialize":
+            return httpx.Response(200, headers={"Mcp-Session-Id": "test-session"},
+                                  json={"id": 1, "result": {"protocolVersion": "2024-11-05"}})
+        assert request.headers["Mcp-Session-Id"] == "test-session"
+        assert request.headers["MCP-Protocol-Version"] == "2024-11-05"
+        if payload["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(200, json={"id": payload["id"], "result": {"isError": True}})
+
+    manager = PluginsManager(api.db, None)
+    sid = manager.add_mcp_server(dict(name="Test", url="https://example.invalid/mcp"))["id"]
+    transport = httpx.MockTransport(respond)
+    original = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=transport, **kw))
+    assert not manager.call_mcp_tool(sid, "subtotal", {})["ok"]
+    assert methods == ["initialize", "notifications/initialized", "tools/call"]
