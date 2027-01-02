@@ -680,3 +680,28 @@ def test_short_requests_preserve_effort_with_bounded_budget(text):
         caps.append(route.constraints["effort_cap"])
     assert caps == sorted(set(caps))
     assert caps[-1] <= 1280
+
+
+def test_automatic_continuation_emits_validated_paragraphs_once(client):
+    first = "Start with tenant isolation and access control."
+    middle = "\n\nSet up subscription management and invoice reconciliation.\n\n"
+    last = "Add integration tests for each plan."
+    def stream(messages, **kwargs):
+        if messages[-1]["content"].startswith("Continue immediately"):
+            yield {"type": "delta", "text": middle}
+            yield {"type": "delta", "text": last}
+            yield {"type": "stats", "stats": {"finish_reason": "stop"}}
+        else:
+            yield {"type": "delta", "text": first}
+            yield {"type": "stats", "stats": {"finish_reason": "length"}}
+
+    with patch.object(api.engine, "stream_chat", side_effect=stream):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
+            "message": "Describe the stages of building a subscription service.",
+        }))
+    start = next(i for i,e in enumerate(events) if e.get("phase") == "continuing")
+    chunks = [e["text"] for e in events[start:] if e["type"] == "delta"]
+    assert events[-1]["type"] == "done"
+    assert len(chunks) >= 2
+    assert "".join(chunks).strip() == (middle + last).strip()

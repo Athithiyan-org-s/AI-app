@@ -4222,6 +4222,9 @@ async function runGeneration(message, modeOrRetry, uploadedFile = null) {
         },
         (_, phase, ev) => {
           if (generationTerminal || stopRequestedByUser || phase === "generating" || phase === "streaming") return;
+          if (phase === "alternate_model") {
+            showToast("The selected model is unavailable. Using another approved local model for this response.");
+          }
           state.generationPhase = phase || "preparing";
           setChatGenState(generationChatId, {phase:state.generationPhase});
           answer.thinking?.update({...(ev || {}), phase: state.generationPhase, reasoning_active: ev?.reasoning_active});

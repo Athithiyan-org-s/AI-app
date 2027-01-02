@@ -2087,6 +2087,8 @@ def _build_generation_response(
             return
         timing.update(model_init_ms=elapsed(load_start),model_role=selected_role)
         reasoning=selected_role in (policy.REASON,policy.DEEP)
+        if effort_override != "auto" and selected_role != primary:
+            yield emit({"type":"status","phase":"alternate_model"})
         route.model_role=selected_role
         if engine.cancelled(req_id):
             raise InterruptedError
@@ -3056,6 +3058,10 @@ def _build_generation_response(
                     overlap = ContinuationPrefix(full)
                     before_step = dict(last_stats)
                     cont_parts: list[str] = []
+                    published_cont = 0
+                    # Validate complete paragraphs as they arrive. Fenced code
+                    # can require a prefix repair, so keep that segment atomic.
+                    progressive = not defer_display and not guard and not has_unclosed_code_fence(full)
                     for ev in execution.stream(
                         cont_messages,
                         max_tokens=min(response_budget, continuation_room),
@@ -3072,6 +3078,18 @@ def _build_generation_response(
                                 clean_c = guard.feed(clean_c)
                             if clean_c:
                                 cont_parts.append(clean_c)
+                                if progressive and "\n" in clean_c:
+                                    candidate = "".join(cont_parts)
+                                    boundary = candidate.rfind("\n\n") + 2
+                                    if boundary > max(1, published_cont):
+                                        ready = candidate[:boundary]
+                                        if has_unclosed_code_fence(ready) or resumed_code_prefix(full, ready) != full:
+                                            progressive = False
+                                        elif validate_continuation_segment(full, ready)[0]:
+                                            chunk = ready[published_cont:]
+                                            parts.append(chunk)
+                                            published_cont = boundary
+                                            yield emit({"type": "delta", "text": chunk})
                         elif ev["type"] == "stats":
                             last_stats = ev["stats"]
                         elif ev["type"] == "cancelled":
@@ -3092,6 +3110,7 @@ def _build_generation_response(
                             stream_error = True
                             failure_event = {"type": "error", "code": "stream_interrupted"}
                         last_stats = before_step
+                        full = "".join(parts)
                         break
                     repaired_prefix = resumed_code_prefix(full, candidate_seg)
                     if repaired_prefix != full and not user_cancelled:
@@ -3099,8 +3118,11 @@ def _build_generation_response(
                         if not defer_display:
                             yield emit({"type": "reset"})
                             yield emit({"type": "delta", "text": repaired_prefix})
-                    parts.append(candidate_seg)
-                    if not defer_display and not user_cancelled:
+                        published_cont = 0
+                    candidate_seg = candidate_seg[published_cont:]
+                    if not user_cancelled or defer_display:
+                        parts.append(candidate_seg)
+                    if candidate_seg and not defer_display and not user_cancelled:
                         yield emit({"type": "delta", "text": candidate_seg})
                     full = "".join(parts)
                     if durable_msg_id is not None and not defer_display and not user_cancelled:
