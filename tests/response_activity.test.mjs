@@ -26,7 +26,7 @@ test("greeting starts with one quiet noninteractive indicator and no history dis
   const p=panel();
   const button=p.element.children[0];
   assert.equal(button.disabled,true);
-  assert.equal(button.children[1].textContent,"");
+  assert.equal(button.children[1].textContent,"Preparing response\u2026");
   p.update({phase:"streaming"});
   assert.equal(p.element.hidden,true);
   p.complete();
@@ -56,13 +56,13 @@ test("historical preparation time cannot be labeled reasoning",()=>{
 });
 
 
-test("empty search and validation return to the quiet waiting dot",()=>{
+test("operational states stay labeled without claiming reasoning",()=>{
   const p=panel();
   const [button,body]=p.element.children;
   p.update({phase:"searching",thinking_summary:[{title:"Searching the web"}]});
   p.update({phase:"preparing",thinking_summary:[{title:"Searching the web",detail:"0 web results"}]});
   p.update({phase:"validating"});
-  assert.equal(button.children[1].textContent,"");
+  assert.equal(button.children[1].textContent,"Finalizing response\u2026");
   assert.equal(button.disabled,true);
   assert.equal(body.hidden,true);
   p.update({phase:"streaming"});

@@ -654,3 +654,17 @@ def test_http_mcp_negotiates_session_before_call(client, monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda **kw: original(transport=transport, **kw))
     assert not manager.call_mcp_tool(sid, "subtotal", {})["ok"]
     assert methods == ["initialize", "notifications/initialized", "tools/call"]
+
+
+def test_codex_prompt_streams_before_completion(client):
+    draft = "Design a multi-tenant SaaS application. Include authentication, billing, and tenant isolation."
+    with patch.object(api.engine, "stream_chat", side_effect=_fake_stream(draft)):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "extra_high",
+            "message": "give an prompt in detailed way to codex to create an application for saas apliction with all advanced level features",
+        }))
+    types = [event["type"] for event in events]
+    assert types[-1] == "done", events
+    assert types.count("delta") >= 2
+    assert "".join(e["text"] for e in events if e["type"] == "delta").startswith(draft)
+    assert next(i for i,e in enumerate(events) if e.get("phase") == "generating") < types.index("delta")

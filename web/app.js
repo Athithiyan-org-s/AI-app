@@ -1519,7 +1519,10 @@ function createThinkingPanel(initial = null) {
     constraints: "Checking requirements",
     context: "Reviewing context",
     recovering: "Trying again",
-    queued: "Queued",
+    queued: "Waiting for available resources",
+    preparing: "Preparing context",
+    drafting: "Generating response",
+    continuing: "Continuing response",
     creating_file: "Creating file",
     creating_image: "Creating image"
   };
@@ -1619,7 +1622,7 @@ function createThinkingPanel(initial = null) {
         describe(steps.length ? "Reasoning activity" : "");
         return;
       }
-      if (phase === "streaming" && !section && !["reconnecting","recovering"].includes(next)) return;
+      if (phase === "streaming" && !section && !["reconnecting","recovering","continuing","validating"].includes(next)) return;
       phase = element.dataset.state = next;
       element.hidden = false;
       const activity = tools[next];
@@ -1627,9 +1630,9 @@ function createThinkingPanel(initial = null) {
       else if (next === "reconnecting") describe("Reconnecting…");
       else if (next === "loading") describe("Getting ready…");
       else if (section && next === "sections") describe("Processing " + section.toLowerCase() + "…");
-      else if (next === "validating" && !section && !steps.length) describe("");
+      else if (next === "validating" && !section) describe("Finalizing response\u2026");
       else if (activity) describe(activity + "…");
-      else describe(section ? "Processing " + section.toLowerCase() + "…" : steps.length ? "Preparing answer…" : "");
+      else describe(section ? "Processing " + section.toLowerCase() + "…" : "Preparing response\u2026");
     },
     complete(opts = {}) {
       if (["failed","cancelled"].includes(phase)) return;
@@ -1650,6 +1653,7 @@ function createThinkingPanel(initial = null) {
     }
   };
   if (initial?.completed) panel.complete(initial);
+  else describe("Preparing response\u2026");
   return panel;
 }
 

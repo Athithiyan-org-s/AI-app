@@ -2830,10 +2830,13 @@ def _build_generation_response(
         failure_event = None
         retry_count = 0
         exact = mode != "continue" and not json_only and any(route.constraints.get(key) for key in (
-            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","instruction_artifact","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
+            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
         validate_before_display = bool(json_only or source_data or exact or (expected_math_val and not route.constraints.get("only_code")))
+        # A prompt draft can stream while its final format remains subject to repair.
+        prompt_draft = mode != "continue" and bool(route.constraints.get("instruction_artifact"))
+        exact = exact or prompt_draft
         defer_display = validate_before_display
         allowed_context_text = "\n".join(
             [prompt, source_data or "", *references.values()]
@@ -2914,11 +2917,11 @@ def _build_generation_response(
                         yield begin_reasoning()
                     if clean_delta.strip() and "answer_ms" not in timing:
                         timing["answer_ms"] = elapsed()
+                        if defer_display:
+                            yield emit({"type":"status","phase":"drafting"})
                         if reasoning_start_ts is not None:
                             reasoning_end_ts = time.monotonic()
                             timing["reasoning_end_ms"] = elapsed()
-                            if defer_display:
-                                yield emit({"type":"status","phase":"preparing"})
                     if guard:
                         clean_delta = guard.feed(clean_delta)
                     if check_opening and clean_delta:
@@ -3033,6 +3036,7 @@ def _build_generation_response(
                         {"role": "assistant", "content": tail},
                         {"role": "user", "content": instruction},
                     ]
+                    yield emit({"type":"status","phase":"continuing"})
                     cont_filter = StreamingThinkFilter()
                     overlap = ContinuationPrefix(full)
                     before_step = dict(last_stats)
@@ -3089,7 +3093,7 @@ def _build_generation_response(
                     if engine.cancelled(req_id):
                         yield emit({"type":"cancelled"})
                         return
-                    if defer_display:
+                    if defer_display or cont_steps:
                         yield emit({"type":"status","phase":"validating"})
                     from .response_quality import refine_prose
                     from .math_engine import response_contains_math_result
@@ -3114,7 +3118,7 @@ def _build_generation_response(
                     timing["validation_issues"] = len(q_res["issues"])
                     timing["validation_categories"] = [re.split(r"[^a-z_]",issue.removeprefix("contract:"))[0] for issue in q_res["issues"][:6]]
                     repair_room = 0
-                    if not guard and (defer_display or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
+                    if not guard and (defer_display or prompt_draft or not full.strip()) and last_stats.get("finish_reason") != "length" and not q_res["ok"] and q_res["retryable"]:
                         repair_room = remaining - count_tokens(full + q_res["repair_hint"] + str(q_res["issues"]), engine.base_url) - 96
                     max_corr_passes = 2 if (
                         expected_math_val
@@ -3220,6 +3224,8 @@ def _build_generation_response(
                             if i.startswith(blocking_issues) and not i.startswith("contract:exact_words=")
                         ]
                         if non_wordcount_blocking:
+                            if released:
+                                yield emit({"type":"reset"})
                             parts.clear()
                             yield emit({"type":"error","code":"format_mismatch",
                                         "message":("I couldn't verify the cited sources. Please retry with the original reference."
@@ -3825,7 +3831,7 @@ class GenerationState:
                 self._phase = phase if phase in (
                     "searching", "processing_document", "analyzing_image", "calculating",
                     "creating_image", "creating_file", "generating", "validating", "queued", "streaming",
-                    "sections", "constraints", "loading", "context", "recovering") else "preparing"
+                    "sections", "constraints", "loading", "context", "recovering", "continuing", "drafting") else "preparing"
 
     def snapshot(self, chat_id, request_id, revision, offset, *, progress=False):
         with self._lock:
