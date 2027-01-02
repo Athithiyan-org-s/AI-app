@@ -158,9 +158,14 @@ test('manual thinking effort maps to supported modes, preserving auto and contin
 test('automatic routing stays default and preserves explicit effort forwarding when supplied', () => {
   const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   const edge = readFileSync(new URL('../supabase/functions/workspace/index.ts', import.meta.url), 'utf8');
-  assert.match(appJs, /thinkingEffort: 0/);
-  assert.match(appJs, /payload\.thinking_effort = generationEffort/);
-  assert.match(appJs, /generationEffort !== "auto"/);
+  assert.match(appJs, /normalizeSelection\(model \|\| "auto", aliases\)/);
+  assert.match(appJs, /const generationEffort = snapshotEffort\(\);[^]*?const modelConfig = effortPayload\(generationEffort\);[^]*?\.\.\.modelConfig,/);
+  const source = appJs.match(/function effortPayload\([^]*?\n\}/)[0];
+  const payload = Function(source + '\nreturn effortPayload;')();
+  for (const choice of ['auto', 'instant', 'medium', 'high', 'extra_high']) {
+    const result = JSON.parse(JSON.stringify(payload(choice, {model:'auto'})));
+    assert.deepEqual(result, choice === 'auto' ? {model:'auto'} : {model:'auto', thinking_effort:choice});
+  }
   assert.match(edge, /requestedEffort: vision \|\| skipThinking \? undefined : b\.thinking_effort/);
   assert.match(edge, /invalid_thinking_effort/);
 });

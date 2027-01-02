@@ -90,3 +90,23 @@ def test_detect_artifact_intent_supports_py_file() -> None:
     intent = detect_artifact_intent("Create a downloadable Python (.py) file implementing a binary search function.")
     assert intent is not None
     assert intent.format == "py"
+
+def test_chart_units_and_missing_data(tmp_path):
+    import pytest
+    from ai_app.chart_engine import build_chart_spec
+
+    spec = build_chart_spec("Q1=$1,200, Q2=$2.5k, Q3=-40", "bar")
+    assert spec["series"][0]["values"] == [1200, 2500, -40]
+    assert spec["unit"] == "$"
+    assert build_chart_spec("A=25%, B=75%", "pie")["unit"] == "%"
+    with pytest.raises(ValueError):
+        build_chart_spec("A=25%, B=$75", "pie")
+    with pytest.raises(ValueError):
+        build_chart_spec("plot my data", "line")
+    with pytest.raises(ValueError):
+        render_chart_png(dict(spec, chart_type="pie"), tmp_path / "invalid.png")
+    spec["title"] = "A < B"
+    out = tmp_path / "chart.html"
+    render_interactive_chart_html(spec, out)
+    doc = out.read_text(encoding="utf-8")
+    assert "A &lt; B" in doc and "A < B" not in doc

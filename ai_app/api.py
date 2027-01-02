@@ -2543,7 +2543,11 @@ def _build_generation_response(
             if chart_kind is not None:
                 _add_thinking_step("artifact", "Generating chart", f"Rendering {chart_kind} chart")
                 yield emit({"type": "status", "phase": "creating_file", "thinking_summary": _public_thinking_summary(), "thinking_started_at": thinking_started_epoch_ms})
-                chart_spec = build_chart_spec(prompt, chart_kind, engine=engine)
+                try:
+                    chart_spec = build_chart_spec(prompt, chart_kind, engine=engine)
+                except ValueError as exc:
+                    yield {"type": "error", "code": "chart_data", "message": str(exc)}
+                    return
                 art_id = uuid.uuid4().hex
                 is_interactive = chart_kind == "interactive"
                 ext = "html" if is_interactive else "png"

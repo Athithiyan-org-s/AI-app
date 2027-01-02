@@ -47,34 +47,25 @@ def detect_chart_request(prompt: str) -> str | None:
 def parse_inline_chart_spec(prompt: str, chart_type: str) -> dict[str, Any] | None:
     """Deterministically extract exact labels, values, and units from inline prompt data."""
     # Match pairs like Q1=120, Q2=150 or Jan: 45.5, Feb: 60 or "North $120k"
-    pairs = re.findall(r"\b([A-Za-z0-9_./-]+)\s*[:=]\s*([$€£₹]?\s*-?\d+(?:\.\d+)?)\s*([%kKmMbB]?)\b", prompt)
+    pairs = re.findall(
+        r"\b([\w./-]+)\s*[:=]\s*([$\u20ac\u00a3\u20b9]?)\s*"
+        r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)([%kKmMbB]?)(?!\w|,\d|\.\d)", prompt
+    )
     if len(pairs) >= 2:
-        labels: list[str] = []
-        values: list[float] = []
-        unit = ""
-        for lbl, num_s, suf in pairs:
-            clean_num = re.sub(r"[^0-9.\-]", "", num_s)
-            if not clean_num:
-                continue
-            val = float(clean_num)
-            if not unit:
-                cur_m = re.match(r"^\s*([$€£₹])", num_s)
-                if cur_m:
-                    unit = cur_m.group(1)
-                elif suf:
-                    unit = suf
-            labels.append(lbl)
-            values.append(val)
-        if len(values) >= 2:
-            return {
-                "title": "Data Visualization",
-                "chart_type": chart_type,
-                "labels": labels,
-                "series": [{"name": "Value", "values": values}],
-                "x_label": "Category",
-                "y_label": f"Value ({unit})" if unit else "Value",
-                "unit": unit,
-            }
+        currencies = {cur for _, cur, _, _ in pairs if cur}
+        percentages = [suffix == "%" for _, _, _, suffix in pairs]
+        if len(currencies) > 1 or (any(percentages) and (currencies or not all(percentages))):
+            raise ValueError("Please use the same unit for all chart values.")
+        unit = next(iter(currencies), "%" if all(percentages) else "")
+        scales = {"k": 1000, "m": 1000000, "b": 1000000000}
+        values = [float(n.replace(",", "")) * scales.get(s.lower(), 1) for _, _, n, s in pairs]
+        return {
+            "title": "Data Visualization", "chart_type": chart_type,
+            "labels": [pair[0] for pair in pairs],
+            "series": [{"name": "Value", "values": values}],
+            "x_label": "Category", "y_label": f"Value ({unit})" if unit else "Value",
+            "unit": unit,
+        }
 
     # Match raw number list for histogram (e.g. "histogram of 12, 15, 15, 18, 22, 25, 30")
     if chart_type == "histogram":
@@ -100,7 +91,7 @@ def build_chart_spec(prompt: str, chart_type: str, engine: Any = None) -> dict[s
 
     if engine is not None:
         sys_msg = (
-            "Extract or synthesize a clean JSON chart specification for the user's request. "
+            "Extract only supplied data. Never invent values. Return {} if missing. Produce a clean JSON chart specification for the user's request. "
             "Output ONLY valid JSON with keys: "
             '{"title": str, "chart_type": "bar"|"line"|"pie"|"scatter"|"histogram"|"financial", '
             '"x_label": str, "y_label": str, "unit": str, "labels": [str], '
@@ -118,15 +109,7 @@ def build_chart_spec(prompt: str, chart_type: str, engine: Any = None) -> dict[s
         except Exception:
             pass
 
-    return {
-        "title": "Sample Data Chart",
-        "chart_type": chart_type,
-        "labels": ["Q1", "Q2", "Q3", "Q4"],
-        "series": [{"name": "Series 1", "values": [100, 125, 115, 150]}],
-        "x_label": "Period",
-        "y_label": "Value",
-        "unit": "",
-    }
+    raise ValueError("Please provide chart labels and numeric values.")
 
 
 def render_chart_png(spec: dict[str, Any], out_path: Path) -> dict[str, Any]:
@@ -141,14 +124,17 @@ def render_chart_png(spec: dict[str, Any], out_path: Path) -> dict[str, Any]:
     labels = [str(x) for x in (spec.get("labels") or [])]
     series = [s for s in (spec.get("series") or []) if isinstance(s, dict) and s.get("values")]
     if not series:
-        series = [{"name": "Value", "values": [10, 20, 30]}]
+        raise ValueError("Missing chart values.")
     unit = str(spec.get("unit") or "")
 
     fig, ax = plt.subplots(figsize=(8.2, 4.8), dpi=150)
     palette = ["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"]
 
     if ctype == "pie":
-        vals = [abs(float(v)) for v in series[0]["values"]]
+        vals = [float(v) for v in series[0]["values"]]
+        if min(vals) < 0 or not any(vals):
+            plt.close(fig)
+            raise ValueError("Pie charts require nonnegative values with a positive total.")
         lbls = labels[: len(vals)] or [f"Item {i + 1}" for i in range(len(vals))]
         ax.pie(vals, labels=lbls, autopct="%1.1f%%", startangle=140, colors=palette[: len(vals)])
         ax.axis("equal")
@@ -216,7 +202,9 @@ def render_interactive_chart_html(spec: dict[str, Any], out_path: Path) -> dict[
     """Render a self-contained interactive HTML/SVG chart with hover tooltips."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     title = html_lib.escape(str(spec.get("title") or "Interactive Chart"))
-    spec_json = json.dumps(spec, ensure_ascii=False)
+    if not spec.get("series") or not spec["series"][0].get("values"):
+        raise ValueError("Missing chart values.")
+    spec_json = json.dumps(spec, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
     doc = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <style>body{{margin:0;padding:24px;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0}}
@@ -228,23 +216,24 @@ h2{{margin:0 0 14px;font-size:18px}}svg{{width:100%;height:340px;display:block}}
 const spec = {spec_json};
 const svg = document.getElementById("chart");
 const tip = document.getElementById("tip");
-const vals = (spec.series?.[0]?.values || [10, 20, 30]).map(Number);
+const vals = spec.series[0].values.map(Number);
 const labels = spec.labels?.length ? spec.labels : vals.map((_, i) => "Item " + (i + 1));
-const maxV = Math.max(...vals, 1);
+const minV = Math.min(...vals, 0), maxV = Math.max(...vals, 0);
 const padL = 52, padB = 36, padT = 20, w = 720 - padL - 20, h = 340 - padT - padB;
 const bw = w / Math.max(vals.length, 1);
 vals.forEach((v, i) => {{
-  const bh = (v / maxV) * h;
+  const scale = h / (maxV - minV || 1);
+  const bh = Math.abs(v) * scale;
   const x = padL + i * bw + bw * 0.18;
-  const y = padT + h - bh;
+  const y = padT + (maxV - Math.max(v, 0)) * scale;
   const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
   rect.setAttribute("x", x); rect.setAttribute("y", y);
-  rect.setAttribute("width", Math.max(12, bw * 0.64)); rect.setAttribute("height", Math.max(2, bh));
+  rect.setAttribute("width", bw * 0.64); rect.setAttribute("height", bh);
   rect.setAttribute("rx", "4"); rect.setAttribute("fill", "#3b82f6");
   rect.addEventListener("mouseenter", () => {{ tip.textContent = labels[i] + ": " + v + (spec.unit || ""); }});
   svg.appendChild(rect);
   const tx = document.createElementNS("http://www.w3.org/2000/svg", "text");
-  tx.setAttribute("x", x + Math.max(12, bw * 0.64) / 2); tx.setAttribute("y", 340 - 12);
+  tx.setAttribute("x", x + bw * 0.64 / 2); tx.setAttribute("y", 340 - 12);
   tx.setAttribute("text-anchor", "middle"); tx.setAttribute("fill", "#cbd5e1"); tx.setAttribute("font-size", "12");
   tx.textContent = labels[i] || "";
   svg.appendChild(tx);
