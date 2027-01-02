@@ -422,7 +422,24 @@ sealed class Launcher : Form {
             bool restart=backend;
             frontend=backend=false;
             if(restart&&!Owned()){
-                tray.ShowBalloonTip(6000,App,"The backend was started separately. Restart it from its owner to load backend changes.",ToolTipIcon.Info);
+                bool canTakeover=false;
+                try{
+                    string gs=new WebClient().DownloadString(Url+"/api/generation-state");
+                    canTakeover=gs.Contains("\"request_id\":null")||gs.Contains("\"request_id\": null");
+                }catch{canTakeover=true;}
+                string stopScript=Path.Combine(Root,"Stop-Local.ps1");
+                if(canTakeover && File.Exists(stopScript)){
+                    var stopInfo=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+                        "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+stopScript+"\""){
+                        WindowStyle=ProcessWindowStyle.Hidden,UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Root
+                    };
+                    using(var sp=Process.Start(stopInfo)){if(sp!=null)sp.WaitForExit(15000);}
+                    for(int i=0;i<20&&Healthy()&&!quitting;i++)await Task.Delay(300);
+                    if(!quitting && !Healthy()){
+                        ready=false; restarting=false; Start(); return;
+                    }
+                }
+                tray.ShowBalloonTip(6000,App,"The backend is busy with an active response. Restart when idle to load backend changes.",ToolTipIcon.Info);
             }
             if(restart&&Owned()){
                 StopOwned();

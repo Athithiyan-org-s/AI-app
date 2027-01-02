@@ -5520,7 +5520,7 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
   gap: 4px;
   background: var(--sidebar-bg, #171717);
   transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  overflow: visible;
+  overflow: hidden;
 }
 
 .sidebar .brand {
@@ -6951,6 +6951,11 @@ dialog.confirm-dialog label.confirm-checkbox-row input[type="checkbox"] {
 @media (prefers-reduced-motion: reduce) {
   .thinking-dot { animation: none; }
   .thinking-chevron { transition: none; }
+}
+
+[data-chat-boot="loading"] #welcome,
+[data-chat-boot="offline"] #welcome {
+  display: none !important;
 }
 
 .tf-writing-actions, .tf-writing-header, .code-header { user-select: none; }
