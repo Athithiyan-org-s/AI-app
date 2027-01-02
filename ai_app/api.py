@@ -3370,11 +3370,25 @@ def _build_generation_response(
         if failure_event:
             yield emit({"type":"error", "code":"generation_failed", "message":"The response could not be completed."})
 
+    detached = threading.Event()
+    started = threading.Event()
+    handoff = threading.Lock()
+
+    class ChatResponse(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                with handoff:
+                    detached.set()
+                    if admission and not started.is_set():
+                        generation_state.fail(req_id)
+
     def coordinated_stream():
         # Keep the producer alive across an HTTP disconnect. Refresh reads the
         # durable checkpoint and never submits another inference request.
         import queue
-        events = queue.SimpleQueue()
+        events = queue.Queue(maxsize=128)
         if not admission and not generation_state.begin(req_id, chat_id, target_message_id, continue_base, getattr(req, 'idempotency_key', None)):
             yield json.dumps({"type": "error", "code": "busy", "message": "Another response is active."}) + "\n"
             return
@@ -3414,7 +3428,12 @@ def _build_generation_response(
                 nonlocal published_sequence
                 published_sequence+=1
                 event["sequence"]=published_sequence
-                events.put(event)
+                while not detached.is_set():
+                    try:
+                        events.put(event, timeout=0.25)
+                        return
+                    except queue.Full:
+                        continue
             terminal = {"type": "error", "code": "stream_interrupted", "message": "Response interrupted."}
             locked = False
             try:
@@ -3487,25 +3506,33 @@ def _build_generation_response(
                 enqueue(terminal)
 
         try:
-            threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+            with handoff:
+                if detached.is_set():
+                    generation_state.fail(req_id)
+                    return
+                threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+                started.set()
         except RuntimeError:
             generation_state.fail(req_id)
             yield json.dumps({"type": "error", "code": "busy", "message": "Please retry shortly."}) + "\n"
             return
-        while True:
-            try:
-                event = events.get(timeout=10)
-            except queue.Empty:
-                yield "\n"  # Transport keepalive, not a sequenced progress update.
-                continue
-            event.setdefault("attempt_id",f"{req_id}:0")
-            event.update(request_id=req_id, chat_id=chat_id, target_message_id=target_message_id,
-                         branch_id=branch_id, revision_id=getattr(req,"source_version_id",None))
-            yield json.dumps(event, ensure_ascii=False) + "\n"
-            if event["type"] in ("error", "done", "cancelled"):
-                return
+        try:
+            while True:
+                try:
+                    event = events.get(timeout=10)
+                except queue.Empty:
+                    yield "\n"  # Transport keepalive, not a sequenced progress update.
+                    continue
+                event.setdefault("attempt_id",f"{req_id}:0")
+                event.update(request_id=req_id, chat_id=chat_id, target_message_id=target_message_id,
+                             branch_id=branch_id, revision_id=getattr(req,"source_version_id",None))
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+                if event["type"] in ("error", "done", "cancelled"):
+                    return
+        finally:
+            detached.set()
 
-    return StreamingResponse(
+    return ChatResponse(
         coordinated_stream(),
         media_type="application/x-ndjson",
         headers={
@@ -3966,7 +3993,14 @@ class GenerationQueue:
         self._finish(request_id, "failed")
 
 
-generation_state = GenerationQueue()
+def _chat_capacity():
+    try:
+        return max(1, min(16, int(os.getenv("THINKFRAME_CHAT_CAPACITY", "4"))))
+    except ValueError:
+        return 4
+
+
+generation_state = GenerationQueue(_chat_capacity())
 
 
 @app.get("/api/generation-state")

@@ -520,3 +520,53 @@ def test_admit_before_writing_and_release_failed_requests(client, monkeypatch):
     with patch.object(api, "_prepare_chat") as prepare:
         assert client.post("/api/chat", json=body).status_code == 409
         prepare.assert_not_called()
+
+
+def test_queued_cancel_does_not_interrupt_worker(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    queue = api.GenerationQueue(2)
+    monkeypatch.setattr(api, "generation_state", queue)
+    entered, release, waiting = Event(), Event(), Event()
+    first, second = [client.post("/api/chats", json={"title": title}).json()["id"]
+                     for title in ("First", "Second")]
+    original_wait = queue.wait_turn
+
+    def observe(request_id, timeout):
+        if timeout:
+            waiting.set()
+        return original_wait(request_id, timeout)
+
+    def stream(messages, **kwargs):
+        entered.set()
+        assert release.wait(15)
+        yield from _fake_stream("The first response is complete.")(messages, **kwargs)
+
+    def submit(chat):
+        return _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": chat, "message": "Describe the difference between a lake and a river.",
+            "use_web_search": False, "use_memory": False,
+        }))
+
+    monkeypatch.setattr(queue, "wait_turn", observe)
+    with patch.object(api.engine, "stream_chat", side_effect=stream) as worker, ThreadPoolExecutor(2) as pool:
+        a = pool.submit(submit, first)
+        try:
+            assert entered.wait(8)
+            b = pool.submit(submit, second)
+            assert waiting.wait(8)
+            second_id = queue.status(second)["request_id"]
+            assert second_id and second_id != queue.status(first)["request_id"]
+            assert client.post("/api/chat/cancel", json={
+                "request_id": second_id, "conversation_id": second,
+            }).json()["cancelled"]
+            events = b.result(timeout=5)
+            assert any(e.get("phase") == "queued" for e in events)
+            assert events[-1]["type"] == "cancelled"
+            assert queue.status(first)["request_id"]
+        finally:
+            release.set()
+        assert a.result(timeout=8)[-1]["type"] == "done"
+        assert worker.call_count == 1
+        assert not queue.status()["request_id"]
