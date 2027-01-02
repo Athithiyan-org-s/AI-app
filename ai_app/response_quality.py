@@ -210,7 +210,10 @@ def build_system_prompt(
         task_notes.append("Separate input, stripped value and comparison key. Append the stripped value, not the original input. Verify expected example results by tracing each transformation.")
     if c.get("case_sensitive_keys"):
         task_notes.append("Use case-sensitive comparisons and membership keys. Remove earlier case folding from keys and demonstrate distinct case variants in examples. Keep other requested transformations.")
+    if c.get("single_python_block"):
+        task_notes.append("Return one fenced Python block containing the entire implementation and any requested examples. Do not split the block or append explanations.")
     if c.get("assert_count"):
+        task_notes.append("Use test inputs with easy-to-verify expected values. Use actual executable assert statements, never ellipses in numbers or pseudocode. Check exceptions using try/except.")
         task_notes.append(f"Include at least {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
     if c.get("bullet_count"):
         task_notes.append("Use exactly "+str(c["bullet_count"])+" short Markdown bullets. No sub-bullets or separate headings.")
@@ -608,6 +611,25 @@ _RESTART_INTRO_RE = re.compile(
 )
 
 
+def resumed_code_prefix(prefix: str, suffix: str) -> str:
+    """Discard a truncated line only when the model restarted that same statement."""
+    if not has_unclosed_code_fence(prefix) or prefix.endswith("\n"):
+        return prefix
+    previous = prefix.rsplit("\n", 1)[-1]
+    resumed = suffix.lstrip("\r\n").split("\n", 1)[0]
+    if not resumed.startswith((" ", "\t")) or len(previous.strip()) < 8:
+        return prefix
+    if re.match(r"^\s*(?:raise\s+\w+\(|return\s+|(?:\w+\.)*\w+\s*=\s*)", previous):
+        try:
+            ast.parse(previous.strip())
+            return prefix  # Never remove a complete statement.
+        except SyntaxError:
+            pass
+        if previous.strip()[:8] == resumed.strip()[:8]:
+            return prefix[:-len(previous)]
+    return prefix
+
+
 def validate_continuation_segment(existing: str, segment: str) -> tuple[bool, str]:
     """Validate that a continuation segment coherently extends existing text."""
     seg = (segment or "").strip()
@@ -726,7 +748,11 @@ def contract_errors(text, c):
             errors.append(f"contract:{key}={c[key]}")
     if "max_words" in c and word_count(text)>c["max_words"]:
         errors.append("contract:maximum_word_count")
-    if c.get("assert_count") or c.get("case_sensitive_keys") or c.get("trim_output"):
+    if c.get("single_python_block"):
+        blocks = _CODE_BLOCK_RE.findall(text)
+        if len(blocks) != 1 or blocks[0][0].lower() not in ("py", "python", ""):
+            errors.append("contract:single_python_block")
+    if c.get("single_python_block") or c.get("assert_count") or c.get("case_sensitive_keys") or c.get("trim_output"):
         snippets = [b for lang,b in _CODE_BLOCK_RE.findall(text) if lang.lower() in ("python","py","")]
         try:
             tree = ast.parse("\n".join(snippets) if snippets else text)
@@ -1036,6 +1062,8 @@ def validate_response_quality(
         i.startswith(("contract:", "unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
         for i in issues
     )
+    if "contract:invalid_python" in issues or "contract:single_python_block" in issues:
+        hints.append("Rewrite the complete solution as a single syntactically valid Python block. Check indentation and finish all strings and expressions. Use simple test inputs and exact expected values.")
     if "contract:bullet_count" in issues:
         hints.append(f"Return exactly {c['bullet_count']} top-level Markdown bullets, each starting with '- '.")
     if "contract:unrequested_commitment" in issues:

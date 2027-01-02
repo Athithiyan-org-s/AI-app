@@ -54,6 +54,7 @@ from .runtime_id import RUNTIME_ID, BACKEND_ID, backend_current
 from .response_integrity import follows_embedded_directive, analysis_parts, frame_source, isolated_history, quantity_document, suspect_answer, reference, public_metadata
 from .response_quality import (
     causal_guidance,
+    resumed_code_prefix,
     _ONLY_JSON_RE,
     StreamingThinkFilter,
     adapt_delivery,
@@ -2843,7 +2844,7 @@ def _build_generation_response(
         failure_event = None
         retry_count = 0
         exact = mode != "continue" and not json_only and any(route.constraints.get(key) for key in (
-            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","release_safety","visual_exclusions","bullet_count","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
+            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","single_python_block","release_safety","visual_exclusions","bullet_count","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
         validate_before_display = bool(json_only or source_data or exact or (expected_math_val and not route.constraints.get("only_code")))
@@ -3092,6 +3093,12 @@ def _build_generation_response(
                             failure_event = {"type": "error", "code": "stream_interrupted"}
                         last_stats = before_step
                         break
+                    repaired_prefix = resumed_code_prefix(full, candidate_seg)
+                    if repaired_prefix != full and not user_cancelled:
+                        parts[:] = [repaired_prefix]
+                        if not defer_display:
+                            yield emit({"type": "reset"})
+                            yield emit({"type": "delta", "text": repaired_prefix})
                     parts.append(candidate_seg)
                     if not defer_display and not user_cancelled:
                         yield emit({"type": "delta", "text": candidate_seg})

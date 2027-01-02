@@ -147,8 +147,9 @@ $proc = Start-Process -FilePath $PythonExe -ArgumentList $backendArgs -WorkingDi
 
 # 7. Wait for readiness
 $ready = $false
-for ($i = 0; $i -lt 45; $i++) {
-    if ($DesktopSession -and $proc.HasExited) { break }
+$startupTimer = [System.Diagnostics.Stopwatch]::StartNew()
+while ($startupTimer.Elapsed.TotalSeconds -lt 90) {
+    if ($proc.HasExited) { throw "Backend exited during startup (exit $($proc.ExitCode))." }
     Start-Sleep -Milliseconds 500
     try {
         $h = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 5

@@ -141,3 +141,16 @@ def test_bullet_count_requests():
     assert "contract:bullet_count" in failure["issues"] and failure["retryable"]
     assert extract_constraints("Give me 7 concise bullets.")["bullet_count"] == 7
     assert "bullet_count" not in extract_constraints("Use at most three bullet points.")
+
+
+def test_restarted_python_line_and_executable_assertions():
+    from ai_app.response_quality import resumed_code_prefix, contract_errors
+    from ai_app.router import extract_constraints
+
+    base = "\x60\x60\x60python\ndef validate(n):\n"
+    partial = base + '    raise ValueError("argument must'
+    assert resumed_code_prefix(partial, '    raise ValueError("invalid")\n') == base
+    assert resumed_code_prefix(partial, ' be positive")\n') == partial
+    constraints = extract_constraints("Write Python. Include three executable assert examples. Return one Python code block.")
+    assert constraints["assert_count"] == 3 and constraints["single_python_block"]
+    assert "contract:invalid_python" in contract_errors(base + "    return 1...\n\x60\x60\x60", constraints)
