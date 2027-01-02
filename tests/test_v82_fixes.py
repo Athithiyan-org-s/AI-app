@@ -121,3 +121,10 @@ def test_verified_answer_is_not_an_intermediate_or_nearby_number():
     assert check("Answer: **$1,200.00**", "1200")
     assert check("17 * 24 + 19 = 427.", "427")
     assert check("Result: 12.0%", "12%")
+
+
+def test_running_subtotal_and_tax_amount():
+    assert evaluate_math("Calculate 1200 minus 10% discount plus 18% GST. Return only the number.")["result"] == "1274.4"
+    assert evaluate_math("2,500 after a 20% discount, then 5% tax")["result"] == "2100"
+    assert evaluate_math("How much GST on 2500 at 18%?")["result"] == "450"
+    assert evaluate_math("Add 18% GST to 2500")["result"] == "2950"

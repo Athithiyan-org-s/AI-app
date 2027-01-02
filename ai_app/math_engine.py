@@ -146,6 +146,29 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
                     "kind": "reverse_percentage",
                 }
 
+    # Sequential price adjustments use the running subtotal, rounded per invoice line.
+    if len(pcts) >= 2:
+        step = r"(\d+(?:\.\d+)?)\s*%\s*(discount|gst|tax|vat)\b"
+        separator = r"[\s,]+(?:(?:then|apply|add|minus|plus|and|after|a|with|followed by)\s+)*"
+        chain = re.fullmatch(
+            r"(?:calculate\s+|compute\s+|what is\s+)?(?:[$\u20b9\u00a3\u20ac]|inr\s*)?"
+            r"(\d+(?:,\d{3})*(?:\.\d+)?)" + rf"(?:{separator}{step})+" + r"[.?]?",
+            _SUFFIX_RE.sub("", low).strip(),
+        )
+        if chain:
+            subtotal = Decimal(chain[1].replace(",", ""))
+            details = [f"base={subtotal}"]
+            for percent, kind in re.findall(step, low):
+                rate = Decimal(percent)
+                if kind == "discount" and rate > 100:
+                    return None
+                amount = (subtotal * rate / 100).quantize(Decimal("0.01"))
+                subtotal += -amount if kind == "discount" else amount
+                details.append(f"{kind}={amount}")
+            result = format(subtotal, ".2f").rstrip("0").rstrip(".")
+            return {"ok": True, "result": result, "kind": "price_adjustments",
+                    "exact": ", ".join(details + [f"total={result}"])}
+
     # 5. GST / tax / discount forward calculation
     if len(pcts) == 1 and re.search(r"\b(?:gst|tax|vat|discount)\b", low):
         m_amt = re.search(r"(?:\$|rs\.?|inr|₹|€|£)\s*(\d+(?:,\d{3})*(?:\.\d+)?)", low) or re.search(
@@ -161,7 +184,10 @@ def _try_word_problem_math(raw: str) -> dict[str, Any] | None:
             tax_str = str(int(tax_amt)) if tax_amt == int(tax_amt) else f"{tax_amt:.2f}".rstrip("0").rstrip(".")
             return {
                 "ok": True,
-                "result": out_str,
+                "result": tax_str if re.search(
+                    r"\b(?:(?:gst|vat|tax|discount)\s+amount|amount of (?:gst|vat|tax|discount)|"
+                    r"(?:gst|vat|tax|discount) only|how much (?:gst|vat|tax|discount))\b", low
+                ) else out_str,
                 "exact": f"base={amt}, {'discount' if is_disc else 'gst/tax'}={tax_str}, total={out_str}",
                 "kind": "gst_tax_discount",
             }
