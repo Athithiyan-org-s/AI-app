@@ -70,6 +70,9 @@ def split_tasks(text):
             marks.append(m)
     if not 2 <= len(marks) <= 24:
         return "", {}
+    # A Markdown specification document with ## headings above a numbered sub-list is one unified request.
+    if re.search(r"(?m)^#{1,3}\s+\S", text[:marks[0].start()]) and all(len(m.group(2).split()) <= 6 for m in marks):
+        return "", {}
     footer = FOOTER.search(masked, marks[-1].end())
     end = footer.start() if footer else len(text)
     shared = text[:marks[0].start()].strip()
@@ -307,10 +310,13 @@ def run_sections(plan, engine, route, request_id, resources="", stats=None, exec
                 try:
                     execution.acquire(preferred)
                 except RuntimeError:
-                    policy.log.info("section=%d status=worker_unavailable",task.number)
-                    notice="No compatible model is available for this section within the current memory and recovery limits."
-                    yield ("\n\n" if index else "") + (f"### Question {task.number}\n\n" if task.number else "") + notice
-                    continue
+                    if engine.is_running() and engine._resident_role:
+                        execution.role = engine._resident_role
+                    else:
+                        policy.log.info("section=%d status=worker_unavailable",task.number)
+                        notice="No compatible model is available for this section within the current memory and recovery limits."
+                        yield ("\n\n" if index else "") + (f"### Question {task.number}\n\n" if task.number else "") + notice
+                        continue
             variants = languages if len(languages)>1 else [None]
             replies = []
             for lang in variants:
