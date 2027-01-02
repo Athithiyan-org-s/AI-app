@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -439,8 +439,10 @@ class DatabaseManager:
             """))
 
     @contextmanager
-    def session(self) -> Iterator[Session]:
-        with self._write_lock:
+    def session(self, *, read_only: bool = False) -> Iterator[Session]:
+        # Keep the existing write ordering and SQLite connection discipline.
+        concurrent_read = self.is_postgres and read_only
+        with (nullcontext() if concurrent_read else self._write_lock):
             sess = self.SessionLocal()
             if self.is_postgres:
                 # Only retry checkout. Never replay caller statements or commit.
@@ -461,6 +463,8 @@ class DatabaseManager:
                         sess.close()
                         raise
             try:
+                if concurrent_read:
+                    sess.execute(text("SET TRANSACTION READ ONLY"))
                 yield sess
                 sess.commit()
             except Exception:
@@ -553,13 +557,13 @@ class DatabaseManager:
                     {"mid": message_id, "cid": chat_id, "c": content},
                 )
 
-    def search_fts_messages(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    def search_fts_messages(self, query: str, limit: int = 10, *, connection=None) -> list[dict[str, Any]]:
         if not query.strip():
             return []
         safe_q = " ".join(w for w in query.replace('"', " ").split() if w)
         if not safe_q:
             return []
-        with self.engine.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.engine.connect()) as conn:
             if self.is_postgres:
                 rows = conn.execute(
                     text(
@@ -683,10 +687,10 @@ class DatabaseManager:
             rows = q.order_by(Artifact.created_at.asc()).all()
             return [self._artifact_dict(r) for r in rows]
 
-    def list_message_artifacts(self, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    def list_message_artifacts(self, message_ids: list[int], *, session=None) -> dict[int, list[dict[str, Any]]]:
         if not message_ids:
             return {}
-        with self.session() as db:
+        with (nullcontext(session) if session is not None else self.session(read_only=True)) as db:
             rows = db.query(Artifact).filter(
                 Artifact.message_id.in_(message_ids),
                 Artifact.status == "ready",

@@ -201,8 +201,12 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
             constraints["visual_exclusions"] = list(dict.fromkeys("no "+x for x in exclusions))
     if re.search(r"\b(?:with|include|add|show|insert|plus|append)\s+(?:a |the )?(?:grand )?totals? row\b|\bput (?:the )?totals? (?:in|inside) (?:the )?table\b",low):
         constraints["total_row"] = True
-    if "release_safety" in constraints and re.search(r"\b(?:three|3)[ -]bullets?\b",low):
-        constraints["bullet_count"]=3
+    counts = {**word_to_num, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    bullets = re.search(
+        rf"\b([1-9]\d?|{'|'.join(counts)})[ -]+(?:(?:short|brief|concise|markdown)[ -]+)*"
+        r"bullet(?:ed)?(?:[ -]+points?)?s?\b", low)
+    if bullets and not re.search(r"(?:at (?:most|least)|up to|no more than|under|between|or|\d-)\s*$", low[:bullets.start()]):
+        constraints["bullet_count"] = int(bullets[1]) if bullets[1].isdigit() else counts[bullets[1]]
     if re.search(r"\b(?:as a|in a|using a|with a|use a|return a) (?:markdown |comparison )?table\b", low):
         constraints["require_table"] = True
     headings = re.search(r"(?im)^(?:required )?headings:\s*([^\n]+)", low)

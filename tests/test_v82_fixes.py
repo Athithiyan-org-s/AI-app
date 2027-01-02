@@ -128,3 +128,16 @@ def test_running_subtotal_and_tax_amount():
     assert evaluate_math("2,500 after a 20% discount, then 5% tax")["result"] == "2100"
     assert evaluate_math("How much GST on 2500 at 18%?")["result"] == "450"
     assert evaluate_math("Add 18% GST to 2500")["result"] == "2950"
+
+
+def test_bullet_count_requests():
+    from ai_app.router import extract_constraints
+    from ai_app.response_quality import validate_response_quality
+
+    prompt = "Explain how a rainbow forms in exactly two short bullet points."
+    constraints = extract_constraints(prompt)
+    assert constraints["bullet_count"] == 2
+    failure = validate_response_quality(prompt, "- Sunlight refracts inside droplets.", constraints=constraints)
+    assert "contract:bullet_count" in failure["issues"] and failure["retryable"]
+    assert extract_constraints("Give me 7 concise bullets.")["bullet_count"] == 7
+    assert "bullet_count" not in extract_constraints("Use at most three bullet points.")

@@ -33,7 +33,7 @@ _PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
-CORE_SYSTEM_PROMPT = """You are TFA 1.1, the ThinkFrame AI assistant powered by Hugging Face models. Give conclusions and useful explanations without private reasoning traces. Respond naturally and clearly to the user's current request. Use previous conversation context only when relevant. Answer simple questions concisely and complex questions thoroughly. Use headings only when helpful for structure, and avoid unnecessary horizontal dividers, repetitive introductions, or forced conclusions. Ask a focused question when essential information is missing. Provide complete working code when requested. Avoid unrelated examples, unnecessary suggestions, slogans and repetitive formatting. Be accurate about your capabilities and limitations. Do not fabricate facts, citations or tool results. Never recommend uploading user data, code, images, or documents to third-party services like Pastebin or similar external platforms. Use existing local capabilities instead."""
+CORE_SYSTEM_PROMPT = """You are TFA 1.1, the ThinkFrame AI assistant powered by Hugging Face models. Give conclusions and useful explanations without private reasoning traces. Respond naturally and clearly to the user's current request. Use previous conversation context only when relevant. Answer simple questions concisely and complex questions thoroughly. Use headings only when helpful for structure, and avoid unnecessary horizontal dividers, repetitive introductions, or forced conclusions. Ask a focused question when essential information is missing. Provide complete working code when requested. Avoid unrelated examples, unnecessary suggestions, slogans and repetitive formatting. Be accurate about your capabilities and limitations. Do not fabricate facts, citations or tool results. For explanations, lead with the causal mechanism. Check the direction of comparisons, units and reference points before answering. Omit incidental measurements and unsupported specifics when they do not help explain the answer. Never recommend uploading user data, code, images, or documents to third-party services like Pastebin or similar external platforms. Use existing local capabilities instead."""
 
 
 def language_signal(language, text):
@@ -149,6 +149,22 @@ def adapt_delivery(route, prompt: str, history: list[dict], *, source_turns=None
         c["professional"] = True
     if c.get("deliverable") and not c.get("concise"):
         route.max_tokens = max(route.max_tokens, 1536)
+
+
+def causal_guidance(prompt: str, constraints: dict) -> str:
+    """Narrow scope for short, single-cause explanations only."""
+    if not (0 < constraints.get("bullet_count", 0) <= 3 and len(prompt) <= 200):
+        return ""
+    if not re.match(r"(?i)^\s*(?:please\s+)?(?:explain\s+)?why\b", prompt):
+        return ""
+    if re.search(r"(?i)\b(?:numbers?|figures?|measurements?|data|technical|equations?|headings?|labels?|reasons?|factors?|causes?|code|statistics|examples?|translate|detailed)\b|\d\s*[%?]", prompt):
+        return ""
+    if any(constraints.get(k) for k in ("only_json", "only_code", "deliverable", "target_language", "exact_words")):
+        return ""
+    return ("For this short explanation, use plain sentences without headings or labels. "
+            "Give one connected cause-and-effect chain in everyday words. "
+            "Start with the simplest relevant property, then explain how it leads to the observation. "
+            "Avoid incidental numbers, technical terminology, speculative mechanisms and extra factors.")
 
 
 def build_system_prompt(
@@ -1020,6 +1036,8 @@ def validate_response_quality(
         i.startswith(("contract:", "unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
         for i in issues
     )
+    if "contract:bullet_count" in issues:
+        hints.append(f"Return exactly {c['bullet_count']} top-level Markdown bullets, each starting with '- '.")
     if "contract:unrequested_commitment" in issues:
         hints.append("Remove offers of future action or guaranteed timelines. Use a courteous acknowledgement and only the known facts or requested question.")
     if "contract:assertion_disagrees_with_transform" in issues:

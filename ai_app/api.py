@@ -53,6 +53,7 @@ from .media_intent import media_intent
 from .runtime_id import RUNTIME_ID, BACKEND_ID, backend_current
 from .response_integrity import follows_embedded_directive, analysis_parts, frame_source, isolated_history, quantity_document, suspect_answer, reference, public_metadata
 from .response_quality import (
+    causal_guidance,
     _ONLY_JSON_RE,
     StreamingThinkFilter,
     adapt_delivery,
@@ -295,6 +296,9 @@ class ChatMessageReq(BaseModel):
     plugin_requirement_selection: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
+    # Optional first-pass ceiling for temporary requests. Follow-up calls retain
+    # the selected effort budget and normal continuation limits.
+    initial_token_limit: int | None = Field(None, ge=64, le=4096)
     temporary_history: list[dict[str, str]] = Field(default_factory=list, max_length=16)
 
 
@@ -669,7 +673,7 @@ def list_chats(
 ) -> dict[str, Any]:
     from sqlalchemy import func
 
-    with db.session() as sess:
+    with db.session(read_only=True) as sess:
         query = sess.query(
             Chat.id,
             Chat.title,
@@ -741,8 +745,9 @@ def list_chats(
 @app.get("/api/chats/search")
 def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, include_internal: bool = False) -> list[dict[str, Any]]:
     q_clean = q.strip()
+    limit = max(1, min(limit, 100))
     results: dict[str, dict[str, Any]] = {}
-    with db.session() as sess:
+    with db.session(read_only=True) as sess:
         chat_q = sess.query(Chat).filter((Chat.archived == False) | (Chat.archived.is_(None)))
         # Exclude internal benchmark conversations from personal search by default
         if not include_internal:
@@ -771,15 +776,15 @@ def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, in
             }
 
         if q_clean:
-            fts_hits = db.search_fts_messages(q_clean, limit=limit * 2)
+            # Reuse this transaction. Checking out a second connection during
+            # search can exhaust the entire pool when every caller holds one.
+            fts_hits = db.search_fts_messages(q_clean, limit=limit * 2, connection=sess.connection())
+            ids = {hit["chat_id"] for hit in fts_hits}
+            matched = {c.id: c for c in chat_q.filter(Chat.id.in_(ids)).all()} if ids else {}
             for hit in fts_hits:
                 cid = hit["chat_id"]
-                c = sess.get(Chat, cid)
-                if not c or getattr(c, "archived", False):
-                    continue
-                if not include_internal and getattr(c, "classification", "user") not in ("user", None):
-                    continue
-                if project_id and c.project_id != project_id:
+                c = matched.get(cid)
+                if c is None:
                     continue
                 content = hit["content"] or ""
                 idx = content.lower().find(q_clean.lower())
@@ -973,10 +978,10 @@ def _require_user_chat(sess, chat_id: str) -> Chat:
 
 @app.get("/api/chats/{chat_id}")
 def get_chat(chat_id: str) -> dict[str, Any]:
-    with db.session() as sess:
+    with db.session(read_only=True) as sess:
         c = _require_user_chat(sess, chat_id)
         active_msgs, active_branch = _resolve_active_branch_messages(list(c.messages))
-        msg_artifacts = db.list_message_artifacts([m.id for m in active_msgs if m.id is not None])
+        msg_artifacts = db.list_message_artifacts([m.id for m in active_msgs if m.id is not None], session=sess)
         serialized = []
         for m in active_msgs:
             item = _serialize_message(m)
@@ -1315,6 +1320,8 @@ def _turn_images(message):
 @app.post("/api/chat")
 def chat_stream(req: ChatMessageReq):
     _check_saved_effort(req)
+    if req.initial_token_limit is not None and not req.temporary:
+        raise HTTPException(422, "Initial token limits apply only to temporary chats.")
     chat_id = "temporary" if req.temporary else req.chat_id
     admission = uuid.uuid4().hex
     if not generation_state.begin(admission, chat_id, key=req.idempotency_key):
@@ -2772,6 +2779,12 @@ def _build_generation_response(
                 "Reference data: " + reference(references) + "\nUser defaults: " + reference(preferences)
                 + "\nCurrent task:\n" + turn["content"]}
 
+        # Keep short causal explanations focused without rewriting the saved user turn.
+        guidance = causal_guidance(prompt, route.constraints)
+        if guidance and mode == "chat" and not (image_paths or source_data or references or scope):
+            turn = inference_history[-1]
+            inference_history[-1] = {**turn, "content": turn["content"] + " " + guidance}
+
         # Apply dynamic response budget + multi-part task decomposition
         response_budget = getattr(route, "response_budget", None) or route.max_tokens
         task_plan = decompose_prompt(prompt, base_budget=response_budget)
@@ -2830,7 +2843,7 @@ def _build_generation_response(
         failure_event = None
         retry_count = 0
         exact = mode != "continue" and not json_only and any(route.constraints.get(key) for key in (
-            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","release_safety","visual_exclusions","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
+            "total_row","sheet_labels","no_commitments","unquoted_prose","assert_count","release_safety","visual_exclusions","bullet_count","exact_words","max_words","exact_paragraphs","sentence_count","forbidden_words","required_headings","require_table","only_code","example_first","ground_sources"))
         exact = exact or (mode != "continue" and (route.constraints.get("target_language") in ("Tamil","Tanglish")
                                                     or (route.needs_math and not scope and not json_only)))
         validate_before_display = bool(json_only or source_data or exact or (expected_math_val and not route.constraints.get("only_code")))
@@ -2888,9 +2901,10 @@ def _build_generation_response(
                 return
             recovery = execution.recovery
             reasoning_announced = False
+            first_budget = min(response_budget, getattr(req, "initial_token_limit", None) or response_budget)
             for ev in execution.stream(
                 llm_messages,
-                max_tokens=min(response_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
+                max_tokens=min(first_budget, max(512, ctx_budget.context_limit - ctx_budget.used_input_tokens)),
                 temperature=route.temperature,
                 top_p=route.top_p,
                 top_k=route.top_k,
@@ -4841,7 +4855,7 @@ def delete_library_item(kind: str, item_id: str) -> dict[str, Any]:
 
 @app.get("/api/projects")
 def list_projects(include_archived: bool = False) -> list[dict[str, Any]]:
-    with db.session() as sess:
+    with db.session(read_only=True) as sess:
         q = sess.query(Project)
         if not include_archived:
             q = q.filter((Project.archived == False) | (Project.archived.is_(None)))
