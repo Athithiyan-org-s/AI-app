@@ -81,3 +81,48 @@ def test_playwright_ui_controls_and_modals():
 
     assert console_errors == [], f"Console errors: {console_errors}"
     assert failed_requests == [], f"Failed requests: {failed_requests}"
+
+
+def test_sidebar_preferences_across_drawer_search_and_refresh():
+    """Use a fresh Edge profile. No owner writes or inference."""
+    from playwright.sync_api import expect
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        try:
+            desktop = {"width": 1280, "height": 800}
+            page = browser.new_page(viewport=desktop)
+            page.goto(BASE, wait_until="domcontentloaded")
+            page.locator("#message").wait_for()
+            toggle = page.locator("#close-sidebar")
+            opener = page.locator("#open-sidebar")
+            toggle.click()
+
+            def assert_collapsed():
+                expect(toggle).to_have_attribute("aria-expanded", "false")
+                expect(toggle).to_have_accessible_name("Expand sidebar")
+                expect(opener).to_have_attribute("aria-expanded", "false")
+                expect(page.locator("#sidebar")).to_have_css("width", "52px")
+
+            assert_collapsed()
+            page.set_viewport_size({"width": 390, "height": 800})
+            opener.click()
+            expect(toggle).to_be_focused()
+            expect(opener).to_have_attribute("aria-expanded", "true")
+            search = page.locator("#brand-search-btn")
+            search.click()
+            expect(page.locator("#search-modal-input")).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(search).to_be_focused()
+            toggle.click()
+            expect(opener).to_be_focused()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.set_viewport_size(desktop)
+            assert_collapsed()
+            page.reload(wait_until="domcontentloaded")
+            assert_collapsed()
+            toggle.press("Enter")
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(toggle).to_have_accessible_name("Collapse sidebar")
+        finally:
+            browser.close()

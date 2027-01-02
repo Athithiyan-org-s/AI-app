@@ -9,8 +9,12 @@ from starlette.datastructures import Headers
 _authorized = ContextVar("evaluation_authorized", default=False)
 
 
+def evaluation_active():
+    return _authorized.get()
+
+
 def require_evaluator():
-    if not _authorized.get():
+    if not evaluation_active():
         raise HTTPException(403, "Evaluation access required.")
 
 

@@ -240,7 +240,7 @@ plugins_mgr = PluginsManager(db, connector_registry.creds)
 workflow_engine = CrossAppWorkflowEngine(connector_registry, dev_agent)
 voice_engine = LocalVoiceEngine(CONFIG)
 
-from .evaluation_scope import EvaluationScope, require_evaluator
+from .evaluation_scope import EvaluationScope, evaluation_active, require_evaluator
 
 app = FastAPI(title="ThinkFrame AI V3", version="3.0.0")
 app.add_middleware(EvaluationScope)
@@ -4109,7 +4109,12 @@ class GenerationQueue:
         self._active = {}
         self._recent = {}
         self._draining = False
-        self._last = "idle"
+        self._last = {False: "idle", True: "idle"}
+
+    def has_work(self):
+        """Worker residency and shutdown must consider every scope."""
+        with self._condition:
+            return bool(self._active)
 
     def begin(self, request_id, chat_id, target=None, base="", key=None):
         with self._condition:
@@ -4117,6 +4122,7 @@ class GenerationQueue:
                     or any(item.chat_id == chat_id for item in self._active.values())):
                 return False
             item = GenerationState()
+            item.evaluation = evaluation_active()
             item._recent = self._recent  # begin is serialized across all conversations
             if not item.begin(request_id, chat_id, target, base, key):
                 return False
@@ -4143,9 +4149,9 @@ class GenerationQueue:
     def status(self, conversation_id=None):
         with self._condition:
             for item in self._active.values():
-                if not conversation_id or item.chat_id == conversation_id:
+                if item.evaluation == evaluation_active() and (not conversation_id or item.chat_id == conversation_id):
                     return item.status()
-            return {"state": "idle" if conversation_id else self._last, "request_id": None, "chat_id": None}
+            return {"state": "idle" if conversation_id else self._last[evaluation_active()], "request_id": None, "chat_id": None}
 
     def wait_turn(self, request_id, timeout):
         with self._condition:
@@ -4159,7 +4165,9 @@ class GenerationQueue:
     def snapshot(self, chat_id, request_id, *args, **kwargs):
         with self._condition:
             item = self._active.get(request_id)
-            return item.snapshot(chat_id, request_id, *args, **kwargs) if item else None
+            if not item or item.evaluation != evaluation_active():
+                return None
+            return item.snapshot(chat_id, request_id, *args, **kwargs)
 
     def publish(self, request_id, event):
         with self._condition:
@@ -4181,7 +4189,7 @@ class GenerationQueue:
         with self._condition:
             if item := self._active.pop(request_id, None):
                 item._finish(request_id, state)
-                self._last = state
+                self._last[item.evaluation] = state
                 self._condition.notify_all()
 
     def complete(self, request_id):
@@ -4366,7 +4374,7 @@ def hf_download(req: HFDownloadReq) -> dict[str, Any]:
 
 @app.post("/api/engine/start")
 def engine_start(req: EngineStartReq) -> dict[str, Any]:
-    if generation_state.status().get("request_id"):
+    if generation_state.has_work():
         raise HTTPException(409, "Wait for the active response before loading a model.")
     installed = {p.name:p for p in hf_manager.language_models().values()}
     if req.model_path and Path(req.model_path) not in installed.values():
@@ -4727,13 +4735,13 @@ def _vision_idle_reaper() -> None:
             ):
                 if _GPU_WORKLOAD_LOCK.acquire(blocking=False):
                     try:
-                        if generation_state.status()["request_id"] or time.time() - _LAST_VISION_ACTIVITY_TS < _VISION_IDLE_TIMEOUT_SEC:
+                        if generation_state.has_work() or time.time() - _LAST_VISION_ACTIVITY_TS < _VISION_IDLE_TIMEOUT_SEC:
                             continue
                         if engine.is_running() and engine.telemetry.mmproj_path and engine.telemetry.status != "busy":
                             hw = detect_hardware()
                             # Detaching a projector requires a complete server restart.
                             if (not hw.gpu_vram_total_mb or hw.gpu_vram_free_mb >= 512 or
-                                    generation_state.status()["request_id"]):
+                                    generation_state.has_work()):
                                 continue
                             mpath = Path(engine.telemetry.model_path) if engine.telemetry.model_path else hf_manager.find_primary_instruct_gguf()
                             if mpath and mpath.exists():
@@ -4760,13 +4768,21 @@ def api_generate_image(req: ImageGenReq) -> dict[str, Any]:
                               height=req.height,steps=req.steps,seed=req.seed,chat_id=req.chat_id)
 
 
+def _visible_images(sess, *, evaluation=False):
+    query = sess.query(GeneratedImage)
+    if evaluation:
+        require_evaluator()
+        chats = sess.query(Chat.id).filter(Chat.classification != "user")
+        return query.filter(GeneratedImage.chat_id.in_(chats))
+    chats = sess.query(Chat.id).filter((Chat.classification == "user") | Chat.classification.is_(None))
+    return query.filter(GeneratedImage.chat_id.is_(None) | GeneratedImage.chat_id.in_(chats))
+
+
 @app.get("/api/images")
 def list_generated_images() -> list[dict[str, Any]]:
     with db.session(read_only=True) as sess:
-        internal_chat_ids = sess.query(Chat.id).filter(Chat.classification.isnot(None), Chat.classification != "user")
         rows = (
-            sess.query(GeneratedImage)
-            .filter((GeneratedImage.chat_id.is_(None)) | (~GeneratedImage.chat_id.in_(internal_chat_ids)))
+            _visible_images(sess)
             .order_by(GeneratedImage.created_at.desc())
             .limit(50)
             .all()
@@ -4790,7 +4806,8 @@ def list_generated_images() -> list[dict[str, Any]]:
 def get_generated_image_file(filename: str):
     match = re.fullmatch(r"([a-f0-9]{32})\.png",filename)
     with db.session() as sess:
-        path = _image_path(sess.get(GeneratedImage,match[1])) if match else None
+        images = _visible_images(sess, evaluation=evaluation_active())
+        path = _image_path(images.filter_by(id=match[1]).one_or_none()) if match else None
     if not path:
         raise HTTPException(404,"Image unavailable")
     return FileResponse(path,media_type="image/png",headers={"Cache-Control":"private, no-cache","X-Content-Type-Options":"nosniff"})
@@ -4990,10 +5007,8 @@ def list_library(q: str = "", kind: str = "all") -> list[dict[str, Any]]:
                     "url": f"/api/documents/{doc.id}/download",
                 })
         if kind in ("all", "image"):
-            internal_chat_ids = sess.query(Chat.id).filter(Chat.classification.isnot(None), Chat.classification != "user")
             img_rows = (
-                sess.query(GeneratedImage)
-                .filter((GeneratedImage.chat_id.is_(None)) | (~GeneratedImage.chat_id.in_(internal_chat_ids)))
+                _visible_images(sess)
                 .order_by(GeneratedImage.created_at.desc())
                 .limit(100)
                 .all()

@@ -134,3 +134,68 @@ def test_evaluation_client_only_sends_credentials_to_local_chat_api(monkeypatch)
                 "http://127.0.0.1:8000/api/plugins"):
         with pytest.raises(ValueError):
             authorize_evaluation(Request(url))
+
+
+def test_live_evaluation_queue_does_not_replace_personal_state(monkeypatch):
+    from fastapi import FastAPI
+    from ai_app import api
+    from ai_app.evaluation_scope import EvaluationScope
+
+    queue = api.GenerationQueue()
+    monkeypatch.setattr(api, "generation_state", queue)
+    app = FastAPI()
+    app.add_middleware(EvaluationScope)
+    app.get("/state")(api.generation_state_endpoint)
+    app.post("/cancel")(api.cancel_chat)
+
+    @app.post("/reserve")
+    def reserve():
+        return queue.begin("internal-run", "internal-chat")
+
+    key = os.urandom(32).hex()
+    monkeypatch.setenv("THINKFRAME_EVAL_TOKEN", key)
+    private = TestClient(app)
+    evaluator = TestClient(app, headers={"X-ThinkFrame-Evaluation": key})
+    assert evaluator.post("/reserve").json()
+    assert queue.has_work()
+    assert queue.snapshot("internal-chat", "internal-run", 0, 0) is None
+    assert evaluator.get("/state").json()["request_id"] == "internal-run"
+    assert private.get("/state").json()["request_id"] is None
+    assert private.get("/state?conversation_id=internal-chat").json()["state"] == "idle"
+    assert not private.post("/cancel", json={"conversation_id": "internal-chat",
+                                             "request_id": "internal-run"}).json()["cancelled"]
+    assert queue.begin("personal-run", "personal-chat")
+    assert private.get("/state").json()["request_id"] == "personal-run"
+    assert evaluator.get("/state?conversation_id=personal-chat").json()["request_id"] is None
+    queue.complete("internal-run")
+    assert private.get("/state").json()["request_id"] == "personal-run"
+    queue.cancel("personal-run")
+    assert evaluator.get("/state").json()["state"] == "completed"
+
+
+def test_image_download_uses_the_same_scope_as_library(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from PIL import Image
+    from ai_app import api
+    from ai_app.database import Chat, DatabaseManager, GeneratedImage
+    db = DatabaseManager(tmp_path / "images.sqlite", database_url="sqlite://")
+    monkeypatch.setattr(api, "db", db)
+    monkeypatch.setattr(api, "CONFIG", SimpleNamespace(generated_images_dir=tmp_path))
+    client = TestClient(api.app)
+    key = os.urandom(32).hex()
+    monkeypatch.setenv("THINKFRAME_EVAL_TOKEN", key)
+    for kind in ("user", "evaluation"):
+        image_id = os.urandom(16).hex()
+        path = tmp_path / (image_id + ".png")
+        Image.new("RGB", (2, 2), "red").save(path)
+        with db.session() as session:
+            session.add(Chat(id=kind, classification=kind))
+            session.flush()
+            session.add(GeneratedImage(id=image_id, chat_id=kind, prompt="test", file_path=str(path)))
+        url = "/api/images/file/" + path.name
+        response = client.get(url)
+        if kind == "evaluation":
+            assert response.status_code == 404
+            response = client.get(url, headers={"X-ThinkFrame-Evaluation": key})
+        assert response.status_code == 200 and response.content == path.read_bytes()
+    db.close()

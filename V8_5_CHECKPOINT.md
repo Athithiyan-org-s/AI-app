@@ -45,3 +45,9 @@ Read headers and sizes, no load or promotion. All five GGUF files have chat temp
 | diffusion | v1-5-pruned-emaonly.safetensors 4265146304 | illustration |
 
 No tenth independent model identified under the configured model root. Next verify the desktop/mobile sidebar regression and scope generation events and runtime resources. No stage counts inferred from automated tests.
+
+## Follow-up from 2228f2a
+
+Reproduced private status exposing an internal request ID and direct image URL returning 200 for hidden evaluation data. Queue captures scope on admission, filters status/replay, separates terminal state and retains global has_work for worker shutdown and model residency. Shared visible image query now checks scope for list, library and PNG download. No change to owner content. Tests cover two active scopes, cancellation denial, replay denial, terminal state and byte-exact image downloads. 108 backend regressions passed before image change. 19 relevant tests passed afterwards. Edge sidebar test passed on live application at desktop 1280 and mobile viewport 390, including search focus, Escape, collapse, reload and keyboard expansion. Independent ASGI account probe on local PostgreSQL thinkframe_benchmark passed isolation, revocation and two simultaneous persisted calculations. Distinct accounts 1/2/3/5 history p95 ms 7.8/10.6/57.4/69.5. These are short bursts. No sustained inference capacity established.
+
+Next verify scoped generation end-to-end in isolated PostgreSQL, response quality, recovery and staged evaluation. No native desktop acceptance inferred from Edge.

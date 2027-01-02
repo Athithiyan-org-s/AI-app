@@ -63,7 +63,7 @@ def main(session, address, port):
                     minutes = int((root / "idle").read_text("ascii"))
                 except (OSError, ValueError):
                     minutes = 0
-                busy = bool(generation_state.status()["request_id"])
+                busy = generation_state.has_work()
                 locked = engine.workload.acquire(blocking=False)
                 try:
                     if busy or not locked or not server.started:
