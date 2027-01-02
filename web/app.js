@@ -834,11 +834,30 @@ async function refresh(opts = {}) {
   return run;
 }
 
+async function archivedChats() {
+  const chats = new Map();
+  const cursors = new Set();
+  let cursor = "";
+  do {
+    cursors.add(cursor);
+    const page = await api("/api/chats?include_archived=true&archived_only=true&limit=100" +
+      (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
+    for (const chat of Array.isArray(page) ? page : page?.chats || []) {
+      if (chat.archived) chats.set(chat.id, chat);
+    }
+    cursor = page?.next_cursor;
+  } while (cursor && !cursors.has(cursor));
+  return [...chats.values()];
+}
+
 async function loadMoreChats() {
   if (_loadingMoreChats || !state.chatsNextCursor) return;
   _loadingMoreChats = true;
+  const cursor = state.chatsNextCursor;
+  const seq = _refreshSeq;
   try {
     const res = await api(`/api/chats?limit=30&cursor=${encodeURIComponent(state.chatsNextCursor)}`);
+    if (seq !== _refreshSeq || cursor !== state.chatsNextCursor) return;
     const more = Array.isArray(res) ? res : (res?.chats || []);
     if (more.length) {
       const seen = new Set(state.chats.map(c => c.id));
@@ -5821,8 +5840,7 @@ async function loadSettingsArchivedChats() {
   if (!box) return;
   box.textContent = "Loading…";
   try {
-    const res = await api("/api/chats?include_archived=true");
-    const list = (res?.chats || []).filter(c => c.archived);
+    const list = await archivedChats();
     box.replaceChildren();
     if (!list.length) { box.textContent = "No archived conversations."; return; }
     for (const c of list) {
@@ -8944,8 +8962,7 @@ async function openArchivedDialog() {
   if (!dlg || !box) return;
   dlg.showModal();
   try {
-    const all = await api("/api/chats?include_archived=true");
-    const archived = (Array.isArray(all) ? all : (all?.chats || [])).filter(c => c.archived);
+    const archived = await archivedChats();
     box.replaceChildren();
     if (!archived.length) {
       box.textContent = "No archived conversations.";

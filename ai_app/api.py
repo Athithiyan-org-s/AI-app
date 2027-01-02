@@ -665,7 +665,10 @@ def list_chats(
     limit: int = 30,
     cursor: str | None = None,
     include_internal: bool = False,
+    archived_only: bool = False,
 ) -> dict[str, Any]:
+    from sqlalchemy import func
+
     with db.session() as sess:
         query = sess.query(
             Chat.id,
@@ -677,7 +680,9 @@ def list_chats(
             Chat.created_at,
             Chat.updated_at,
         )
-        if not include_archived:
+        if archived_only:
+            query = query.filter(Chat.archived.is_(True))
+        elif not include_archived:
             query = query.filter((Chat.archived == False) | (Chat.archived.is_(None)))
         # Exclude internal benchmark conversations from personal history by default
         if not include_internal:
@@ -686,29 +691,29 @@ def list_chats(
             query = query.filter(Chat.project_id == (project_id or None))
         if q.strip():
             query = query.filter(Chat.title.ilike(f"%{q.strip()}%"))
-        # Cursor-based pagination: decode cursor (base64 of "updated_at|id")
+        # All sort keys must participate in the seek, including pinned status.
+        pinned = func.coalesce(Chat.pinned, False)
         if cursor:
             try:
-                decoded = base64.b64decode(cursor).decode("utf-8")
-                parts = decoded.split("|", 1)
-                if len(parts) == 2:
+                parts = base64.b64decode(cursor, validate=True).decode("utf-8").split("|")
+                if len(parts) == 2:  # legacy cursor
                     cursor_ts, cursor_id = parts
-                    # Keyset pagination: fetch items strictly after the cursor
-                    query = query.filter(
-                        (Chat.updated_at < cursor_ts)
-                        | (
-                            (Chat.updated_at == cursor_ts)
-                            & (Chat.id < cursor_id)
-                        )
-                    )
-            except Exception:
-                # Invalid cursor: ignore and fetch from beginning
-                pass
-        rows = (
-            query.order_by(Chat.pinned.desc(), Chat.updated_at.desc(), Chat.id.desc())
-            .limit(max(1, min(limit, 100)))
-            .all()
-        )
+                    was_pinned = bool(sess.query(Chat.pinned).filter(Chat.id == cursor_id).scalar())
+                else:
+                    flag, cursor_ts, cursor_id = parts
+                    if flag not in ("0", "1"):
+                        raise ValueError
+                    was_pinned = flag == "1"
+            except (ValueError, UnicodeError):
+                raise HTTPException(400, "Invalid conversation cursor.") from None
+            older = (Chat.updated_at < cursor_ts) | (
+                (Chat.updated_at == cursor_ts) & (Chat.id < cursor_id)
+            )
+            query = query.filter((~pinned | older) if was_pinned else (~pinned & older))
+        size = max(1, min(limit, 100))
+        rows = query.order_by(pinned.desc(), Chat.updated_at.desc(), Chat.id.desc()).limit(size + 1).all()
+        has_more = len(rows) > size
+        rows = rows[:size]
         results = [
             {
                 "id": r.id,
@@ -724,10 +729,10 @@ def list_chats(
         ]
         # Compute next cursor from the last row
         next_cursor = None
-        if results:
+        if has_more:
             last = results[-1]
             encoded = base64.b64encode(
-                f"{last['updated_at']}|{last['id']}".encode("utf-8")
+                f"{int(last['pinned'])}|{last['updated_at']}|{last['id']}".encode("utf-8")
             ).decode("utf-8")
             next_cursor = encoded
         return {"chats": results, "next_cursor": next_cursor}

@@ -570,3 +570,25 @@ def test_queued_cancel_does_not_interrupt_worker(client, monkeypatch):
         assert a.result(timeout=8)[-1]["type"] == "done"
         assert worker.call_count == 1
         assert not queue.status()["request_id"]
+
+
+def test_keyset_history_and_archives(client):
+    with api.db.session() as session:
+        session.add_all(api.Chat(id=f"row{i:04}", title="Long title " * 20, pinned=i < 30,
+                                 archived=i >= 330, updated_at=f"2026-01-{1 + i // 20:02}")
+                        for i in range(450))
+
+    def collect(archived):
+        params = {"limit": 30, "archived_only": archived}
+        rows = []
+        for _ in range(16):
+            page = client.get("/api/chats", params=params).json()
+            rows.extend(int(row["id"][3:]) for row in page["chats"])
+            if not page["next_cursor"]:
+                return rows
+            params["cursor"] = page["next_cursor"]
+        pytest.fail("History cursor did not terminate")
+
+    assert collect(False) == list(reversed(range(30))) + list(reversed(range(30, 330)))
+    assert collect(True) == list(reversed(range(330, 450)))
+    assert client.get("/api/chats?cursor=invalid").status_code == 400
