@@ -980,27 +980,41 @@ def _require_user_chat(sess, chat_id: str) -> Chat:
 
 @app.get("/api/chats/{chat_id}")
 def get_chat(chat_id: str) -> dict[str, Any]:
-    with db.session(read_only=True) as sess:
-        c = _require_user_chat(sess, chat_id)
-        active_msgs, active_branch = _resolve_active_branch_messages(list(c.messages))
-        msg_artifacts = db.list_message_artifacts([m.id for m in active_msgs if m.id is not None], session=sess)
-        serialized = []
-        for m in active_msgs:
-            item = _serialize_message(m)
-            if m.id in msg_artifacts:
-                item["artifacts"] = msg_artifacts[m.id]
-            serialized.append(item)
-        return {
-            "id": c.id,
-            "title": c.title,
-            "pinned": bool(c.pinned),
-            "archived": bool(getattr(c, "archived", False)),
-            "project_id": c.project_id,
-            "active_branch": active_branch,
-            "created_at": c.created_at,
-            "updated_at": c.updated_at,
-            "messages": serialized,
-        }
+    from sqlalchemy.exc import InterfaceError, OperationalError
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with db.session(read_only=True) as sess:
+                c = _require_user_chat(sess, chat_id)
+                active_msgs, active_branch = _resolve_active_branch_messages(list(c.messages))
+                msg_artifacts = db.list_message_artifacts([m.id for m in active_msgs if m.id is not None], session=sess)
+                serialized = []
+                for m in active_msgs:
+                    item = _serialize_message(m)
+                    if m.id in msg_artifacts:
+                        item["artifacts"] = msg_artifacts[m.id]
+                    serialized.append(item)
+                return {
+                    "id": c.id,
+                    "title": c.title,
+                    "pinned": bool(c.pinned),
+                    "archived": bool(getattr(c, "archived", False)),
+                    "project_id": c.project_id,
+                    "active_branch": active_branch,
+                    "created_at": c.created_at,
+                    "updated_at": c.updated_at,
+                    "messages": serialized,
+                }
+        except HTTPException:
+            raise
+        except (OperationalError, InterfaceError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.1 * (attempt + 1))
+                continue
+            raise HTTPException(status_code=503, detail="Temporary database connection error. Please retry.") from exc
+    raise HTTPException(status_code=503, detail="Temporary database connection error. Please retry.") from last_exc
 
 
 @app.get("/api/chats/{chat_id}/title")

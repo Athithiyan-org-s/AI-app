@@ -255,3 +255,15 @@ def test_long_markdown_spec_not_split_or_misrouted_and_resident_fallback():
     eng.ensure_resident.side_effect = MemoryError("VRAM full")
     exe = policy.Execution(mgr, eng, MagicMock(), "req1", policy.REASON, "test", 2048)
     assert exe.acquire(policy.REASON) == policy.INSTANT
+
+
+def test_get_chat_retries_transient_db_error_and_returns_503():
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+    from ai_app import api
+
+    client = TestClient(api.app)
+    with patch.object(api.db, "session", side_effect=OperationalError("stmt", {}, Exception("conn reset"))):
+        r = client.get("/api/chats/some_valid_id")
+    assert r.status_code == 503

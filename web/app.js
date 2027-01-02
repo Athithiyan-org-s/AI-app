@@ -2646,14 +2646,30 @@ async function selectChat(id, opts = {}) {
   closePluginsPage({ skipPush: true });
   saveCurrentDraft();
   cancelAudioSession();
+  state.activeLoadController?.abort();
   const loadId = ++state.loadId;
   const restoring=getChatIdFromUrl()===id && (skipPush || document.documentElement.dataset.chatBoot==="offline");
-  if (restoring) chatBoot("loading");
+  if (restoring || !state.selected) chatBoot("loading");
+  const load = new AbortController();
+  state.activeLoadController = load;
+  const deadline=setTimeout(()=>load.abort(),20000);
   try {
-    const load = new AbortController();
-    const deadline=setTimeout(()=>load.abort(),20000);
-    const chat = await api("/api/chats/" + encodeURIComponent(id),{signal:load.signal,cache:"no-store"})
-      .finally(()=>clearTimeout(deadline));
+    let chat = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        chat = await api("/api/chats/" + encodeURIComponent(id),{signal:load.signal,cache:"no-store"});
+        break;
+      } catch (err) {
+        if (loadId !== state.loadId || load.signal.aborted) throw err;
+        const st = err?.httpStatus || err?.status;
+        if (st && [401, 403, 404].includes(st)) throw err;
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
     if (loadId!==state.loadId || (restoring && getChatIdFromUrl()!==id)) return;
     if (!Array.isArray(chat.messages) || String(chat.id)!==String(id)) throw Error("Conversation unavailable.");
     const live = chat.messages?.at(-1)?.role==="user" ?
@@ -2703,6 +2719,7 @@ async function selectChat(id, opts = {}) {
     if (window.matchMedia("(max-width: 900px)").matches) setSidebar(Boolean(restoring && resumeView?.sidebar));
   } catch (error) {
     if (loadId !== state.loadId) return;
+    if (error?.name === "AbortError" && state.activeLoadController !== load) return;
     const is404 = error?.httpStatus === 404 || error?.status === 404;
     if (is404 || [401,403].includes(error?.httpStatus || error?.status)) {
       try {
@@ -2710,6 +2727,11 @@ async function selectChat(id, opts = {}) {
         sessionStorage.removeItem("tfa:pending:"+id);
       } catch {}
       state.drafts.delete(id);
+      if (state.chats.some(c => c.id === id)) {
+        state.chats = state.chats.filter(c => c.id !== id);
+        renderHistory();
+      }
+      void refresh({ force: true });
       updateUrlForChat(null, true);
       newChat(true, { skipPush: true, replaceUrl: true });
       if (!restoring) status("Conversation not found.", true);
@@ -2725,6 +2747,9 @@ async function selectChat(id, opts = {}) {
       return;
     }
     status(error.message, true);
+  } finally {
+    clearTimeout(deadline);
+    if (state.activeLoadController === load) state.activeLoadController = null;
   }
 }
 
