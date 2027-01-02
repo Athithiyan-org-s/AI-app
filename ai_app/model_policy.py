@@ -361,6 +361,10 @@ class Execution:
                 raise
             except Exception as exc:
                 log.info("request=%s role=%s admission=%s",self.request_id,role,type(exc).__name__)
+        if self.engine.is_running() and self.engine._resident_role in inventory:
+            self.role = self.engine._resident_role
+            log.info("request=%s role=%s reason=resident_fallback", self.request_id, self.role)
+            return self.role
         raise RuntimeError("No compatible execution profile")
 
     def reconsider(self):

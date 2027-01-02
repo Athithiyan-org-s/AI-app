@@ -4703,6 +4703,11 @@ function syncSidebar() {
   const sidebar = $("sidebar");
   const expanded = mobile ? sidebar.classList.contains("open") : !document.querySelector(".shell").classList.contains("collapsed");
   const drawerOpen = mobile && expanded;
+  const toggle = $("close-sidebar");
+  toggle.title = mobile ? "Close sidebar" : expanded ? "Collapse sidebar" : "Expand sidebar";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.setAttribute("aria-controls", "sidebar");
+  toggle.setAttribute("aria-expanded", String(expanded));
   document.querySelector("main").inert = drawerOpen;
   sidebar.inert = mobile && !expanded;
   $("backdrop").hidden = !drawerOpen;
@@ -4749,29 +4754,17 @@ function setSidebar(open) {
   if (open && matchMedia("(min-width: 901px)").matches) {
     $("shell")?.classList.remove("collapsed");
     try { localStorage.setItem("ai-app-sidebar-collapsed", "false"); } catch {}
-    document.querySelector("main").inert = false;
-    sidebar.inert = false;
     sidebar.classList.remove("open");
-    $("backdrop").hidden = true;
-    $("open-sidebar").setAttribute("aria-expanded", "true");
-    return;
-  }
-  document.querySelector("main").inert = open;
-  sidebar.inert = !open && matchMedia("(max-width: 900px)").matches;
-  if (!open && wasOpen) $("open-sidebar").focus();
-  sidebar.classList.toggle("open", open);
-  $("backdrop").hidden = !open;
-  $("open-sidebar").setAttribute("aria-expanded", String(open));
-}
-window.addEventListener("resize", () => {
-  if (matchMedia("(min-width: 901px)").matches) {
-    $("sidebar")?.classList.remove("open");
-    if ($("sidebar")) $("sidebar").inert = false;
-    if (document.querySelector("main")) document.querySelector("main").inert = false;
-    if ($("backdrop")) $("backdrop").hidden = true;
   } else {
-    syncSidebar();
+    sidebar.classList.toggle("open", open);
   }
+  syncSidebar();
+  if (!open && wasOpen) $("open-sidebar").focus();
+}
+matchMedia("(max-width: 900px)").addEventListener("change", event => {
+  $("sidebar").classList.remove("open");
+  $("shell").classList.toggle("collapsed", !event.matches && desktopCollapsed());
+  syncSidebar();
 }, { passive: true });
 
 function applyTheme(theme) {
@@ -4911,18 +4904,17 @@ $("delete-chat-dialog")?.addEventListener("click", event => {
 });
 $("delete-chat-dialog")?.addEventListener("keydown", event => trapDialogFocus($("delete-chat-dialog"), event));
 
-// Restore persisted desktop sidebar collapsed state
-try {
-  if (matchMedia("(min-width: 901px)").matches && localStorage.getItem("ai-app-sidebar-collapsed") === "true") {
-    $("shell")?.classList.add("collapsed");
-  }
-} catch {}
+function desktopCollapsed() {
+  try { return localStorage.getItem("ai-app-sidebar-collapsed") === "true"; }
+  catch { return false; }
+}
+if (matchMedia("(min-width: 901px)").matches && desktopCollapsed()) {
+  $("shell").classList.add("collapsed");
+}
 
 $("open-sidebar")?.addEventListener("click", () => {
-  $("shell")?.classList.remove("collapsed");
-  try { localStorage.setItem("ai-app-sidebar-collapsed", "false"); } catch {}
+  setSidebar(true);
   if (matchMedia("(max-width: 900px)").matches) {
-    setSidebar(true);
     $("close-sidebar")?.focus();
   } else {
     $("new-chat")?.focus();
@@ -4933,7 +4925,7 @@ $("close-sidebar")?.addEventListener("click", () => {
   if (matchMedia("(min-width: 901px)").matches) {
     const collapsed = $("shell")?.classList.toggle("collapsed");
     try { localStorage.setItem("ai-app-sidebar-collapsed", String(Boolean(collapsed))); } catch {}
-    $("close-sidebar").title = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    syncSidebar();
   } else {
     setSidebar(false);
   }
@@ -6048,10 +6040,6 @@ function openSettingsDialog(tab = "general", opts = {}) {
   _activateSettingsTab(tab, opts);
 }
 if ($("settings")) $("settings").onclick = () => openSettingsDialog("general");
-matchMedia("(max-width:720px)").addEventListener("change", () => {
-  $("sidebar").classList.remove("open");
-  syncSidebar();
-});
 syncSidebar();
 let attachment = null, fileVersion = 0;
 

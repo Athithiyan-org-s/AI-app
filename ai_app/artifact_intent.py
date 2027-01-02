@@ -160,12 +160,14 @@ def detect_artifact_intent(
     history = history or []
     prior_artifacts = prior_artifacts or []
 
-    # 1. Exclude prompt-generation requests, code-generation how-tos, pure explanations, and upload-analysis-only requests
+    # 1. Exclude prompt-generation requests, multi-section engineering specs, code-generation how-tos, pure explanations, and upload-analysis-only requests
     if re.search(
         r"\b(?:prompt\s+(?:to|for)|(?:give|write|create|generate|make|build|craft)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:[\w/,-]+\s+){0,6}prompt)\b",
         text,
         re.I,
     ):
+        return None
+    if len(re.findall(r"(?m)^#{1,3}\s+\S", text)) >= 2 and not re.search(r"\b(?:downloadable|export\s+as|save\s+as)\b", text, re.I):
         return None
     if _CODE_HOWTO_RE.search(text) or _EXPLAIN_RE.search(text):
         return None

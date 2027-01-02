@@ -194,3 +194,64 @@ def test_verify_literal_aggregates_without_running_generated_code():
     code += 'assert stats(items) == {"average": 50.0, "count": 4}\n' + fence
     assert refine_prose(code, extract_constraints(prompt)) == code.replace("50.0", "62.5")
     assert refine_prose(code, extract_constraints(prompt + " Use weighted values.")) == code
+
+
+def test_empty_writing_fence_stripped_and_prompt_wrapped():
+    from ai_app.response_quality import postprocess_response
+    from ai_app.router import classify_request
+
+    prompt = "Give me a detailed prompt to develop a SaaS application."
+    route = classify_request(prompt)
+    raw = (
+        "Below is a comprehensive implementation prompt for your SaaS platform.\n\n"
+        "# Production-Ready SaaS Platform\n\n"
+        "## Objective\nBuild a multi-tenant SaaS application.\n\n"
+        "```writing\n```"
+    )
+    cleaned = postprocess_response(prompt, raw, constraints=route.constraints)
+    assert "```writing\n```" not in cleaned
+    assert cleaned.startswith("Below is a comprehensive implementation prompt for your SaaS platform.\n\n```writing\n# Production-Ready SaaS Platform")
+    assert cleaned.endswith("\n```")
+
+    sys_msg = build_system_prompt(prompt=prompt, category=route.category, reasoning_effort=route.reasoning_effort, intents=route.intents, constraints=route.constraints)
+    assert "NEVER emit an empty ```writing block" in sys_msg
+
+
+def test_long_markdown_spec_not_split_or_misrouted_and_resident_fallback():
+    from unittest.mock import MagicMock
+    from ai_app import model_policy as policy
+    from ai_app.artifact_intent import detect_artifact_intent
+    from ai_app.section_engine import plan_sections, split_tasks
+    from ai_app.section_support import language_list
+    from ai_app.task_planner import section_scope
+
+    spec_prompt = (
+        "# ThinkPower V2.1 — Autonomous Recovery\n\n"
+        "## 1. Resolve the execution blocker\n"
+        "Investigate the actual cause.\n\n"
+        "## 2. Implement checkpoint-based recovery\n"
+        "- Create or update `THINKPOWER_V2_1_CHECKPOINT.md`.\n"
+        "- Divide remaining requirements into small tasks.\n\n"
+        "## 3. Continue all original V2.1 requirements\n"
+        "1. Default elderly-friendly Simple Mode.\n"
+        "2. Optional Advanced Mode.\n"
+        "3. WCAG 2.2 AA accessibility.\n"
+        "4. Complete Tamil and English localization.\n"
+        "5. Safe START and STOP controls.\n"
+    )
+    assert detect_artifact_intent(spec_prompt, []) is None
+    assert split_tasks(spec_prompt) == ("", {})
+    assert section_scope(spec_prompt) is None
+    assert language_list(spec_prompt) == []
+    assert plan_sections(spec_prompt, []) is None
+
+    # Resident fallback when admission fails on alternative roles
+    mgr = MagicMock()
+    mgr.language_models.return_value = {policy.INSTANT: Path("m1.gguf"), policy.REASON: Path("m2.gguf")}
+    eng = MagicMock()
+    eng.cancelled.return_value = False
+    eng.is_running.return_value = True
+    eng._resident_role = policy.INSTANT
+    eng.ensure_resident.side_effect = MemoryError("VRAM full")
+    exe = policy.Execution(mgr, eng, MagicMock(), "req1", policy.REASON, "test", 2048)
+    assert exe.acquire(policy.REASON) == policy.INSTANT

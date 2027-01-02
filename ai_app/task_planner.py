@@ -31,6 +31,8 @@ class TaskPlan:
 def section_scope(prompt: str):
     """Separate independent numbered questions from requirements for one deliverable."""
     text=(prompt or "").strip()
+    if len(re.findall(r"(?m)^#{1,3}\s+\S", text)) >= 2 and not re.search(r"(?i)\banswer\s+(?:all|each|every|the\s+following)\s+questions?\b", text):
+        return None
     matches=list(re.finditer(r"(?m)^[ \t]{0,3}(\d{1,2})[.)][ \t]+([^\n]+)",text))
     if len(matches)<2 or matches[0][1]!="1":
         return None

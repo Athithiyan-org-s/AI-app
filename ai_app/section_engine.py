@@ -70,7 +70,13 @@ def split_tasks(text):
             marks.append(m)
     if not 2 <= len(marks) <= 24:
         return "", {}
-    # A Markdown specification document with ## headings above a numbered sub-list is one unified request.
+    # A Markdown specification document with headings above a numbered sub-list is one unified request
+    # unless the user explicitly asks to answer multiple questions independently.
+    if (
+        len(re.findall(r"(?m)^#{1,3}\s+\S", text)) >= 2
+        and not re.search(r"(?i)\b(?:answer\s+(?:all|each|every|these|the\s+following)\s+questions?|independently|separately)\b", text)
+    ):
+        return "", {}
     if re.search(r"(?m)^#{1,3}\s+\S", text[:marks[0].start()]) and all(len(m.group(2).split()) <= 6 for m in marks):
         return "", {}
     footer = FOOTER.search(masked, marks[-1].end())

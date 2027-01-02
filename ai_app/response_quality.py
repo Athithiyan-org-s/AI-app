@@ -126,7 +126,9 @@ def adapt_delivery(route, prompt: str, history: list[dict], *, source_turns=None
     elif draft and "code_generation" not in route.intents:
         c["deliverable"] = draft.group(1)
     elif revision and re.search(r"(?im)^\s*(?:`{3,}|~{3,})(?:writing|thinkframe-writing|prompt)\s*$", prior):
-        c["deliverable"] = "revision"
+        c["deliverable"] = "prompt" if re.search(r"\b(?:prompt|goal|requirement|shorter|concise|condense)\b", text) else "revision"
+        if re.search(r"\b(?:shorter|concise|brief|condense)\b", text):
+            c["prompt_revision"] = "shorten"
     if re.search(r"\b(?:plain text|no (?:markdown|writing block|fences)|without markdown|raw html|as json)\b", text):
         c["plain_output"] = True
     if re.search(r"\b(?:web ?(?:site|page|app)|html5?|landing page|browser.based|front.end)\b", text) and not re.search(
@@ -265,12 +267,12 @@ def build_system_prompt(
             elif c.get("prompt_revision") == "codex_goal":
                 rev_note = " Format the prompt as a clear, actionable Codex goal with Objective, Scope & Constraints, Implementation Requirements, and Acceptance Criteria."
             task_notes.append(
-                "Generate the actual reusable prompt addressed to its target agent/generator inside ONE ```writing fence (exact opening line: ```writing). NEVER write the implementation code or unit tests yourself, and NEVER wrap the prompt as # comments in a python block. "
-                "Adapt structure to the domain: for coding/Codex/Antigravity/UI/apps include Objective, Requirements, Constraints (preserving user non-goals), and Acceptance Criteria concisely; for realistic image generation write a vivid, direct scene prompt (subject, environment, lighting, camera/lens, composition, textures—no academic jargon); for reports/Excel/AI training include data, layout/metrics, and quality criteria."
+                "Generate the actual reusable prompt addressed to its target agent/generator inside ONE non-empty ```writing fence (exact opening line: ```writing, closing line: ```). NEVER emit an empty ```writing block, NEVER write the implementation code or unit tests yourself, and NEVER wrap the prompt as # comments in a python block. "
+                "Adapt depth and structure to the domain: for application, system, Codex, Antigravity, or debugging prompts, write a thorough, technically actionable specification covering Objective, Recommended Architecture/Stack (unless constrained by user/context), detailed subsystem & security/auth/data requirements, edge cases & failure recovery, Testing Strategy, and concrete verifiable Acceptance Criteria (never shallow generic bullets like 'All features must be tested'); for realistic image generation write a vivid, direct scene prompt (subject, environment, lighting, camera/lens, composition, textures—no academic jargon); for reports/Excel/AI training include data, layout/metrics, and quality criteria."
                 + rev_note
             )
         elif c.get("deliverable") == "revision":
-            task_notes.append("Return the revised draft in full. Apply the requested change while retaining unaffected requirements, facts, voice and target audience.")
+            task_notes.append("Revise the immediately preceding assistant draft in this conversation directly and return it in full. Apply the requested change while retaining unaffected requirements, domain details, facts, voice and target audience—never invent placeholder [X]/[Y] examples.")
         else:
             task_notes.append("Write ready-to-use prose in the intended genre, tone and language. Do not invent names, dates, commitments or contact details.")
     elif any(i in intent_list for i in ("code_generation", "code_debugging", "code_review", "application_development")) or category == "coding_assistance":
@@ -726,8 +728,6 @@ def _verified_aggregate_examples(match):
     return match[0][:match.start(2)-match.start()] + "".join(lines) + match[0][match.end(2)-match.start():]
 
 
-def refine_prose(text,c):
-    """Keep negative design constraints and apply meaning-preserving copy edits."""
 def consolidate_python_blocks(text):
     """Join split implementation and example blocks without losing surrounding text."""
     blocks = list(_CODE_BLOCK_RE.finditer(text))
@@ -758,10 +758,12 @@ def consolidate_python_blocks(text):
             + "\n" + fence + text[blocks[-1].end():])
 
 
-    if c.get("aggregate_examples") and not c.get("only_json"):
-        text = _CODE_BLOCK_RE.sub(_verified_aggregate_examples, text)
+def refine_prose(text,c):
+    """Keep negative design constraints and apply meaning-preserving copy edits."""
     if c.get("single_python_block") and not c.get("only_json"):
         text = consolidate_python_blocks(text)
+    if c.get("aggregate_examples") and not c.get("only_json"):
+        text = _CODE_BLOCK_RE.sub(_verified_aggregate_examples, text)
     if c.get("only_json") or c.get("only_code") or not text.strip() or chr(96)*3 in text:
         return text
     missing = [part for part in c.get("visual_exclusions",[]) if part not in text.lower()]
@@ -1171,10 +1173,10 @@ def validate_response_quality(
         i.startswith(("contract:", "unrelated_technology:", "unrelated_domain:", "forbidden_word:", "sentence_count_mismatch:", "incomplete_multitask:", "missing_subtasks:", "python_syntax_error:", "placeholder_implementation:", "missing_requested_symbols:"))
         for i in issues
     )
-    if "contract:invalid_python" in issues or "contract:single_python_block" in issues:
-        hints.append("Rewrite the complete solution as a single syntactically valid Python block. Check indentation and finish all strings and expressions. Use simple test inputs and exact expected values.")
     if "contract:missing_python_assertions" in issues or "contract:excess_python_assertions" in issues:
         hints.append(f"Include {'exactly' if c.get('exact_assert_count') else 'at least'} {c['assert_count']} actual assert statements in the same Python block. Comments and print calls do not count.")
+    if "contract:invalid_python" in issues or "contract:single_python_block" in issues:
+        hints.append("Rewrite the complete solution as a single syntactically valid Python block. Check indentation and finish all strings and expressions. Use simple test inputs and exact expected values.")
     if "contract:bullet_count" in issues:
         hints.append(f"Return exactly {c['bullet_count']} top-level Markdown bullets, each starting with '- '.")
     if "contract:unrequested_commitment" in issues:
@@ -1259,6 +1261,20 @@ def postprocess_response(
             lang_label = chosen[0] or target_lang or "python"
             return f"```{lang_label}\n{chosen[1].strip()}\n```"
 
+    # Strip empty writing/markdown fences (e.g. ```writing\n```) so they never leak or render blank cards
+    out = re.sub(
+        r"(?im)^\s*(?:`{3,}|~{3,})\s*(?:writing|thinkframe-writing|prompt|markdown|md)?\s*\r?\n(?:\s*\r?\n)*\s*(?:`{3,}|~{3,})\s*$",
+        "",
+        out,
+    ).strip()
+
+    # Collapse duplicate nested ```writing openings inside an already-open writing block
+    first_w = re.search(r"(?im)^\s*`{3,}\s*(?:writing|thinkframe-writing|prompt)\s*$", out)
+    if first_w:
+        head_w = out[:first_w.end()]
+        tail_w = re.sub(r"(?im)^\s*`{3,}\s*(?:writing|thinkframe-writing|prompt)\s*\r?\n?", "", out[first_w.end():])
+        out = head_w + tail_w
+
     # Normalize ```markdown\nwriting\n or ```text\nwriting\n into ```writing\n
     out = re.sub(
         r"(?im)^(\s*`{3,})\s*(?:markdown|md|text|txt)?\s*\r?\n\s*(?:writing|prompt)\s*\r?\n",
@@ -1294,7 +1310,10 @@ def postprocess_response(
         clarification = out.endswith("?") and "\n\n" not in out and not re.match(
             r"(?i)^(?:subject:|dear\s|hi\s|hello\s|#{1,3}\s)", out
         )
-        if out and not re.search(r"(?m)^\s*(?:`{3,}|~{3,})", out) and not clarification:
+        if out and not re.search(r"(?im)^\s*(?:`{3,}|~{3,})\s*(?:writing|thinkframe-writing|prompt)\b", out) and not clarification:
+            intro_m = re.match(r"^([^\n]{10,240}[.!?])\s*\n\n([\s\S]+)$", out)
+            if intro_m and re.match(r"^(?:#{1,3}\s+|Objective:|Role:|Task:)", intro_m.group(2).strip(), re.I):
+                return intro_m.group(1).strip() + "\n\n```writing\n" + intro_m.group(2).strip() + "\n```"
             return "```writing\n" + out + "\n```"
 
     # Close unbalanced code fence so markdown rendering stays intact

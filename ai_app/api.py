@@ -3069,9 +3069,9 @@ def _build_generation_response(
             if not stream_error or parts:
                 full = "".join(parts)
                 # Bound follow-up turns independently of the per-call inference cap.
-                limit = max(5, route.constraints.get("continuation_limit", 5))
-                if scope or has_unclosed_code_fence(full):
-                    limit = max(limit, 6)
+                limit = 4 if effective_effort in ("instant", "low") else max(4, route.constraints.get("continuation_limit", 4))
+                if (scope or has_unclosed_code_fence(full)) and effective_effort not in ("instant", "low"):
+                    limit = max(limit, 5)
                 cont_steps = 0
                 while not user_cancelled and not engine.cancelled(req_id):
                     combined = continue_base + full
@@ -3117,7 +3117,7 @@ def _build_generation_response(
                         answer=combined, word_target=requested_words)
                     if cont_steps >= limit:
                         instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
-                    elif cont_steps >= 2:
+                    elif cont_steps >= 2 or (effective_effort == "instant" and cont_steps >= 1):
                         instruction += " Finish the remaining sections concisely so the response completes cleanly."
                     cont_messages = llm_messages + [
                         {"role": "assistant", "content": tail},

@@ -5,8 +5,12 @@ import re
 LANG = r"(?:simple |natural |plain |spoken )?(?:english|tamil|tanglish)"
 LIST = re.compile(r"(?i)\b"+LANG+r"(?:\s*(?:[,;/&•*-]|\d+[.)]|\band\b|\n)\s*(?:[-*•]|\d+[.)])?\s*(?:and\s+)?"+LANG+r"\b)+")
 def language_list(text):
+    if len(re.findall(r"(?m)^#{1,3}\s+\S", text or "")) >= 2:
+        return []
     match = LIST.search(text)
     if match and re.search(r"(?i)\b(?:in|using|into|languages?|separately|versions?|explain|translate|write|respond|answer)\b",text[:match.start()]):
+        if re.search(r"^[ \t]*(?:localization|translation|support|interface|ui|voice)\b", text[match.end():], re.I):
+            return []
         names=re.findall(r"(?i)\b(?:english|tamil|tanglish)\b",match[0])
     else:
         # Separate clauses such as "Write a Tamil notice. Then give a Tanglish version."
