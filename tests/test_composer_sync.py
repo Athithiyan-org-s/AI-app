@@ -6,7 +6,7 @@ from ai_app.api import GenerationState
 
 def test_generation_state_scoping_and_request_id_safety():
     gs = GenerationState()
-    assert gs.status() == {"state": "idle", "request_id": None, "chat_id": None, "target_message_id": None}
+    assert gs.status() == {"state": "idle", "lifecycle": "idle", "request_id": None, "chat_id": None, "target_message_id": None}
 
     # Begin generation in chat-A
     assert gs.begin("req-1", "chat-A") is True
@@ -31,6 +31,7 @@ def test_generation_state_scoping_and_request_id_safety():
     assert gs.begin("req-2", "chat-B") is True
     gs.cancel("req-2")
     assert gs.status()["state"] == "cancelled"
+    assert gs.status()["lifecycle"] == "user_stopped"
 
     assert gs.begin("req-3", "chat-C") is True
     gs.fail("req-3")
@@ -62,11 +63,13 @@ def test_cancel_retains_slot_until_checkpoint_and_late_events_are_ignored():
     gs.request_cancel("first")
     gs.set_generating("first")
     assert gs.status()["state"] == "cancelled"
+    assert gs.status()["lifecycle"] == "user_stopped"
     assert not gs.begin("second", "B")
     gs.cancel("first")
     gs.fail("first")
     gs.set_generating("first")
     assert gs.status()["state"] == "cancelled"
+    assert gs.status()["lifecycle"] == "user_stopped"
     assert gs.begin("second", "B")
     gs.complete("first")
     assert gs.status()["request_id"] == "second"

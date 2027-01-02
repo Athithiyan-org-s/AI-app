@@ -687,7 +687,9 @@ def test_automatic_continuation_emits_validated_paragraphs_once(client):
     middle = "\n\nSet up subscription management and invoice reconciliation.\n\n"
     last = "Add integration tests for each plan."
     def stream(messages, **kwargs):
-        if messages[-1]["content"].startswith("Continue immediately"):
+        if len(messages) >= 2 and messages[-2] == {"role": "assistant", "content": first}:
+            assert messages[-1]["role"] == "user"
+            assert "Preserve formatting" in messages[-1]["content"]
             yield {"type": "delta", "text": middle}
             yield {"type": "delta", "text": last}
             yield {"type": "stats", "stats": {"finish_reason": "stop"}}
