@@ -212,6 +212,8 @@ def build_system_prompt(
         task_notes.append("Use case-sensitive comparisons and membership keys. Remove earlier case folding from keys and demonstrate distinct case variants in examples. Keep other requested transformations.")
     if c.get("single_python_block"):
         task_notes.append("Return one fenced Python block containing the entire implementation and any requested examples. Do not split the block or append explanations.")
+    if c.get("aggregate_examples"):
+        task_notes.append("For aggregate examples, use small whole numbers with an integer mean. Test one returned field per assertion. Do not round intermediate results.")
     if c.get("assert_count"):
         task_notes.append("Use test inputs with easy-to-verify expected values. Use actual executable assert statements, never ellipses in numbers or pseudocode. Check exceptions using try/except.")
         task_notes.append(f"Include at least {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
@@ -657,8 +659,61 @@ def word_count(text):
     return len(re.findall(r"[^\W_](?:[\u0bbe-\u0bcd\u0bd7]|[-‑’'][^\W_]|[^\W_])*",prose))
 
 
+def _verified_aggregate_examples(match):
+    """Verify expected literal statistics without executing model code."""
+    code = match[2]
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return match[0]
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    if len(functions) != 1:
+        return match[0]
+    lines = code.splitlines(keepends=True)
+    edits = []
+    inputs = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            inputs[statement.targets[0].id] = statement.value
+            continue
+        if not isinstance(statement, ast.Assert):
+            inputs.clear()
+            continue
+        check = statement.test
+        if not isinstance(check, ast.Compare) or len(check.ops) != 1 or not isinstance(check.ops[0], ast.Eq):
+            continue
+        call, expected = check.left, check.comparators[0]
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == functions[0].name and len(call.args) == 1
+                and not call.keywords and isinstance(expected, ast.Dict)):
+            continue
+        data = call.args[0]
+        if isinstance(data, ast.Name):
+            data = inputs.pop(data.id, None)
+        if not isinstance(data, (ast.List, ast.Tuple)) or not 1 <= len(data.elts) <= 1000:
+            continue
+        if not all(isinstance(x, ast.Constant) and type(x.value) in (int, float)
+                   and abs(x.value) <= 10**9 for x in data.elts):
+            continue
+        values = [x.value for x in data.elts]
+        mean = sum(values) / len(values)
+        metrics = {"mean": mean, "average": mean, "count": len(values), "sum": sum(values),
+                   "minimum": min(values), "min": min(values), "maximum": max(values), "max": max(values)}
+        for key, value in zip(expected.keys, expected.values):
+            if not (isinstance(key, ast.Constant) and key.value in metrics and isinstance(value, ast.Constant)
+                    and type(value.value) in (int, float) and value.value != metrics[key.value]):
+                continue
+            edits.append((value.lineno-1, value.col_offset, value.end_col_offset, repr(metrics[key.value])))
+    for index, start, stop, correct in sorted(edits, reverse=True):
+        raw = lines[index].encode()
+        lines[index] = (raw[:start] + correct.encode() + raw[stop:]).decode()
+    return match[0][:match.start(2)-match.start()] + "".join(lines) + match[0][match.end(2)-match.start():]
+
+
 def refine_prose(text,c):
     """Keep negative design constraints and apply meaning-preserving copy edits."""
+    if c.get("aggregate_examples") and not c.get("only_json"):
+        text = _CODE_BLOCK_RE.sub(_verified_aggregate_examples, text)
     if c.get("only_json") or c.get("only_code") or not text.strip() or chr(96)*3 in text:
         return text
     missing = [part for part in c.get("visual_exclusions",[]) if part not in text.lower()]

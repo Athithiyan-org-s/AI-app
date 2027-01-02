@@ -154,3 +154,14 @@ def test_restarted_python_line_and_executable_assertions():
     constraints = extract_constraints("Write Python. Include three executable assert examples. Return one Python code block.")
     assert constraints["assert_count"] == 3 and constraints["single_python_block"]
     assert "contract:invalid_python" in contract_errors(base + "    return 1...\n\x60\x60\x60", constraints)
+
+
+def test_verify_literal_aggregates_without_running_generated_code():
+    from ai_app.router import extract_constraints
+
+    prompt = "Write a Python function for minimum, maximum, average and count. Include three executable asserts."
+    fence = chr(96) * 3
+    code = fence + "python\ndef stats(xs): return summarize(xs)\nitems = [0, 100, 50, 100]\n"
+    code += 'assert stats(items) == {"average": 50.0, "count": 4}\n' + fence
+    assert refine_prose(code, extract_constraints(prompt)) == code.replace("50.0", "62.5")
+    assert refine_prose(code, extract_constraints(prompt + " Use weighted values.")) == code

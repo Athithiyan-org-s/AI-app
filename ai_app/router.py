@@ -192,6 +192,10 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         constraints["single_python_block"] = True
     assertions=re.search(r"\b(?:include|add|give|provide|with|show)\s+(?:at least )?(an?|one|two|three|four|five|\d{1,2})\s+(?:(?:executable|python|working) )*assert(?:ion)?s?\b",low)
     if assertions and re.search(r"\b(?:python|pytest)\b",low):
+        if (re.search(r"\b(?:average|mean)\b", low)
+                and re.search(r"\b(?:minimum|maximum|min|max|count|sum)\b", low)
+                and not re.search(r"\b(?:weighted|round\w*|decimal|trim\w*|median|filter\w*|exclud\w*|ignore\w*|group\w*)\b", low)):
+            constraints["aggregate_examples"] = True
         count=assertions[1]
         constraints["assert_count"]=int(count) if count.isdigit() else word_to_num.get(count,1)
     size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
