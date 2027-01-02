@@ -200,7 +200,7 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
             constraints["aggregate_examples"] = True
         count=assertions[1]
         constraints["assert_count"]=int(count) if count.isdigit() else word_to_num.get(count,1)
-    size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
+    size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art|internal|external|business|executive)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
     if size and not re.search(r"\b(?:up to|at most|no more than|maximum|approximately)\s+(?:a )?$",low[:size.start()]):
         constraints.setdefault("exact_words",int(size[1]))
     if re.search(r"\b(?:visual|illustration|render|poster|image prompt|art direction|photograph|logo design|concept art|design brief|depicting)\b",low):

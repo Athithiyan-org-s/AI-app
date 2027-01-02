@@ -88,3 +88,21 @@ def test_numbered_resume_and_phase_identity():
     assert queue.status("a")["lifecycle"] == "streaming"
     queue.request_cancel("one")
     assert queue.status("a")["lifecycle"] == "user_stopped"
+
+
+def test_resume_inside_writing_card_preserves_headings():
+    from ai_app.api import _resume_instruction
+    from ai_app.response_quality import ContinuationPrefix, in_writing_card
+    from ai_app.router import classify_request
+
+    route = classify_request("Draft a 300 word internal memo describing a staged migration.")
+    assert route.constraints["exact_words"] == 300
+    prefix = "```writing\nInitial paragraph."
+    assert in_writing_card(prefix)
+    assert "close the writing fence" in _resume_instruction(
+        prefix, open_block=True, answer=prefix, word_target=300)
+    overlap = ContinuationPrefix(prefix)
+    suffix = overlap.feed("## Rollback") + overlap.feed("\nRestore the snapshot.\n```", final=True)
+    assert suffix.startswith("\n\n## Rollback")
+    assert not in_writing_card(prefix + suffix)
+    assert not in_writing_card(prefix + suffix + "\n```python\nprint(1)")

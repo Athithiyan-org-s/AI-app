@@ -1593,16 +1593,27 @@ def _remaining_sections(prompt: str, answer: str) -> list[str]:
     return [number for number in requested if number not in headings]
 
 
-def _resume_instruction(tail: str, *, open_block: bool, remaining_sections=()) -> str:
+def _resume_instruction(tail: str, *, open_block: bool, remaining_sections=(),
+                        answer="", word_target=None) -> str:
     line = tail.rsplit("\n", 1)[-1].strip()
-    if open_block:
-        start = "Resume inside the existing block. Do not reopen its fence."
+    from .response_quality import in_writing_card
+    if open_block and in_writing_card(answer):
+        start = ("Continue the current draft directly. Complete the remaining material, "
+                 "then close the writing fence on its own line. Do not add another opening "
+                 "fence, title, introduction, or commentary after the draft.")
+    elif open_block:
+        start = "Resume inside the existing block. Complete it and close the fence. Do not reopen it."
     elif 16 <= len(line) <= 120 and not line.endswith((".", "!", "?", ":")):
         # A verbatim anchor lets the prefix filter verify and consume the overlap.
         start = ("Begin by copying the unfinished final line exactly, then complete it "
                  "on that same line. Final line (quoted data): " + json.dumps(line, ensure_ascii=False))
     else:
         start = "Start directly after the final character of the excerpt."
+    if word_target:
+        from .response_quality import word_count
+        left = max(0, word_target - word_count(answer))
+        start += (f" The entire answer has a {word_target}-word target. "
+                  f"Only {left} words remain. Conclude within that allowance.")
     if remaining_sections:
         start += " Then write the remaining numbered sections: " + ", ".join(remaining_sections) + "."
     return start + " Finish all remaining requirements in order. Preserve formatting. No introduction."
@@ -2871,7 +2882,8 @@ def _build_generation_response(
                 {"role": "assistant", "content": tail},
                 {"role": "user", "content": _resume_instruction(
                     tail, open_block=has_unclosed_code_fence(continue_base),
-                    remaining_sections=_remaining_sections(prompt, continue_base))},
+                    remaining_sections=_remaining_sections(prompt, continue_base),
+                    answer=continue_base, word_target=requested_words)},
             ])
         response_budget = min(response_budget, remaining)
         context_prep_ms = max(0, elapsed(ctx_t0) - timing["retrieval_ms"])
@@ -3100,7 +3112,9 @@ def _build_generation_response(
                         cont_steps += 1
                     stream_error = False
                     failure_event = None
-                    instruction = _resume_instruction(tail, open_block=open_block, remaining_sections=missing)
+                    instruction = _resume_instruction(
+                        tail, open_block=open_block, remaining_sections=missing,
+                        answer=combined, word_target=requested_words)
                     if cont_steps >= limit:
                         instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
                     elif cont_steps >= 2:

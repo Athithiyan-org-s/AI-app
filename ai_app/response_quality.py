@@ -502,7 +502,7 @@ def merge_continuation_text(base: str, addition: str) -> tuple[str, str]:
         clean_next = "\n" + clean_next
 
     if (not head.endswith("\n") and re.match(r"^(?:#{1,6}\s+|\d{1,2}[.)]\s+\*\*)",clean_next)):
-        if has_unclosed_code_fence(head):
+        if has_unclosed_code_fence(head) and not in_writing_card(head):
             # A new section cannot be a valid suffix of an unfinished code line.
             return head, ""
         clean_next = "\n\n"+clean_next
@@ -528,7 +528,7 @@ class ContinuationPrefix:
             return ""
         if not final and re.fullmatch(r"\s*(?:\d{1,2}[.)]?\s*\*?|#{1,6})",value):
             return ""
-        if has_unclosed_code_fence(self.base) and re.match(r"^\s*(?:#{1,6}\s+|\d{1,2}[.)]\s+\*\*)",value):
+        if has_unclosed_code_fence(self.base) and not in_writing_card(self.base) and re.match(r"^\s*(?:#{1,6}\s+|\d{1,2}[.)]\s+\*\*)",value):
             self.rejected = True
             return ""
         _, suffix = merge_continuation_text(self.base, value)
@@ -536,15 +536,24 @@ class ContinuationPrefix:
         return suffix
 
 
-def has_unclosed_code_fence(text: str) -> bool:
-    """Return True if markdown triple-backtick fences are unbalanced."""
+def _open_fence(text: str):
+    language = ""
     marker = None
     for match in re.finditer(r"(?m)^[ \t]*(\x60{3,}|~{3,})([^\n]*)",text):
         if marker is None:
             marker = match[1]
+            language = match[2].strip().lower()
         elif match[1].startswith(marker) and not match[2].strip():
             marker = None
-    return marker is not None
+    return language if marker is not None else None
+
+
+def has_unclosed_code_fence(text: str) -> bool:
+    return _open_fence(text) is not None
+
+
+def in_writing_card(text: str) -> bool:
+    return _open_fence(text) in ("writing", "thinkframe-writing", "prompt")
 
 
 def continuation_window(answer, remaining, count):
