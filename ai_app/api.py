@@ -3411,11 +3411,15 @@ def _build_generation_response(
                             "intents": route.intents, "reasoning_effort": route.reasoning_effort})
                 queue_start = time.perf_counter()
                 needs_worker = not local_answer or media_action in ("generate","regenerate","edit")
+                deadline = time.monotonic() + 65
+                if needs_worker and not generation_state.wait_turn(req_id, 0):
+                    enqueue({"type": "status", "phase": "queued"})
+                    if not generation_state.wait_turn(req_id, 65):
+                        raise TimeoutError
                 locked = needs_worker and engine.workload.acquire(blocking=False)
                 if needs_worker and not locked:
                     generation_state.publish(req_id, {"type":"status","phase":"queued"})
                     enqueue({"type": "status", "phase": "queued"})
-                    deadline = time.monotonic() + 65
                     while not locked:
                         engine.yield_background_title()
                         if engine.cancelled(req_id):
@@ -3469,7 +3473,12 @@ def _build_generation_response(
                  "error": generation_state.fail}[terminal["type"]](req_id)
                 enqueue(terminal)
 
-        threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+        try:
+            threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+        except RuntimeError:
+            generation_state.fail(req_id)
+            yield json.dumps({"type": "error", "code": "busy", "message": "Please retry shortly."}) + "\n"
+            return
         while True:
             try:
                 event = events.get(timeout=10)
@@ -3850,7 +3859,93 @@ class GenerationState:
             return {"state": self.state, "request_id": self.request_id, "chat_id": self.chat_id, "target_message_id": self._target if self.request_id else None}
 
 
-generation_state = GenerationState()
+class GenerationQueue:
+    """FIFO admission for the local worker. Keep each replay buffer request-scoped."""
+
+    def __init__(self, capacity=4):
+        self.capacity = capacity
+        self._condition = threading.Condition()
+        self._active = {}
+        self._recent = {}
+        self._draining = False
+        self._last = "idle"
+
+    def begin(self, request_id, chat_id, target=None, base="", key=None):
+        with self._condition:
+            if (self._draining or len(self._active) >= self.capacity or request_id in self._active
+                    or any(item.chat_id == chat_id for item in self._active.values())):
+                return False
+            item = GenerationState()
+            item._recent = self._recent  # begin is serialized across all conversations
+            if not item.begin(request_id, chat_id, target, base, key):
+                return False
+            if self._active:
+                item.publish(request_id, {"type": "status", "phase": "queued"})
+            self._active[request_id] = item
+            return True
+
+    def drain_when_idle(self):
+        with self._condition:
+            if self._active:
+                return False
+            self._draining = True
+            return True
+
+    def status(self, conversation_id=None):
+        with self._condition:
+            for item in self._active.values():
+                if not conversation_id or item.chat_id == conversation_id:
+                    return item.status()
+            return {"state": "idle" if conversation_id else self._last, "request_id": None, "chat_id": None}
+
+    def wait_turn(self, request_id, timeout):
+        with self._condition:
+            def ready():
+                item = self._active.get(request_id)
+                if not item or item.state == "cancelled":
+                    raise InterruptedError
+                return next(iter(self._active)) == request_id
+            return self._condition.wait_for(ready, timeout)
+
+    def snapshot(self, chat_id, request_id, *args, **kwargs):
+        with self._condition:
+            item = self._active.get(request_id)
+            return item.snapshot(chat_id, request_id, *args, **kwargs) if item else None
+
+    def publish(self, request_id, event):
+        with self._condition:
+            if item := self._active.get(request_id):
+                item.publish(request_id, event)
+
+    def set_generating(self, request_id):
+        with self._condition:
+            if item := self._active.get(request_id):
+                item.set_generating(request_id)
+
+    def request_cancel(self, request_id):
+        with self._condition:
+            if item := self._active.get(request_id):
+                item.request_cancel(request_id)
+                self._condition.notify_all()
+
+    def _finish(self, request_id, state):
+        with self._condition:
+            if item := self._active.pop(request_id, None):
+                item._finish(request_id, state)
+                self._last = state
+                self._condition.notify_all()
+
+    def complete(self, request_id):
+        self._finish(request_id, "completed")
+
+    def cancel(self, request_id):
+        self._finish(request_id, "cancelled")
+
+    def fail(self, request_id):
+        self._finish(request_id, "failed")
+
+
+generation_state = GenerationQueue()
 
 
 @app.get("/api/generation-state")
@@ -3912,7 +4007,7 @@ class CancelReq(BaseModel):
 def cancel_chat(req: CancelReq | None = None) -> dict[str, Any]:
     req_id = req.request_id if req else None
     conv_id = req.conversation_id if req else None
-    st = generation_state.status()
+    st = generation_state.status(conv_id)
     if not req_id or not conv_id or req_id != st["request_id"] or st["chat_id"] != conv_id:
         return {"cancelled": False, "state": generation_state.status(conv_id)}
     cancelled = bool(req_id and engine.cancel_active(req_id))

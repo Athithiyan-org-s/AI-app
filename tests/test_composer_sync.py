@@ -6,7 +6,7 @@ from ai_app.api import GenerationState
 
 def test_generation_state_scoping_and_request_id_safety():
     gs = GenerationState()
-    assert gs.status() == {"state": "idle", "request_id": None, "chat_id": None}
+    assert gs.status() == {"state": "idle", "request_id": None, "chat_id": None, "target_message_id": None}
 
     # Begin generation in chat-A
     assert gs.begin("req-1", "chat-A") is True
@@ -37,7 +37,7 @@ def test_generation_state_scoping_and_request_id_safety():
     assert gs.status()["state"] == "failed"
 
 
-def test_prestream_cancellation_and_cancel_endpoint():
+def test_prestream_cancellation_and_cancel_endpoint(monkeypatch):
     from ai_app.api import CancelReq, cancel_chat, engine, generation_state
 
     assert engine.cancel_active("req-pre-1") is True
@@ -45,6 +45,11 @@ def test_prestream_cancellation_and_cancel_endpoint():
 
     generation_state.begin("req-conv-1", "chat-X")
     res = cancel_chat(CancelReq(request_id=None, conversation_id="chat-X"))
+    assert res["cancelled"] is False
+    assert generation_state.status()["state"] == "preparing"
+    from unittest.mock import MagicMock
+    monkeypatch.setattr("ai_app.api.db.session", MagicMock())
+    res = cancel_chat(CancelReq(request_id="req-conv-1", conversation_id="chat-X"))
     assert res["cancelled"] is True
     assert res["request_id"] == "req-conv-1"
     assert generation_state.status()["state"] == "cancelled"
@@ -76,12 +81,12 @@ def test_follow_generation_scoped_replay_reset_and_terminal_cleanup():
     gs.publish("req", {"type": "delta", "text": "Hi"})
     assert gs.snapshot("other", "req", 0, 0) is None
     assert gs.snapshot("chat", "wrong", 0, 0) is None
-    assert gs.snapshot("chat", "req", 0, 0) == (0, 1, "Hi", "preparing")
+    assert gs.snapshot("chat", "req", 0, 0) == (0, 1, "Hi", "streaming")
     gs.publish("req", {"type": "delta", "text": "!"})
     assert gs.snapshot("chat", "req", 0, 1)[2] == "!"
     gs.publish("req", {"type": "reset"})
     gs.publish("req", {"type": "delta", "text": "Hello"})
-    assert gs.snapshot("chat", "req", 0, 2) == (1, 1, "Hello", "preparing")
+    assert gs.snapshot("chat", "req", 0, 2) == (1, 1, "Hello", "streaming")
     gs.complete("req")
     assert gs.snapshot("chat", "req", 1, 1) is None
     assert gs.begin("temp", "temporary")
@@ -95,15 +100,18 @@ def test_warm_engine_survives_transient_probe_failure(monkeypatch, tmp_path):
     from ai_app.inference import LlamaCppEngine
 
     model = tmp_path / "approved.gguf"
+    from ai_app.model_policy import stamp
+    model.touch()
     probes = iter([False, True, True])
     engine = SimpleNamespace(
-        workload=RLock(), telemetry=SimpleNamespace(model_path=str(model)),
+        workload=RLock(), telemetry=SimpleNamespace(model_path=str(model), context_length=4096),
+        _resident_stamp=stamp(model),
         _proc=SimpleNamespace(poll=lambda: None), is_running=lambda: next(probes),
         cancelled=lambda request_id: False,
     )
     monkeypatch.setattr("ai_app.inference.time.sleep", lambda _: None)
     for request in ("hello-1", "hello-2"):
-        LlamaCppEngine.ensure_resident(engine, model, None, request)
+        LlamaCppEngine.ensure_resident(engine, model, None, request_id=request)
 
 
 def test_auto_greeting_routes_to_instruct():
@@ -143,3 +151,30 @@ def test_replay_cursor_reset_and_cancel_do_not_cross_streams():
     assert gs.begin("req2","chat2")
     gs.publish("req1", {"type":"delta","text":"wrong"})
     assert not gs.snapshot("chat2","req2",0,0)[2]
+
+
+def test_bounded_generation_queue():
+    import pytest
+    from ai_app.api import GenerationQueue
+
+    q = GenerationQueue(3)
+    assert q.begin("a", "A", key="once")
+    assert not q.begin("duplicate", "A")
+    assert q.begin("b", "B")
+    assert q.begin("c", "C")
+    assert not q.begin("d", "D")
+    assert not q.drain_when_idle()
+    assert q.wait_turn("a", 0) and not q.wait_turn("b", 0)
+    q.publish("a", {"type": "delta", "text": "prefix"})
+    assert q.snapshot("B", "a", 0, 0) is None
+    assert q.snapshot("B", "b", 0, 0)[3] == "queued"
+    q.request_cancel("b")
+    with pytest.raises(InterruptedError):
+        q.wait_turn("b", 0)
+    q.cancel("b")
+    assert q.snapshot("A", "a", 0, 0)[2] == "prefix"
+    q.complete("a")
+    assert not q.begin("again", "A", key="once")
+    assert q.wait_turn("c", 0)
+    q.fail("c")
+    assert q.drain_when_idle() and not q.begin("d", "D")
