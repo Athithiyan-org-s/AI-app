@@ -1007,6 +1007,11 @@ let activePreviewUrl = "";
 let activePreviewArtifact = null;
 
 function revokePreviewUrl() {
+  const previous = pdfPreviewState;
+  pdfPreviewState = { doc: null, page: 1, scale: 1.15, rendering: false };
+  previous.task?.cancel();
+  previous.doc?.destroy().catch(() => {});
+  $("pdf-canvas-host")?.replaceChildren();
   if (activePreviewUrl) {
     URL.revokeObjectURL(activePreviewUrl);
     activePreviewUrl = "";
@@ -1070,14 +1075,18 @@ async function _renderPdfPages() {
   const host = $("pdf-canvas-host");
   const statusEl = $("pdf-preview-status");
   if (!doc || !host) return;
-  if (pdfPreviewState.rendering) return;
-  pdfPreviewState.rendering = true;
+  const preview = pdfPreviewState;
+  if (preview.rendering) return;
+  const scale = preview.scale;
+  const selectedPage = preview.page;
+  preview.rendering = true;
   try {
     host.replaceChildren();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p);
-      const viewport = page.getViewport({ scale: pdfPreviewState.scale });
+      if (preview !== pdfPreviewState || scale !== preview.scale) return;
+      const viewport = page.getViewport({ scale });
       const canvas = document.createElement("canvas");
       canvas.className = "pdf-page-canvas";
       canvas.dataset.pageNumber = String(p);
@@ -1088,18 +1097,26 @@ async function _renderPdfPages() {
       const ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       host.append(canvas);
-      await page.render({ canvasContext: ctx, viewport }).promise;
+      preview.task = page.render({ canvasContext: ctx, viewport });
+      await preview.task.promise;
+      preview.task = null;
+      if (preview !== pdfPreviewState || scale !== preview.scale) return;
+      if (p === 1) host.hidden = false;
+      if (p === selectedPage && p > 1) canvas.scrollIntoView({ block: "start" });
     }
     if (statusEl) statusEl.hidden = true;
     host.hidden = false;
     _updatePdfToolbar();
   } catch (err) {
+    if (preview !== pdfPreviewState || scale !== preview.scale) return;
     if (statusEl) {
       statusEl.textContent = err?.message || "Failed to render PDF preview.";
       statusEl.hidden = false;
     }
   } finally {
-    pdfPreviewState.rendering = false;
+    preview.task = null;
+    preview.rendering = false;
+    if (preview === pdfPreviewState && scale !== preview.scale) void _renderPdfPages();
   }
 }
 
@@ -1163,7 +1180,7 @@ async function previewArtifact(artifact, triggerBtn) {
       triggerBtn.textContent = "Loading…";
     }
     revokePreviewUrl();
-    pdfPreviewState = { doc: null, page: 1, scale: 1.15, rendering: false };
+    const preview = pdfPreviewState;
     if (pdfControls) pdfControls.hidden = true;
     if (pdfHost) { pdfHost.hidden = true; pdfHost.replaceChildren(); }
     if (pdfStatus) pdfStatus.hidden = true;
@@ -1189,6 +1206,10 @@ async function previewArtifact(artifact, triggerBtn) {
       const [pdfjs, blob] = await Promise.all([_loadPdfJs(), fetchArtifactBlob(artifact)]);
       const buf = new Uint8Array(await blob.arrayBuffer());
       const doc = await pdfjs.getDocument({ data: buf }).promise;
+      if (preview !== pdfPreviewState) {
+        await doc.destroy();
+        return;
+      }
       pdfPreviewState.doc = doc;
       pdfPreviewState.page = 1;
       await _renderPdfPages();
