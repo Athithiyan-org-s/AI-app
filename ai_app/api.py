@@ -3007,9 +3007,9 @@ def _build_generation_response(
             if not stream_error or parts:
                 full = "".join(parts)
                 # Bound follow-up turns independently of the per-call inference cap.
-                limit = max(3, route.constraints.get("continuation_limit", 3))
-                if scope and limit:
-                    limit = max(limit, 4)
+                limit = max(5, route.constraints.get("continuation_limit", 5))
+                if scope or has_unclosed_code_fence(full):
+                    limit = max(limit, 6)
                 cont_steps = 0
                 while not user_cancelled and not engine.cancelled(req_id):
                     if stream_error:
@@ -3029,6 +3029,7 @@ def _build_generation_response(
                             execution.acquire(role)
                     elif (
                         cont_steps >= limit
+                        or len(full) >= 28000
                         or has_repeated_paragraphs(full)
                         or not (last_stats.get("finish_reason") == "length" or has_unclosed_code_fence(full))
                     ):
@@ -3049,6 +3050,10 @@ def _build_generation_response(
                     )
                     if has_unclosed_code_fence(full):
                         instruction += " Resume inside the open code block, completing any partial line. Do not reopen the fence."
+                    if cont_steps >= limit:
+                        instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
+                    elif cont_steps >= 2:
+                        instruction += " Finish the remaining sections concisely so the response completes cleanly."
                     cont_messages = llm_messages + [
                         {"role": "assistant", "content": tail},
                         {"role": "user", "content": instruction},
