@@ -221,7 +221,7 @@ def build_valid_context(
 
 
 db = DatabaseManager(CONFIG.db_path)
-migration_report = db.migrate_legacy_sqlite(CONFIG.legacy_db_path)
+migration_report = {} if os.getenv("THINKFRAME_ACCOUNT_API") == "1" else db.migrate_legacy_sqlite(CONFIG.legacy_db_path)
 
 hf_manager = HuggingFaceManager(CONFIG)
 engine = LlamaCppEngine(CONFIG)
@@ -3570,7 +3570,9 @@ def _build_generation_response(
                 if detached.is_set():
                     generation_state.fail(req_id)
                     return
-                threading.Thread(target=produce, daemon=True, name=f"reply-{req_id}").start()
+                from contextvars import copy_context
+                context = copy_context()
+                threading.Thread(target=context.run, args=(produce,), daemon=True, name=f"reply-{req_id}").start()
                 started.set()
         except RuntimeError:
             generation_state.fail(req_id)

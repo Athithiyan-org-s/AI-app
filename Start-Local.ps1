@@ -4,7 +4,8 @@
     [switch]$NonInteractive,
     [switch]$SkipBrowser,
     [ValidatePattern('^[a-f0-9]{32}$')][string]$DesktopSession,
-    [switch]$LocalWifi
+    [switch]$LocalWifi,
+    [switch]$AccountApi
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +40,17 @@ Write-Host "Starting ThinkFrame AI (Local-First)..." -ForegroundColor Cyan
 if ($DesktopSession) {
     $venvPy = 'E:\ThinkFrame-AI\venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $venvPy)) { throw 'ThinkFrame Python environment is missing.' }
+}
+
+if ($AccountApi) {
+    if ($DesktopSession -or $LocalWifi -or $env:THINKFRAME_HOST -eq '0.0.0.0') {
+        throw 'The account API is a separate loopback-only service.'
+    }
+    if ($env:THINKFRAME_DATABASE_URL -notmatch '^postgres(ql)?(\+[^:]+)?://([^/]*@)?(127\.0\.0\.1|localhost)(:\d+)?/') {
+        throw 'The account API needs a local PostgreSQL database.'
+    }
+    $SkipBrowser = $true
+    $venvPy = 'E:\ThinkFrame-AI\venv\Scripts\python.exe'
 }
 
 # 1. Locate Python environment
@@ -116,6 +128,13 @@ $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Sil
 if ($existing) {
     try {
         $health = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
+        if ([bool]$health.account_mode -ne [bool]$AccountApi) {
+            throw "Different account mode on this port."
+        }
+        if ($AccountApi -and $health.status -eq "ok" -and $health.runtime_id -eq $runtimeId) {
+            Write-Host "Authenticated account API is already running on loopback."
+            exit 0
+        }
         if ($health.status -eq "ok" -and $null -ne $health.engine_running) {
             if ($health.runtime_id -ne $runtimeId) {
                 Write-Warning "Another build is serving this port. Finish any active response and restart with Start-Local.ps1. Nothing was stopped."
@@ -140,6 +159,9 @@ if (Get-NetTCPConnection -LocalPort $LlamaPort -State Listen -ErrorAction Silent
 $bindHost = if ($LocalWifi -or $env:THINKFRAME_HOST -eq "0.0.0.0") { "0.0.0.0" } else { "127.0.0.1" }
 Write-Host "Launching FastAPI backend on http://${bindHost}:$Port ..." -ForegroundColor Cyan
 $backendArgs = @("-m", "uvicorn", "ai_app.api:app", "--host", $bindHost, "--port", "$Port")
+if ($AccountApi) {
+    $backendArgs = @("-m", "uvicorn", "ai_app.account_api:create_app", "--factory", "--host", "127.0.0.1", "--port", "$Port", "--no-access-log")
+}
 if ($DesktopSession) {
     $backendArgs = @("-m", "ai_app.desktop_host", $DesktopSession, $bindHost, "$Port")
 }
@@ -153,7 +175,7 @@ while ($startupTimer.Elapsed.TotalSeconds -lt 90) {
     Start-Sleep -Milliseconds 500
     try {
         $h = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 5
-        if ($h.status -eq "ok" -and $h.runtime_id -eq $runtimeId) {
+        if ($h.status -eq "ok" -and $h.runtime_id -eq $runtimeId -and [bool]$h.account_mode -eq [bool]$AccountApi) {
             $ready = $true
             Write-Host "ThinkFrame AI V3 ready! Model: $($h.active_model) | Engine running: $($h.engine_running) | Online: $($h.online)" -ForegroundColor Green
             break
