@@ -533,30 +533,37 @@ class DatabaseManager:
                     {"mid": message_id, "cid": chat_id, "c": content},
                 )
 
-    def search_fts_messages(self, query: str, limit: int = 10, *, connection=None) -> list[dict[str, Any]]:
+    def search_fts_messages(self, query: str, limit: int = 10, *, connection=None,
+                            internal: bool = False, project_id: str | None = None) -> list[dict[str, Any]]:
         if not query.strip():
             return []
         safe_q = " ".join(w for w in query.replace('"', " ").split() if w)
         if not safe_q:
             return []
+        # Filter before ranking and LIMIT so hidden records cannot displace visible hits.
+        scope = "c.classification <> 'user'" if internal else "COALESCE(c.classification, 'user') = 'user'"
+        scope += " AND COALESCE(c.archived, false) = false"
+        params = {"lim": limit}
+        if project_id:
+            scope += " AND c.project_id = :pid"
+            params["pid"] = project_id
         with (nullcontext(connection) if connection is not None else self.engine.connect()) as conn:
             if self.is_postgres:
-                rows = conn.execute(
-                    text(
-                        "SELECT id, chat_id, content FROM messages "
-                        "WHERE to_tsvector('simple', COALESCE(content, '')) @@ plainto_tsquery('simple', :q) "
-                        "OR content ILIKE :like_q "
-                        "ORDER BY ts_rank(to_tsvector('simple', COALESCE(content, '')), plainto_tsquery('simple', :q)) DESC, id DESC "
-                        "LIMIT :lim"
-                    ),
-                    {"q": safe_q, "like_q": f"%{safe_q}%", "lim": limit},
-                ).fetchall()
+                params.update(q=safe_q, like_q=f"%{safe_q}%")
+                sql = (
+                    "SELECT m.id, m.chat_id, m.content FROM messages m JOIN chats c ON c.id=m.chat_id "
+                    f"WHERE {scope} AND (to_tsvector('simple', COALESCE(m.content, '')) @@ plainto_tsquery('simple', :q) "
+                    "OR m.content ILIKE :like_q) "
+                    "ORDER BY ts_rank(to_tsvector('simple', COALESCE(m.content, '')), plainto_tsquery('simple', :q)) DESC, m.id DESC "
+                    "LIMIT :lim"
+                )
             else:
-                rows = conn.execute(
-                    text("SELECT message_id, chat_id, content FROM fts_messages WHERE fts_messages MATCH :q LIMIT :lim"),
-                    # Quote each literal separately to preserve implicit AND without parsing FTS operators.
-                    {"q": " ".join(f'"{term}"' for term in safe_q.split()), "lim": limit},
-                ).fetchall()
+                params["q"] = " ".join(f'"{term}"' for term in safe_q.split())
+                sql = (
+                    "SELECT f.message_id, f.chat_id, f.content FROM fts_messages f JOIN chats c ON c.id=f.chat_id "
+                    f"WHERE {scope} AND fts_messages MATCH :q LIMIT :lim"
+                )
+            rows = conn.execute(text(sql), params).fetchall()
         return [{"message_id": r[0], "chat_id": r[1], "content": r[2]} for r in rows]
 
     def log_audit(self, actor: str, action: str, target: str = "", status: str = "ok", detail: dict[str, Any] | None = None) -> None:

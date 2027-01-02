@@ -682,6 +682,8 @@ def list_chats(
 ) -> dict[str, Any]:
     if include_internal:
         require_evaluator()
+    elif evaluation_active():
+        raise HTTPException(403, "Specify the evaluation scope.")
     from sqlalchemy import func
 
     with db.session(read_only=True) as sess:
@@ -702,8 +704,10 @@ def list_chats(
         # Exclude internal benchmark/evaluation conversations from personal history by default
         if not include_internal:
             query = query.filter((Chat.classification == "user") | (Chat.classification.is_(None)))
-        elif classification in ("user", "evaluation", "benchmark", "internal"):
-            query = query.filter(Chat.classification == classification)
+        else:
+            query = query.filter(Chat.classification != "user")
+            if classification:
+                query = query.filter(Chat.classification == classification)
         if project_id is not None:
             query = query.filter(Chat.project_id == (project_id or None))
         if q.strip():
@@ -759,6 +763,8 @@ def list_chats(
 def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, include_internal: bool = False) -> list[dict[str, Any]]:
     if include_internal:
         require_evaluator()
+    elif evaluation_active():
+        raise HTTPException(403, "Specify the evaluation scope.")
     q_clean = q.strip()
     limit = max(1, min(limit, 100))
     results: dict[str, dict[str, Any]] = {}
@@ -767,6 +773,8 @@ def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, in
         # Exclude internal benchmark conversations from personal search by default
         if not include_internal:
             chat_q = chat_q.filter((Chat.classification == "user") | (Chat.classification.is_(None)))
+        else:
+            chat_q = chat_q.filter(Chat.classification != "user")
         if project_id:
             chat_q = chat_q.filter(Chat.project_id == project_id)
         if q_clean:
@@ -793,7 +801,8 @@ def search_chats(q: str = "", project_id: str | None = None, limit: int = 30, in
         if q_clean:
             # Reuse this transaction. Checking out a second connection during
             # search can exhaust the entire pool when every caller holds one.
-            fts_hits = db.search_fts_messages(q_clean, limit=limit * 2, connection=sess.connection())
+            fts_hits = db.search_fts_messages(q_clean, limit=limit * 2, connection=sess.connection(),
+                                              internal=include_internal, project_id=project_id)
             ids = {hit["chat_id"] for hit in fts_hits}
             matched = {c.id: c for c in chat_q.filter(Chat.id.in_(ids)).all()} if ids else {}
             for hit in fts_hits:
@@ -830,6 +839,8 @@ def create_chat(req: ChatCreateReq | None = None) -> dict[str, Any]:
     title = (req.title if req else "New chat")[:200]
     pid = req.project_id if req else None
     cls = (req.classification if req and getattr(req, "classification", None) in ("user", "evaluation", "benchmark", "internal") else "user")
+    if cls == "user" and evaluation_active():
+        raise HTTPException(403, "Classify the evaluation chat explicitly.")
     if cls != "user":
         require_evaluator()
         if pid:
@@ -988,7 +999,8 @@ def _get_chat_or_404(sess, chat_id: str, require_user_classification: bool = Tru
     c = sess.get(Chat, chat_id)
     if not c:
         raise HTTPException(status_code=404, detail="Chat not found")
-    if require_user_classification and getattr(c, "classification", "user") not in ("user", None):
+    personal = getattr(c, "classification", "user") in ("user", None)
+    if personal != require_user_classification or (personal and evaluation_active()):
         raise HTTPException(status_code=404, detail="Chat not found")
     return c
 

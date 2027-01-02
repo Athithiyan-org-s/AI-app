@@ -199,3 +199,40 @@ def test_image_download_uses_the_same_scope_as_library(monkeypatch, tmp_path):
             response = client.get(url, headers={"X-ThinkFrame-Evaluation": key})
         assert response.status_code == 200 and response.content == path.read_bytes()
     db.close()
+
+
+def test_internal_hits_cannot_starve_personal_search(monkeypatch, tmp_path):
+    from ai_app import api
+    from ai_app.database import Chat, Message, DatabaseManager
+    db = DatabaseManager(tmp_path / "search.sqlite", database_url="sqlite://")
+    monkeypatch.setattr(api, "db", db)
+    for category in ("evaluation", "benchmark", "internal", "user"):
+        with db.session() as session:
+            session.add(Chat(id=category, classification=category))
+            session.flush()
+            row = Message(chat_id=category, role="user", content="exampleword")
+            session.add(row)
+            session.flush()
+            mid = row.id
+        db.index_message(mid, category, "exampleword")
+    result = TestClient(api.app).get("/api/chats/search?q=exampleword&limit=1")
+    assert [row["id"] for row in result.json()] == ["user"]
+    db.close()
+
+
+def test_evaluator_cannot_accidentally_write_into_personal_history(monkeypatch, tmp_path):
+    from ai_app import api
+    from ai_app.database import DatabaseManager
+    db = DatabaseManager(tmp_path / "scope.sqlite", database_url="sqlite://")
+    monkeypatch.setattr(api, "db", db)
+    key = os.urandom(32).hex()
+    monkeypatch.setenv("THINKFRAME_EVAL_TOKEN", key)
+    evaluator = TestClient(api.app, headers={"X-ThinkFrame-Evaluation": key})
+    owner = TestClient(api.app)
+    personal = owner.post("/api/chats", json={"title": "personal"}).json()["id"]
+    assert evaluator.post("/api/chats", json={"title": "forgot classification"}).status_code == 403
+    for flag in (True, False):
+        assert evaluator.post("/api/chat", json={"message": "2+2", "chat_id": personal,
+                                                 "include_internal": flag}).status_code == 404
+    assert owner.get("/api/chats/" + personal).json()["messages"] == []
+    db.close()
