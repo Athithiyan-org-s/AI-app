@@ -216,7 +216,7 @@ def build_system_prompt(
         task_notes.append("For aggregate examples, use small whole numbers with an integer mean. Test one returned field per assertion. Do not round intermediate results.")
     if c.get("assert_count"):
         task_notes.append("Use test inputs with easy-to-verify expected values. Use actual executable assert statements, never ellipses in numbers or pseudocode. Check exceptions using try/except.")
-        task_notes.append(f"Include at least {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
+        task_notes.append(f"Include {'exactly' if c.get('exact_assert_count') else 'at least'} {c['assert_count']} executable Python assert statements covering requested edge cases. Check empty, null and whitespace-only inputs when applicable.")
     if c.get("bullet_count"):
         task_notes.append("Use exactly "+str(c["bullet_count"])+" short Markdown bullets. No sub-bullets or separate headings.")
     if c.get("release_safety"):
@@ -898,6 +898,8 @@ def contract_errors(text, c):
                         break
             if count<c.get("assert_count",0):
                 errors.append("contract:missing_python_assertions")
+            elif c.get("exact_assert_count") and count > c["assert_count"]:
+                errors.append("contract:excess_python_assertions")
         except (SyntaxError,ValueError,RecursionError):
             errors.append("contract:invalid_python")
     if c.get("only_code"):
@@ -1171,8 +1173,8 @@ def validate_response_quality(
     )
     if "contract:invalid_python" in issues or "contract:single_python_block" in issues:
         hints.append("Rewrite the complete solution as a single syntactically valid Python block. Check indentation and finish all strings and expressions. Use simple test inputs and exact expected values.")
-    if "contract:missing_python_assertions" in issues:
-        hints.append(f"Include at least {c['assert_count']} actual assert statements in the same Python block. Comments and print calls do not count.")
+    if "contract:missing_python_assertions" in issues or "contract:excess_python_assertions" in issues:
+        hints.append(f"Include {'exactly' if c.get('exact_assert_count') else 'at least'} {c['assert_count']} actual assert statements in the same Python block. Comments and print calls do not count.")
     if "contract:bullet_count" in issues:
         hints.append(f"Return exactly {c['bullet_count']} top-level Markdown bullets, each starting with '- '.")
     if "contract:unrequested_commitment" in issues:

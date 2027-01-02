@@ -184,7 +184,7 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         constraints["only_code"] = True
         constraints["code_language"] = (m_only_code.group(1) or m_only_code.group(2) or "").lower()
 
-    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
     for count in re.finditer(r"\b(?:in |using )?exactly[ -]+(\d{1,4}|one|two|three|four|five)[ -]+(words?|paragraphs?|sentences?)\b", low):
         n = int(count[1]) if count[1].isdigit() else word_to_num[count[1]]
         constraints[{"word":"exact_words","paragraph":"exact_paragraphs","sentence":"sentence_count"}[count[2].rstrip("s")]] = n
@@ -192,13 +192,14 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
         constraints["release_safety"]={"prospective":bool(re.search(r"\b(?:goes live|planned|proposed|scheduled|tomorrow|tonight)\b",low)), "supplied":re.findall(r"\b\d+(?:\.\d+)?\s*(?:%|minutes?\b|hours?\b|seconds?\b)",low)}
     if re.search(r"\b(?:one|a single|1)\s+(?:python\s+)?code block\b", low) and re.search(r"\bpython\b", low):
         constraints["single_python_block"] = True
-    assertions=re.search(r"\b(?:include|add|give|provide|with|show)\s+(?:at least )?(an?|one|two|three|four|five|\d{1,2})\s+(?:(?:executable|python|working) )*assert(?:ion)?s?\b",low)
+    assertions=re.search(r"\b(?:include|add|give|provide|with|show)\s+(?P<minimum>at least |a minimum of )?(?:exactly )?(?P<number>an?|one|two|three|four|five|six|seven|eight|nine|ten|[1-9]\d?)\s+(?:(?:executable|python|working) )*assert(?:ion)?s?\b",low)
     if assertions and re.search(r"\b(?:python|pytest)\b",low):
         if (re.search(r"\b(?:average|mean)\b", low)
                 and re.search(r"\b(?:minimum|maximum|min|max|count|sum)\b", low)
                 and not re.search(r"\b(?:weighted|round\w*|decimal|trim\w*|median|filter\w*|exclud\w*|ignore\w*|group\w*)\b", low)):
             constraints["aggregate_examples"] = True
-        count=assertions[1]
+        count=assertions["number"]
+        constraints["exact_assert_count"] = not assertions["minimum"]
         constraints["assert_count"]=int(count) if count.isdigit() else word_to_num.get(count,1)
     size = re.search(r"\b(?<!about )(?<!under )(?<!around )(?<!roughly )([1-9]\d{0,3})[-‑ ]word\s+(?:(?:visual|design|professional|short|formal|creative|technical|project|marketing|art|internal|external|business|executive)\s+){0,2}(?:prompt|brief|email|letter|summary|answer|introduction|story|description|report|bio|paragraph|pitch|explanation|abstract|caption|memo|response)\b", low)
     if size and not re.search(r"\b(?:up to|at most|no more than|maximum|approximately)\s+(?:a )?$",low[:size.start()]):
@@ -209,7 +210,7 @@ def extract_constraints(prompt: str) -> dict[str, Any]:
             constraints["visual_exclusions"] = list(dict.fromkeys("no "+x for x in exclusions))
     if re.search(r"\b(?:with|include|add|show|insert|plus|append)\s+(?:a |the )?(?:grand )?totals? row\b|\bput (?:the )?totals? (?:in|inside) (?:the )?table\b",low):
         constraints["total_row"] = True
-    counts = {**word_to_num, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    counts = word_to_num
     bullets = re.search(
         rf"\b([1-9]\d?|{'|'.join(counts)})[ -]+(?:(?:short|brief|concise|markdown)[ -]+)*"
         r"bullet(?:ed)?(?:[ -]+points?)?s?\b", low)
@@ -384,6 +385,7 @@ def classify_request(
 
     if needs_prompt_gen:
         constraints.pop("assert_count",None)
+        constraints.pop("exact_assert_count", None)
         constraints.pop("release_safety",None)
         constraints.pop("bullet_count",None)
         constraints["instruction_artifact"]=True
