@@ -264,6 +264,7 @@ async def disable_static_asset_cache(request: Request, call_next):
 class ChatCreateReq(BaseModel):
     title: str = "New chat"
     project_id: str | None = None
+    classification: Literal["user", "evaluation", "benchmark", "internal"] = "user"
 
 
 class ChatPatchReq(BaseModel):
@@ -297,6 +298,7 @@ class ChatMessageReq(BaseModel):
     plugin_requirement_selection: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
+    include_internal: bool = False
     # Optional first-pass ceiling for temporary requests. Follow-up calls retain
     # the selected effort budget and normal continuation limits.
     initial_token_limit: int | None = Field(None, ge=64, le=4096)
@@ -329,6 +331,7 @@ class RetryReq(BaseModel):
     plugin_requirement_selection: dict[str, Any] | None = None
     model: str | None = None
     idempotency_key: str | None = None
+    include_internal: bool = False
 
 
 class VersionSelectReq(BaseModel):
@@ -671,6 +674,7 @@ def list_chats(
     limit: int = 30,
     cursor: str | None = None,
     include_internal: bool = False,
+    classification: str | None = None,
     archived_only: bool = False,
 ) -> dict[str, Any]:
     from sqlalchemy import func
@@ -690,9 +694,11 @@ def list_chats(
             query = query.filter(Chat.archived.is_(True))
         elif not include_archived:
             query = query.filter((Chat.archived == False) | (Chat.archived.is_(None)))
-        # Exclude internal benchmark conversations from personal history by default
+        # Exclude internal benchmark/evaluation conversations from personal history by default
         if not include_internal:
             query = query.filter((Chat.classification == "user") | (Chat.classification.is_(None)))
+        elif classification in ("user", "evaluation", "benchmark", "internal"):
+            query = query.filter(Chat.classification == classification)
         if project_id is not None:
             query = query.filter(Chat.project_id == (project_id or None))
         if q.strip():
@@ -816,9 +822,11 @@ def create_chat(req: ChatCreateReq | None = None) -> dict[str, Any]:
     now = utc_now()
     title = (req.title if req else "New chat")[:200]
     pid = req.project_id if req else None
+    cls = (req.classification if req and getattr(req, "classification", None) in ("user", "evaluation", "benchmark", "internal") else "user")
+    t_state = "manual" if cls != "user" else ("open" if title == "New chat" else "manual")
     with db.session() as sess:
-        sess.add(Chat(id=cid, title=title, title_state="open" if title=="New chat" else "manual", project_id=pid, created_at=now, updated_at=now))
-    return {"id": cid, "title": title, "created_at": now, "updated_at": now}
+        sess.add(Chat(id=cid, title=title, title_state=t_state, project_id=pid, classification=cls, created_at=now, updated_at=now))
+    return {"id": cid, "title": title, "classification": cls, "created_at": now, "updated_at": now}
 
 
 def _parse_versions(m: Message) -> list[dict[str, Any]]:
@@ -979,14 +987,14 @@ def _require_user_chat(sess, chat_id: str) -> Chat:
 
 
 @app.get("/api/chats/{chat_id}")
-def get_chat(chat_id: str) -> dict[str, Any]:
+def get_chat(chat_id: str, include_internal: bool = False) -> dict[str, Any]:
     from sqlalchemy.exc import InterfaceError, OperationalError
 
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
             with db.session(read_only=True) as sess:
-                c = _require_user_chat(sess, chat_id)
+                c = _get_chat_or_404(sess, chat_id, require_user_classification=not include_internal)
                 active_msgs, active_branch = _resolve_active_branch_messages(list(c.messages))
                 msg_artifacts = db.list_message_artifacts([m.id for m in active_msgs if m.id is not None], session=sess)
                 serialized = []
@@ -1427,7 +1435,10 @@ def _prepare_chat(req: ChatMessageReq, admission: str):
         req.image_paths = resolved_image_paths
 
     with db.session() as sess:
-        chat = _require_user_chat(sess, req.chat_id)
+        chat = _get_chat_or_404(sess, req.chat_id, require_user_classification=not req.include_internal)
+        is_internal_chat = getattr(chat, "classification", "user") not in ("user", None)
+        if is_internal_chat:
+            req.use_memory = False
         active_msgs, active_branch = _resolve_active_branch_messages(list(chat.messages))
         parent_id = active_msgs[-1].id if active_msgs else None
         if (not resolved_image_paths and not req.attached_resources and active_msgs and
@@ -1459,7 +1470,7 @@ def _prepare_chat(req: ChatMessageReq, admission: str):
         sess.add(user_msg)
         sess.flush()
         user_msg_id = user_msg.id
-        needs_title = chat.title_state in ("open", "draft", "generic")
+        needs_title = (not is_internal_chat) and (chat.title_state in ("open", "draft", "generic"))
         if needs_title and chat.title == "New chat" and not clean_message and resolved_image_paths:
             chat.title = "Image conversation"
 
@@ -1502,7 +1513,10 @@ def _prepare_chat(req: ChatMessageReq, admission: str):
 @app.post("/api/retry")
 def retry_stream(req: RetryReq):
     with db.session() as sess:
-        chat = _require_user_chat(sess, req.chat_id)
+        chat = _get_chat_or_404(sess, req.chat_id, require_user_classification=not req.include_internal)
+        is_internal_chat = getattr(chat, "classification", "user") not in ("user", None)
+        if is_internal_chat:
+            req.use_memory = False
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
         if not active_msgs:
             raise HTTPException(status_code=400, detail="No messages to regenerate")
@@ -1636,7 +1650,10 @@ def _resume_instruction(tail: str, *, open_block: bool, remaining_sections=(),
 def _continue_selected(req, restart=False):
     _check_saved_effort(req)
     with db.session() as sess:
-        chat = _require_user_chat(sess, req.chat_id)
+        chat = _get_chat_or_404(sess, req.chat_id, require_user_classification=not req.include_internal)
+        is_internal_chat = getattr(chat, "classification", "user") not in ("user", None)
+        if is_internal_chat:
+            req.use_memory = False
         active_msgs, _ = _resolve_active_branch_messages(list(chat.messages))
         target_idx, target_msg = _continuation_target(active_msgs, req)
         if restart and (target_idx != len(active_msgs)-1 or target_msg.finish_reason != "server_restart"
@@ -4732,8 +4749,15 @@ def api_generate_image(req: ImageGenReq) -> dict[str, Any]:
 
 @app.get("/api/images")
 def list_generated_images() -> list[dict[str, Any]]:
-    with db.session() as sess:
-        rows = sess.query(GeneratedImage).order_by(GeneratedImage.created_at.desc()).limit(50).all()
+    with db.session(read_only=True) as sess:
+        internal_chat_ids = sess.query(Chat.id).filter(Chat.classification.isnot(None), Chat.classification != "user")
+        rows = (
+            sess.query(GeneratedImage)
+            .filter((GeneratedImage.chat_id.is_(None)) | (~GeneratedImage.chat_id.in_(internal_chat_ids)))
+            .order_by(GeneratedImage.created_at.desc())
+            .limit(50)
+            .all()
+        )
         return [
             {
                 "id": r.id,
@@ -4953,7 +4977,15 @@ def list_library(q: str = "", kind: str = "all") -> list[dict[str, Any]]:
                     "url": f"/api/documents/{doc.id}/download",
                 })
         if kind in ("all", "image"):
-            for img in sess.query(GeneratedImage).order_by(GeneratedImage.created_at.desc()).limit(100).all():
+            internal_chat_ids = sess.query(Chat.id).filter(Chat.classification.isnot(None), Chat.classification != "user")
+            img_rows = (
+                sess.query(GeneratedImage)
+                .filter((GeneratedImage.chat_id.is_(None)) | (~GeneratedImage.chat_id.in_(internal_chat_ids)))
+                .order_by(GeneratedImage.created_at.desc())
+                .limit(100)
+                .all()
+            )
+            for img in img_rows:
                 name = (img.prompt or "Generated Image")[:60]
                 if q_low and q_low not in name.lower():
                     continue

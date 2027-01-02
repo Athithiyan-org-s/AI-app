@@ -135,14 +135,14 @@ def run_eval(base_url: str, eval_path: Path, limit_per_cat: int = 0) -> dict[str
     tps_list: list[float] = []
 
     for r in rows:
-        chat = json.loads(_post_json(base_url, "/api/chats", {"title": f"eval-{r['id']}"}))
+        chat = json.loads(_post_json(base_url, "/api/chats", {"title": f"eval-{r['id']}", "classification": "evaluation"}))
         cid = chat["id"]
         for h in r.get("history", []):
             if h["role"] == "user":
-                _post_json(base_url, "/api/chat", {"chat_id": cid, "message": h["content"]})
+                _post_json(base_url, "/api/chat", {"chat_id": cid, "message": h["content"], "include_internal": True, "use_memory": False})
 
         t0 = time.perf_counter()
-        raw = _post_json(base_url, "/api/chat", {"chat_id": cid, "message": r["prompt"]})
+        raw = _post_json(base_url, "/api/chat", {"chat_id": cid, "message": r["prompt"], "include_internal": True, "use_memory": False})
         lat_ms = (time.perf_counter() - t0) * 1000
         latencies.append(lat_ms)
 

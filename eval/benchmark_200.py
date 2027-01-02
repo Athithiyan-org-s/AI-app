@@ -362,10 +362,10 @@ def run_mode(mode: str, cases: list[dict[str, Any]], api_url: str, llama_url: st
                 try:
                     for turn in c["turns"]:
                         if chat_id is None:
-                            created = json.loads(_http_json(f"{api_url}/api/chats", {"title": c["id"]}))
+                            created = json.loads(_http_json(f"{api_url}/api/chats", {"title": c["id"], "classification": "evaluation"}))
                             chat_id = created.get("id", "bench")
                         raw = _http_json(f"{api_url}/api/chat", {
-                            "chat_id": chat_id, "message": turn, "use_web_search": False, "use_memory": False,
+                            "chat_id": chat_id, "message": turn, "use_web_search": False, "use_memory": False, "include_internal": True,
                         })
                         chunks = []
                         for line in raw.splitlines():

@@ -490,7 +490,7 @@ def _post_json(base_url: str, path: str, payload: dict[str, Any] | None = None, 
 
 def _stream_chat(base_url: str, chat_id: str, message: str) -> dict[str, Any]:
     t0 = time.perf_counter()
-    _, raw = _post_json(base_url, "/api/chat", {"chat_id": chat_id, "message": message})
+    _, raw = _post_json(base_url, "/api/chat", {"chat_id": chat_id, "message": message, "include_internal": True, "use_memory": False})
     total_ms = round((time.perf_counter() - t0) * 1000, 1)
     parts: list[str] = []
     stats: dict[str, Any] = {}
@@ -661,11 +661,11 @@ def run_suite(base_url: str, out_path: Path | None = None, limit: int = 0) -> di
     for sc in scenarios:
         # Optional separate chat seed for context isolation tests
         if sc.get("separate_chat_seed"):
-            _, seed_chat_raw = _post_json(base_url, "/api/chats", {"title": f"seed-{sc['id']}"})
+            _, seed_chat_raw = _post_json(base_url, "/api/chats", {"title": f"seed-{sc['id']}", "classification": "evaluation"})
             seed_cid = json.loads(seed_chat_raw)["id"]
             _stream_chat(base_url, seed_cid, sc["separate_chat_seed"])
 
-        _, chat_raw = _post_json(base_url, "/api/chats", {"title": f"eval-{sc['id']}"})
+        _, chat_raw = _post_json(base_url, "/api/chats", {"title": f"eval-{sc['id']}", "classification": "evaluation"})
         cid = json.loads(chat_raw)["id"]
 
         for turn in sc.get("history", []):
