@@ -74,3 +74,10 @@ def test_closing_paragraphs_and_explicit_repetition():
 def test_outer_format_survives_quoted_source():
     task, source = analysis_parts('Analyze: "A short report." Return only JSON.')
     assert "Return only JSON" in task and source == "A short report."
+
+
+def test_inline_section_labels_preserve_the_task_without_promoting_quoted_data():
+    prompt = "Explain Section 1: Storage and Section 2: Restoration."
+    assert analysis_parts(prompt) == (prompt, "")
+    task, source = analysis_parts('Explain Section 1: "Storage and Section 2: Restoration."')
+    assert task == "Explain Section 1" and source == "Storage and Section 2: Restoration."

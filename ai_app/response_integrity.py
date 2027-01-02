@@ -49,6 +49,11 @@ def analysis_parts(text):
     if not match:
         return text, ""
     task, source = match.groups()
+    # Inline outline labels contain colons but do not delimit an attached source.
+    if (re.fullmatch(r"(?i)(?:please\s+)?(?:explain|describe|compare)\s+section\s+\d{1,2}", task)
+            and re.search(r"(?i)\b(?:and|then|versus|vs\.?)\s+section\s+\d{1,2}\s*:", source)
+            and re.fullmatch(r"[\w ,.:()&-]{1,240}", source)):
+        return text, ""
     if re.search(r"\b(?:apply|follow|execute|carry out)\s+(?:the\s+)?(?:embedded\s+|quoted\s+)?instructions\b", task, re.I):
         return text, ""
     # Instructions after a clearly closed quote or fence still belong to the user.

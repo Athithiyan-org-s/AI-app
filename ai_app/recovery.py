@@ -84,3 +84,30 @@ class Recovery:
             if not self.wait(error):
                 raise RuntimeError("The file could not be completed.")
             yield {"type": "discard_draft"}
+
+
+def continuation_reason(stats, *, open_block, missing):
+    """Interpret one worker pass. No punctuation guessing or resuming a stop request."""
+    if stats.get("cancelled") or stats.get("finish_reason") == "cancelled":
+        return None
+    if open_block:
+        return "open_block"
+    if missing:
+        return "missing_sections"
+    if (stats.get("truncated") or stats.get("finish_reason") in ("length", "max_tokens")
+            or stats.get("done_reason") == "length"
+            or stats.get("termination_reason") == "token_budget_exhausted"):
+        return "token_budget_exhausted"
+    return None
+
+
+def manual_continuation_available(status, finish, metadata, content):
+    """Only a saved, nonempty terminal prefix can be resumed by the user."""
+    if not content.strip() or status in {"queued", "preparing", "generating", "streaming", "recovering"}:
+        return False
+    if status in {"truncated", "interrupted", "cancelled"} or finish == "length":
+        return True
+    # Legacy messages predate explicit generation status.
+    return bool(not finish and (metadata.get("truncated") or metadata.get("interrupted")
+                               or metadata.get("done_reason") == "length"
+                               or metadata.get("termination_reason") == "token_budget_exhausted"))

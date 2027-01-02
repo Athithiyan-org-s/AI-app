@@ -20,3 +20,16 @@ test("stop button prevents duplicate cancellation and newChat is never blocked b
   assert.match(appJs, /\$\("stop"\)\.disabled = isCancelling;/);
   assert.match(appJs, /\$\("new-chat"\)\.disabled = false;/);
 });
+
+
+test("saved continuation eligibility overrides stale local stats after reconnect", () => {
+  const start = appJs.indexOf("function describeIncompleteStats(");
+  const end = appJs.indexOf("function announceSr(", start);
+  const describe = new Function(appJs.slice(start, end) + "\nreturn describeIncompleteStats;")();
+  assert.equal(describe({truncated: true, done_reason: "length"}, false), null);
+  assert.equal(describe({interrupted: true}, false), null);
+  assert.equal(describe({truncated: true}, true).canContinue, true);
+  assert.equal(describe({interrupted: true}, true).canContinue, true);
+  assert.equal(describe({cancelled: true}, true).isIncomplete, false);
+  assert.equal(describe({done_reason: "length"}).canContinue, true);
+});

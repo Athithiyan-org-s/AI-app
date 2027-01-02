@@ -958,6 +958,7 @@ def _serialize_message(m: Message) -> dict[str, Any]:
             meta = json.loads(m.metadata_json or "{}")
         except Exception:
             meta = {}
+    from .recovery import manual_continuation_available
     content, meta = _media_version(content, model, meta, m)
     structured = meta.get("structured_response")
     if not structured and m.role == "assistant" and content:
@@ -971,6 +972,8 @@ def _serialize_message(m: Message) -> dict[str, Any]:
         "model": model,
         "metadata": meta,
         "generation_id": getattr(m, "generation_id", "") or "",
+        "continuation_available": m.role == "assistant" and manual_continuation_available(
+            getattr(m, "generation_status", ""), getattr(m, "finish_reason", ""), meta, content or ""),
         "generation_status": getattr(m, "generation_status", "completed") or "completed",
         "finish_reason": getattr(m, "finish_reason", "") or "",
         "structured_response": structured,
@@ -1635,15 +1638,78 @@ def continue_stream(req: RetryReq):
     return _continue_selected(req)
 
 
+def _requested_sections(prompt):
+    return list(dict.fromkeys(re.findall(r"(?i)\bsection\s+(\d{1,2})\b", prompt)))
+
+
+def _section_headings(answer):
+    # A numbered list under a named section is not a new section.
+    headings = list(re.finditer(
+        r"(?im)^[ \t]*(?P<hash>#{1,6}\s+)?(?:\*\*)?(?P<label>section\s+)?"
+        r"(?P<number>\d{1,2})(?:\*\*)?(?:[.):]\s+|[ \t]+[-\u2013\u2014][ \t]+|(?=\*\*[ \t]*$))", answer))
+    for field in ("label", "hash"):
+        specific = [m for m in headings if m[field]]
+        if specific:
+            return specific
+    return headings
+
+
 def _remaining_sections(prompt: str, answer: str) -> list[str]:
     """Only track explicit numbered sections when the answer uses that numbering."""
-    requested = list(dict.fromkeys(re.findall(r"(?i)\bsection\s+(\d{1,2})\b", prompt)))
+    requested = _requested_sections(prompt)
     if len(requested) < 2 or has_unclosed_code_fence(answer):
         return []
-    headings = set(re.findall(r"(?im)^[ \t]*(?:#{1,6}\s+)?(?:\*\*)?(?:section\s+)?(\d{1,2})[.):]\s+", answer))
+    headings = {m["number"] for m in _section_headings(answer)}
     if requested[0] not in headings:
         return []
     return [number for number in requested if number not in headings]
+
+
+def _outline_progress(requested, base, segment):
+    """Validate headings before publishing a paragraph or accepting the final chunk."""
+    if len(requested) < 2 or has_unclosed_code_fence(base):
+        return True
+    headings = _section_headings(base + segment)
+    if not headings or headings[0]["number"] != requested[0]:
+        return True
+    seen = set()
+    for match in headings:
+        number = match["number"]
+        if match.start() >= len(base):
+            expected = next((n for n in requested if n not in seen), None)
+            if number != expected:
+                return False
+        seen.add(number)
+    return True
+
+
+def _resume_prefix(base, segment):
+    """Rewind only an orphaned word after an exactly repeated section heading."""
+    if has_unclosed_code_fence(base):
+        return resumed_code_prefix(base, segment)
+    head, separator, fragment = base.rpartition("\n")
+    if separator and re.fullmatch(r"[^\W\d_]{1,24}", fragment):
+        heading = head.rsplit("\n", 1)[-1]
+        if (re.match(r"(?i)^(?:#{1,6}\s+)?(?:\*\*)?section\s+\d+\b", heading)
+                and segment.startswith(heading + "\n") and segment[len(heading):].strip()):
+            return head[:-len(heading)]
+    return base
+
+
+def _unseen_sections(base, segment, missing):
+    """Salvage only a clearly delimited suffix after a repeated, finished section."""
+    if not missing or not base.rstrip().endswith((".", "!", "?")):
+        return segment
+    old = {m["number"] for m in _section_headings(base)}
+    headings = _section_headings(segment)
+    if not headings or headings[0]["number"] not in old or segment[:headings[0].start()].strip():
+        return segment
+    for heading in headings:
+        if heading["number"] not in old:
+            if heading["number"] == missing[0] and heading["label"]:
+                return "\n\n" + segment[heading.start():]
+            break
+    return segment
 
 
 def _resume_instruction(tail: str, *, open_block: bool, remaining_sections=(),
@@ -1816,7 +1882,7 @@ def _build_generation_response(
 
     timing.update(effort=effective_effort, model_role=route.model_role, context_turns=len(previous_turns))
 
-    from .recovery import persist
+    from .recovery import continuation_reason, persist
 
     def _save_final(content, model_name, stats_obj):
         def commit():
@@ -3129,12 +3195,18 @@ def _build_generation_response(
                 if (scope or has_unclosed_code_fence(full)) and effective_effort not in ("instant", "low"):
                     limit = max(limit, 5)
                 cont_steps = 0
+                rejected_once = False
+                outline = _requested_sections(prompt)
                 while not user_cancelled and not engine.cancelled(req_id):
                     combined = continue_base + full
-                    missing = _remaining_sections(prompt, combined) if (continue_base or cont_steps) else []
+                    missing = _remaining_sections(prompt, combined)
                     open_block = has_unclosed_code_fence(combined)
-                    if not stream_error and (open_block or missing) and last_stats.get("finish_reason") == "stop":
-                        last_stats.update(truncated=True, termination_reason="open_block" if open_block else "missing_sections")
+                    if last_stats.get("cancelled") or last_stats.get("finish_reason") == "cancelled":
+                        user_cancelled = True
+                        break
+                    reason = continuation_reason(last_stats, open_block=open_block, missing=missing)
+                    if not stream_error and reason:
+                        last_stats.update(truncated=True, termination_reason=reason)
                     if stream_error:
                         if not full.strip() or not recovery.wait(failure_event, len(full)):
                             break
@@ -3154,7 +3226,8 @@ def _build_generation_response(
                         cont_steps >= limit
                         or len(full) >= 28000
                         or has_repeated_paragraphs(full)
-                        or not (last_stats.get("finish_reason") == "length" or open_block or missing)
+                        or time.monotonic() >= recovery.deadline
+                        or not reason
                     ):
                         break
                     tail, continuation_room = continuation_window(
@@ -3171,6 +3244,20 @@ def _build_generation_response(
                     instruction = _resume_instruction(
                         tail, open_block=open_block, remaining_sections=missing,
                         answer=combined, word_target=requested_words)
+                    if len(outline) >= 2 and not open_block:
+                        if missing:
+                            instruction += (" Finish the current section first. The next heading must be Section "
+                                            + missing[0] + ".")
+                        instruction += (" Follow the original headings and requested length. "
+                                        "Do not repeat existing headings or add sections. "
+                                        "End after section " + outline[-1] + ".")
+                    if rejected_once:
+                        if missing and tail.rstrip().endswith((".", "!", "?")):
+                            instruction = ("Begin with the heading Section " + missing[0]
+                                           + " using the requested title. Write ONLY these remaining sections in order: "
+                                           + ", ".join(missing) + ". No preamble, recap or extra headings.")
+                        else:
+                            instruction += " Add only new material after the excerpt, without repeating it."
                     if cont_steps >= limit:
                         instruction += " Wrap up and conclude cleanly right now, closing any open code blocks, so the answer is complete."
                     elif cont_steps >= 2 or (effective_effort == "instant" and cont_steps >= 1):
@@ -3211,9 +3298,10 @@ def _build_generation_response(
                                     boundary = candidate.rfind("\n\n") + 2
                                     if boundary > max(1, published_cont):
                                         ready = candidate[:boundary]
-                                        if has_unclosed_code_fence(ready) or resumed_code_prefix(full, ready) != full:
+                                        if has_unclosed_code_fence(ready) or _resume_prefix(full, ready) != full:
                                             progressive = False
-                                        elif validate_continuation_segment(full, ready)[0]:
+                                        elif (_outline_progress(outline, combined, ready)
+                                              and validate_continuation_segment(combined, ready)[0]):
                                             chunk = ready[published_cont:]
                                             parts.append(chunk)
                                             published_cont = boundary
@@ -3231,7 +3319,13 @@ def _build_generation_response(
                     if tail_c and not user_cancelled:
                         cont_parts.append(tail_c)
                     candidate_seg = "".join(cont_parts)
-                    seg_ok, seg_reason = validate_continuation_segment(full, candidate_seg)
+                    if not published_cont and not stream_error and not user_cancelled and not open_block:
+                        candidate_seg = _unseen_sections(combined, candidate_seg, missing)
+                    repaired_prefix = _resume_prefix(full, candidate_seg) if not published_cont else full
+                    checked_base = continue_base + repaired_prefix
+                    seg_ok, seg_reason = validate_continuation_segment(checked_base, candidate_seg)
+                    if seg_ok and not _outline_progress(outline, checked_base, candidate_seg):
+                        seg_ok, seg_reason = False, "restarted_answer"
                     if not seg_ok:
                         policy.log.warning("request=%s stage=continuation_rejected reason=%s", req_id, seg_reason)
                         if not candidate_seg.strip() and recovery.offset == len(full):
@@ -3241,8 +3335,20 @@ def _build_generation_response(
                         if not user_cancelled and not stream_error:
                             last_stats.update(truncated=True, termination_reason=seg_reason)
                         full = "".join(parts)
+                        # A validated paragraph may already be visible. Resume from that
+                        # committed prefix, never from the rejected remainder.
+                        if published_cont and durable_msg_id is not None and not user_cancelled:
+                            persist(lambda: _checkpoint_assistant_message(
+                                durable_msg_id, chat_id, full, engine.telemetry.active_model,
+                                {**last_stats, "request_id": req_id, "last_committed_sequence": published_sequence,
+                                 "attempt_id": execution.attempt_id}, generation_status="generating", index_fts=False))
+                        if (not rejected_once and not user_cancelled
+                                and not stream_error and cont_steps < limit
+                                and seg_reason in ("empty_continuation", "restarted_answer", "repeated_paragraph")):
+                            rejected_once = True
+                            continue
                         break
-                    repaired_prefix = resumed_code_prefix(full, candidate_seg)
+                    rejected_once = False
                     if repaired_prefix != full and not user_cancelled:
                         parts[:] = [repaired_prefix]
                         if not defer_display:

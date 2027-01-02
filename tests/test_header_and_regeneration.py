@@ -368,6 +368,7 @@ def test_token_limit_then_targeted_continuation(client, monkeypatch):
     assert [ev["sequence"] for ev in events] == list(range(len(events)))
     original = client.get(f"/api/chats/{cid}").json()["messages"][-1]
     assert original["generation_status"] == "truncated"
+    assert original["continuation_available"] is True
     req = {"chat_id": cid, "message_id": original["id"], "branch_id": original["branch_id"],
            "source_generation_id": original["generation_id"], "version_index": original["selected_version"]}
     with (
@@ -729,3 +730,235 @@ def test_repair_after_rejected_short_python_continuation(client):
     assert worker.call_count == 3
     assert len({event["request_id"] for event in events}) == 1
     assert "".join(e["text"] for e in events if e["type"] == "delta").strip() == repaired
+
+
+@pytest.mark.parametrize("effort", ["instant", "medium", "high", "extra_high"])
+@pytest.mark.parametrize("case", ["missing", "empty_then_progress", "explicit_truncation"])
+def test_v851_backend_owns_completion(client, effort, case):
+    prompt = "Explain storage in Section 1 and backups in Section 2."
+    first = "## Section 1: Storage\n\nKeep data on disk."
+    last = "\n\n## Section 2: Backups\n\nKeep another copy offsite."
+    if case != "missing":
+        prompt = "Explain storage and backups."
+    attempts = [(first, {"finish_reason": "stop"})]
+    if case == "empty_then_progress":
+        attempts[0][1]["finish_reason"] = "length"
+        attempts.append(("", {"finish_reason": "stop"}))
+    if case == "explicit_truncation":
+        attempts[0][1].update(truncated=True, termination_reason="token_budget_exhausted")
+    attempts.append((last, {"finish_reason": "stop"}))
+
+    def worker(messages, **options):
+        assert any(prompt in msg["content"] for msg in messages)
+        body, stats = attempts.pop(0)
+        if body:
+            yield {"type": "delta", "text": body}
+        yield {"type": "stats", "stats": stats}
+
+    cid = client.post("/api/chats", json={"title": "Storage"}).json()["id"]
+    with patch.object(api.engine, "stream_chat", side_effect=worker):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "thinking_effort": effort, "message": prompt, "use_memory": False}))
+    assert not attempts
+    assert events[-1]["type"] == "done"
+    assert len({e["request_id"] for e in events}) == 1
+    assert not events[-1]["stats"]["truncated"]
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == first + last
+    saved = client.get("/api/chats/" + cid).json()["messages"]
+    assert len(saved) == 2
+    assert saved[-1]["generation_status"] == "completed"
+    assert saved[-1]["continuation_available"] is False
+    assert saved[-1]["generation_id"] == events[-1]["request_id"]
+    assert saved[-1]["content"] == first + last
+
+
+def test_v851_cancel_in_followup_never_starts_another_pass(client):
+    cid = client.post("/api/chats", json={"title": "Cancellation"}).json()["id"]
+    def worker(messages, **options):
+        if messages[-2]["role"] == "assistant":
+            yield {"type": "cancelled"}
+        else:
+            yield {"type": "delta", "text": "Save a second copy on a separate disk."}
+            yield {"type": "stats", "stats": {"finish_reason": "length"}}
+
+    with patch.object(api.engine, "stream_chat", side_effect=worker) as stream:
+        result = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "message": "Explain local backups.", "use_memory": False,
+            "thinking_effort": "instant"}))
+    assert stream.call_count == 2
+    assert result[-1]["type"] == "cancelled"
+    assert not any(event["type"] == "done" for event in result)
+    messages = client.get("/api/chats/" + cid).json()["messages"]
+    assert len(messages) == 2 and messages[-1]["generation_status"] == "cancelled"
+
+
+def test_v851_no_context_room_preserves_manual_fallback(client, monkeypatch):
+    cid = client.post("/api/chats", json={"title": "Fallback"}).json()["id"]
+    monkeypatch.setattr(api, "continuation_window", lambda *args: ("", 0))
+    prefix = "Save a separate copy on a second disk."
+    with patch.object(api.engine, "stream_chat", side_effect=_fake_stream(prefix, finish_reason="length")) as stream:
+        result = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "message": "Explain local backups.", "use_memory": False,
+            "thinking_effort": "instant"}))
+    assert stream.call_count == 1
+    assert result[-1]["stats"]["termination_reason"] == "context_limit"
+    assert result[-1]["lifecycle"] == "recoverable_failure"
+    message = client.get("/api/chats/" + cid).json()["messages"][-1]
+    assert message["content"] == prefix
+    assert message["generation_status"] == "truncated"
+    assert message["continuation_available"] is True
+
+
+def test_v851_reject_restarted_outline_before_streaming(client):
+    first = "## Section 1: Storage\n\nKeep an offline copy."
+    wrong = "\n\n## Section 1: Introduction\n\nThis is a restarted outline.\n\n## Section 4: Other\n\nOther notes."
+    final = "\n\n## Section 2: Restoration\n\nTest the backup."
+    attempts = iter([(first, "length"), (wrong, "stop"), (final, "stop")])
+    def worker(messages, **options):
+        body, reason = next(attempts)
+        yield from _fake_stream(body, finish_reason=reason)(messages, **options)
+    with patch.object(api.engine, "stream_chat", side_effect=worker):
+        result = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
+            "message": "Explain Section 1: Storage and Section 2: Restoration."}))
+    assert result[-1]["type"] == "done"
+    assert "".join(e["text"] for e in result if e["type"] == "delta") == first + final
+    assert not result[-1]["stats"]["truncated"]
+
+
+def test_v851_substeps_are_not_sections():
+    prompt = "Explain Section 1: Storage, Section 2: Verification and Section 3: Restore."
+    answer = "## Section 1: Storage\n1. Choose disk\n2. Save\n3. Check"
+    assert api._remaining_sections(prompt, answer) == ["2", "3"]
+
+
+def test_v851_skip_ahead_is_not_progress():
+    base = "**Section 1: Storage**\nChoose a disk."
+    assert not api._outline_progress(["1", "2", "3"], base, "\n\n**Section 3: Restore**\nTest it.")
+    assert api._remaining_sections("Section 1: Storage and Section 2: Verify",
+                                   base + "\n\n**Section 2**: Verify\nCheck the copy.") == []
+
+
+def test_v851_extract_only_the_unseen_tail_of_a_restarted_outline(client):
+    first = "## Section 1: Storage\n\nKeep a backup."
+    second = "\n\n## Section 2: Restore\n\nRun a recovery drill."
+    repeated = "\n\n## Section 1: Storage\n\nKeep a second copy on disk."
+    attempts = iter([(first, "length"), (repeated + second, "stop")])
+    def worker(messages, **options):
+        text, reason = next(attempts)
+        yield from _fake_stream(text, finish_reason=reason)(messages, **options)
+    with patch.object(api.engine, "stream_chat", side_effect=worker) as stream:
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
+            "message": "Explain Section 1: Storage and Section 2: Restore."}))
+    assert stream.call_count == 2
+    assert events[-1]["type"] == "done" and not events[-1]["stats"]["truncated"]
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == first + second
+
+
+def test_v851_resume_after_valid_paragraph_and_rejected_tail(client):
+    first = "## Section 1: Storage\n\nKeep a backup."
+    progress = "\n\nChoose another region for redundancy.\n\n"
+    wrong = "## Section 3: Extra\n\nUnrequested outline."
+    last = "## Section 2: Restore\n\nRun a recovery drill."
+    calls = []
+    def worker(messages, **options):
+        calls.append(messages)
+        if len(calls) == 1:
+            yield from _fake_stream(first, finish_reason="length")(messages, **options)
+        elif len(calls) == 2:
+            yield {"type": "delta", "text": progress}
+            yield {"type": "delta", "text": wrong}
+            yield {"type": "stats", "stats": {"finish_reason": "stop"}}
+        else:
+            yield from _fake_stream(last)(messages, **options)
+    with patch.object(api.engine, "stream_chat", side_effect=worker):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": "temporary", "temporary": True, "thinking_effort": "instant",
+            "message": "Explain Section 1: Storage and Section 2: Restore."}))
+    assert len(calls) == 3
+    assert calls[-1][-2]["content"].rstrip() == (first + progress).rstrip()
+    assert events[-1]["type"] == "done" and not events[-1]["stats"]["truncated"]
+    assert "".join(e["text"] for e in events if e["type"] == "delta").strip() == first + progress + last
+
+
+def test_v851_repeated_heading_after_split_word_is_repaired_in_place(client):
+    lead = "**Section 1: Storage**\nKeep an offline copy.\n\n"
+    heading = "**Section 2: Verification**\n"
+    tail = heading + "Verification checks the copy.\n\n**Section 3: Restore**\nRun a drill."
+    attempts = iter([(lead + heading + "Autom", "length"), (tail, "stop")])
+    def worker(messages, **options):
+        text, reason = next(attempts)
+        yield from _fake_stream(text, finish_reason=reason)(messages, **options)
+    cid = client.post("/api/chats", json={"title": "Restore"}).json()["id"]
+    with patch.object(api.engine, "stream_chat", side_effect=worker):
+        events = _parse_ndjson(client.post("/api/chat", json={
+            "chat_id": cid, "thinking_effort": "instant",
+            "message": "Write Section 1: Storage, Section 2: Verification and Section 3: Restore."}))
+    visible = ""
+    for event in events:
+        if event["type"] == "reset":
+            visible = ""
+        if event["type"] == "delta":
+            visible += event["text"]
+    assert visible == lead + tail
+    messages = client.get("/api/chats/" + cid).json()["messages"]
+    assert len(messages) == 2 and messages[-1]["content"] == visible
+    assert not messages[-1]["continuation_available"]
+
+
+def test_v851_detach_replay_then_reload_without_resubmitting(client, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    monkeypatch.setattr(api, "generation_state", api.GenerationQueue())
+    cid = client.post("/api/chats", json={"title": "Recovery"}).json()["id"]
+    first = "Use redundant storage for the primary data."
+    final = "\n\nKeep a separate recovery copy offsite."
+    waiting, release = Event(), Event()
+
+    def worker(messages, **options):
+        if messages[-2]["role"] == "assistant":
+            waiting.set()
+            assert release.wait(15)
+            yield from _fake_stream(final)(messages, **options)
+        else:
+            yield from _fake_stream(first, finish_reason="length")(messages, **options)
+
+    async def disconnect_and_follow():
+        response = api.chat_stream(api.ChatMessageReq(
+            chat_id=cid, message="Explain backup storage.", use_memory=False,
+            thinking_effort="instant", idempotency_key="no-resubmit"))
+        async for packet in response.body_iterator:
+            if packet.strip() and (event := json.loads(packet))["type"] == "delta":
+                break
+        await response.body_iterator.aclose()
+        assert await asyncio.to_thread(waiting.wait, 5)
+        req = event["request_id"]
+        assert api.generation_state.status(cid)["request_id"] == req
+        follow = api.follow_generation(cid, req)
+        received = ""
+        async for packet in follow.body_iterator:
+            if not packet.strip():
+                continue
+            frame = json.loads(packet)
+            assert frame["request_id"] == req and frame["chat_id"] == cid
+            if frame["type"] == "delta":
+                received += frame["text"]
+                release.set()
+            if frame["type"] == "reconcile":
+                break
+        assert received.startswith(first)
+        return req
+
+    with patch.object(api.engine, "stream_chat", side_effect=worker) as stream:
+        try:
+            request_id = asyncio.run(asyncio.wait_for(disconnect_and_follow(), timeout=12))
+        finally:
+            release.set()
+    assert stream.call_count == 2
+    saved = client.get("/api/chats/" + cid).json()["messages"]
+    assert len(saved) == 2 and saved[-1]["generation_id"] == request_id
+    assert saved[-1]["content"] == first + final
+    assert saved[-1]["generation_status"] == "completed"
+    assert not saved[-1]["continuation_available"]

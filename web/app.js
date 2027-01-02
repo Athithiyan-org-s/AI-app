@@ -122,7 +122,8 @@ function clearPreviousOutcome(article) {
   article.querySelector(".msg-inline-error")?.remove();
 }
 
-function describeIncompleteStats(stats) {
+function describeIncompleteStats(stats, available) {
+  if (available === false) return null;
   if (!stats || typeof stats !== "object") return null;
   const term = String(stats.termination_reason || stats.error_code || "");
   const doneReason = String(stats.done_reason || "");
@@ -2527,10 +2528,11 @@ function showChat(chat, preserveScroll = false, interrupted = false, options = {
         return;
       }
       const isStillGenerating = Boolean(options.liveGeneration || message.generation_status === "generating");
-      const incompleteInfo = isStillGenerating ? null : describeIncompleteStats(effectiveStats);
+      const incompleteInfo = isStillGenerating ? null : describeIncompleteStats(effectiveStats, message.continuation_available);
+      const interruptedFallback = isLast && interrupted && message.continuation_available == null;
       renderGeneratedImage(entry, message.metadata?.generated_image, isLast);
-      const incomplete = Boolean(!isStillGenerating && (incompleteInfo?.isIncomplete || (isLast && interrupted && !effectiveStats?.cancelled)));
-      const canContinue = Boolean(!isStillGenerating && (incompleteInfo?.canContinue || (isLast && interrupted)));
+      const incomplete = Boolean(!isStillGenerating && (incompleteInfo?.isIncomplete || (interruptedFallback && !effectiveStats?.cancelled)));
+      const canContinue = Boolean(!isStillGenerating && (message.continuation_available ?? (incompleteInfo?.canContinue || interruptedFallback)));
       attachAssistantToolbar(entry, message.content, {
         source: message,
         canContinue,
@@ -3776,7 +3778,7 @@ async function checkConnection() {
         await loadModels();
         if (!state.busy && !controller.signal.aborted && (!wasOnline || !wasTunnelHealthy) && state.chatModels.length) {
           if (state.lastOutcome === "interrupted") {
-            status("Connected · Previous response interrupted — click Continue response or Retry response.", "warning");
+            status("Connected. Checking the saved response.");
           } else if ($("status")?.classList.contains("error")) {
             status("Connected · models restored.");
           }
@@ -3789,9 +3791,9 @@ async function checkConnection() {
       await refresh();
       if (state.selected && !state.busy && !controller.signal.aborted && (!messages.children.length || state.lastOutcome === "interrupted")) {
         const latestChat = await api("/api/chats/" + state.selected);
-        if (!state.busy && !controller.signal.aborted) {
+        if (!state.busy && !controller.signal.aborted && latestChat.id === state.selected) {
           const lastSaved = latestChat.messages?.[latestChat.messages.length - 1];
-          const incompleteInfo = lastSaved?.role === "assistant" ? describeIncompleteStats(lastSaved.stats || lastSaved.metadata) : null;
+          const incompleteInfo = lastSaved?.role === "assistant" ? describeIncompleteStats(lastSaved.stats || lastSaved.metadata, lastSaved.continuation_available) : null;
           const stillInterrupted = lastSaved?.role !== "assistant" || Boolean(incompleteInfo?.isIncomplete);
           showChat(latestChat, true, stillInterrupted);
           if (!stillInterrupted && state.lastOutcome === "interrupted") {
